@@ -1,7 +1,11 @@
 // @author kongweiguang
 
-//! Unified immutable paragraph layout contract (`ParagraphLayout` + open `TextBackend` strategy trait) and UTF-16 IME anti-corruption layer.
+#![deny(unsafe_code)]
 
+//! Immutable text layout contracts, checked construction, and cache accounting.
+
+pub mod cache;
+mod conformance;
 pub mod keys;
 pub mod paragraph;
 pub mod shaper;
@@ -10,10 +14,20 @@ use core::fmt;
 use kpui_types::{GlyphCacheId, Px, Rect, ScaleFactor, Size};
 use std::sync::Arc;
 
-pub use keys::{GlyphRasterKey, ParagraphKey, ShapeKey, quantize_px_q6};
+pub use cache::{
+    MAX_LIVE_TEXT_ENTRIES, MAX_NEGATIVE_FONT_ENTRIES, MAX_SINGLE_PARAGRAPH_BYTES,
+    ReservationBackedBuilder, TEXT_CACHE_BUDGET_BYTES, TRANSIENT_TEXT_BUDGET_BYTES,
+    TextLayoutCache, TextMemoryController, TextMemorySnapshot,
+};
+pub use conformance::run_text_backend_conformance;
+pub use keys::{
+    GlyphKeyRegistry, GlyphRasterKey, ParagraphKey, ParagraphShapeKey, RasterMode,
+    RasterTransformClass, ShapeKey, quantize_px_q6,
+};
 pub use paragraph::{
-    CaretAffinity, CaretPosition, LineMetrics, ParagraphLayout, ParagraphRequest, PositionedGlyph,
-    PositionedGlyphRun, TextRange, TextSpanStyle, WrapMode,
+    CaretAffinity, CaretPosition, LineMetrics, ParagraphLayout, ParagraphLayoutParts,
+    ParagraphRequest, PositionedGlyph, PositionedGlyphRun, ShapedParagraphGeometry, TextRange,
+    TextSpan, TextSpanStyle, VisualCaret, WrapMode,
 };
 pub use shaper::{DeterministicMetricsModel, layout_with_metrics_model, rasterize_synthetic_glyph};
 
@@ -57,6 +71,10 @@ pub enum TextError {
     InvalidLineIndex { line_index: u32, line_count: usize },
     /// Underlying text layout service is temporarily unavailable.
     BackendUnavailable,
+    /// A bounded text allocation would exceed its cache or transient ledger.
+    BudgetExhausted,
+    /// Embedded font bytes do not match their pinned manifest digest.
+    FontManifestHashMismatch,
 }
 
 impl fmt::Display for TextError {
@@ -90,6 +108,10 @@ impl fmt::Display for TextError {
                 "invalid line_index {line_index} for paragraph with {line_count} lines"
             ),
             Self::BackendUnavailable => write!(f, "text backend is unavailable"),
+            Self::BudgetExhausted => write!(f, "text payload memory budget is exhausted"),
+            Self::FontManifestHashMismatch => {
+                write!(f, "embedded font bytes do not match the pinned manifest")
+            }
         }
     }
 }
@@ -125,6 +147,36 @@ impl ParagraphMetrics {
             line_count,
             truncated: false,
         }
+    }
+
+    /// Constructs and validates a paragraph metrics snapshot before layout publication.
+    pub fn new_checked(
+        advance_bounds: Size<Px>,
+        ink_bounds: Rect<Px>,
+        first_baseline: Px,
+        last_baseline: Px,
+        line_count: u32,
+        truncated: bool,
+    ) -> Result<Self, TextError> {
+        if !advance_bounds.width.0.is_finite()
+            || !advance_bounds.height.0.is_finite()
+            || advance_bounds.width.0 < 0.0
+            || advance_bounds.height.0 < 0.0
+            || !ink_bounds.is_valid_finite()
+            || !first_baseline.0.is_finite()
+            || !last_baseline.0.is_finite()
+            || line_count == 0
+        {
+            return Err(TextError::InvalidLayoutMetrics);
+        }
+        Ok(Self {
+            advance_bounds,
+            ink_bounds,
+            first_baseline,
+            last_baseline,
+            line_count,
+            truncated,
+        })
     }
 
     /// Marks whether the paragraph was truncated/ellipsized due to line or width limits.

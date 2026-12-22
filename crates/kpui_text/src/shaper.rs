@@ -2,10 +2,10 @@
 
 //! Shared deterministic line breaking (supporting `\n` hard breaks without `max_width`), glyph ink overhang calculation, and bitmap rasterization kernel.
 
-use crate::keys::{GlyphRasterKey, hash_text_context, quantize_px_q6};
+use crate::keys::{GlyphRasterKey, global_glyph_key_registry, hash_text_context, quantize_px_q6};
 use crate::paragraph::{
-    LineMetrics, ParagraphLayout, ParagraphRequest, PositionedGlyph, PositionedGlyphRun, TextRange,
-    TextSpanStyle, WrapMode,
+    LineMetrics, ParagraphLayout, ParagraphLayoutParts, ParagraphRequest, PositionedGlyph,
+    PositionedGlyphRun, TextRange, TextSpanStyle, WrapMode,
 };
 use crate::{GlyphBitmap, GlyphRasterRequest, ParagraphMetrics, TextError};
 use kpui_types::{Px, Rect, Size};
@@ -28,7 +28,6 @@ struct ResolvedLineParams {
     font_px: f32,
     size_q6: u16,
     font_context_hash: u64,
-    opentype_features: u64,
     line_h: f32,
     baseline_offset: f32,
     left_overhang: f32,
@@ -78,7 +77,6 @@ fn validate_and_resolve_params(
         font_px,
         size_q6,
         font_context_hash: hash_text_context(request),
-        opentype_features: request.opentype_features(),
         line_h,
         baseline_offset,
         left_overhang,
@@ -160,9 +158,8 @@ pub fn layout_with_metrics_model(
         .map_or(Px(params.baseline_offset), |l| l.baseline_y);
     let last_base = lines.last().map_or(first_base, |l| l.baseline_y);
 
-    let checked = ParagraphLayout::build_checked(
+    let parts = ParagraphLayoutParts::new(
         Arc::clone(request.shared_text()),
-        request.revision(),
         ParagraphMetrics::new(
             Size::new(Px(max_advance_w), Px(total_h)),
             ink_bounds,
@@ -172,33 +169,36 @@ pub fn layout_with_metrics_model(
         ),
         lines,
         runs,
-    )?;
+    )
+    .with_source_revision(request.revision())
+    .with_scale_factor(request.scale_factor());
+    let checked = ParagraphLayout::build_checked(parts)?;
     Ok(Arc::new(checked))
 }
 
 fn split_hard_lines(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    let bytes = text.as_bytes();
     let mut line_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            let line_end = if i > line_start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            out.push((line_start, line_end));
-            line_start = i + 1;
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let ch = text[cursor..].chars().next().unwrap_or('\0');
+        let width = ch.len_utf8();
+        let break_width = if ch == '\r' && text[cursor..].starts_with("\r\n") {
+            2
+        } else if matches!(ch, '\n' | '\u{2028}' | '\u{2029}') {
+            width
+        } else {
+            0
+        };
+        if break_width != 0 {
+            out.push((line_start, cursor));
+            cursor += break_width;
+            line_start = cursor;
+        } else {
+            cursor += width;
         }
-        i += 1;
     }
-    let final_end = if bytes.len() > line_start && bytes.last() == Some(&b'\r') {
-        bytes.len() - 1
-    } else {
-        bytes.len()
-    };
-    out.push((line_start, final_end));
+    out.push((line_start, text.len()));
     out
 }
 
@@ -255,15 +255,15 @@ fn build_line_glyphs(
         let adv = char_advance(ch, params.font_px, model);
         let glyph_id = u32::from(ch);
         let raster_key = GlyphRasterKey::new(
-            params.font_context_hash,
-            glyph_id,
+            params.font_context_hash ^ model.backend_salt,
+            u16::try_from(glyph_id).unwrap_or(u16::MAX),
             params.size_q6,
-            params.style.weight(),
-            params.style.is_italic(),
-            0,
-            params.opentype_features,
-        );
-        let cache_id = raster_key.to_cache_id(model.backend_salt);
+        )
+        .with_weight(params.style.weight())
+        .with_italic(params.style.is_italic())
+        .with_variation_hash(params.style.variation_hash())
+        .with_font_resource_revision(0);
+        let cache_id = global_glyph_key_registry().intern(&raster_key);
         let ink_rect = Rect::from_xywh(
             cursor_x - params.left_overhang,
             top_y - model.aa_fringe_px,
@@ -396,11 +396,8 @@ mod tests {
             1,
         );
         let layout = ParagraphLayout::build_checked(
-            "abcd",
-            Revision(1),
-            metrics.clone(),
-            vec![line],
-            vec![run0, run1],
+            ParagraphLayoutParts::new("abcd", metrics.clone(), vec![line], vec![run0, run1])
+                .with_source_revision(Revision(1)),
         )
         .unwrap();
 
@@ -408,19 +405,19 @@ mod tests {
         assert_eq!(
             layout
                 .hit_test_point(Point::new(Px(22.0), Px(8.0)))
-                .byte_offset,
+                .byte_offset(),
             2
         );
         assert_eq!(
             layout
                 .hit_test_point(Point::new(Px(32.0), Px(8.0)))
-                .byte_offset,
+                .byte_offset(),
             3
         );
         assert_eq!(
             layout
                 .hit_test_point(Point::new(Px(38.0), Px(8.0)))
-                .byte_offset,
+                .byte_offset(),
             4
         );
 
@@ -430,7 +427,10 @@ mod tests {
             ..line
         };
         assert!(matches!(
-            ParagraphLayout::build_checked("中文", Revision(1), metrics, vec![bad_line], vec![]),
+            ParagraphLayout::build_checked(
+                ParagraphLayoutParts::new("中文", metrics, vec![bad_line], vec![])
+                    .with_source_revision(Revision(1)),
+            ),
             Err(TextError::InvalidTextRange { .. })
         ));
     }
