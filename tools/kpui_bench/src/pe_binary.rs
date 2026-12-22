@@ -1,4 +1,5 @@
 // @author kongweiguang
+#![deny(unsafe_code)]
 
 //! `--binary <path>` zero-dependency pure-Rust PE/COFF section-size parser (`.text`, `.rdata`, `.pdata`, `.data`) and `2.5 MB` hard-cap gate.
 

@@ -1,8 +1,9 @@
 // @author kongweiguang
+#![deny(unsafe_code)]
 
-//! Rust source comment/string lexer for policy checks: approved `unsafe` boundaries and English-only comments.
+//! Rust lexical scanners for English-only comments and the exact approved unsafe boundaries.
 
-/// Checks whether the first 3 lines carry the `@author kongweiguang` attribution header.
+/// Checks whether the first three lines carry the required author attribution.
 pub(crate) fn has_author_header(content: &str) -> bool {
     content
         .lines()
@@ -10,129 +11,155 @@ pub(crate) fn has_author_header(content: &str) -> bool {
         .any(|line| line.contains("@author kongweiguang"))
 }
 
-/// Returns whether a normalized workspace-relative path belongs to the approved `unsafe` boundaries.
-pub(crate) fn is_approved_unsafe_path(normalized_rel_path: &str) -> bool {
-    normalized_rel_path == "tools/kpui_bench/src/alloc_probe.rs"
-        || normalized_rel_path == "crates/kpui_renderer_cpu/src/kernel_simd.rs"
-        || normalized_rel_path.starts_with("crates/kpui_platform_windows/")
-        || normalized_rel_path.starts_with("crates/kpui_hal_d3d11/")
-        || normalized_rel_path.starts_with("crates/kpui_text_windows/")
-        || normalized_rel_path.starts_with("crates/kpui_shader_build/")
+/// Returns whether a normalized workspace path belongs to one of the exact eight unsafe rules.
+pub(crate) fn is_approved_unsafe_path(path: &str) -> bool {
+    path == "crates/kpui_renderer_cpu/src/kernel_simd.rs"
+        || path == "tools/kpui_bench/src/alloc_probe.rs"
+        || path == "crates/kode_buffer/src/buffer/mmap_win32.rs"
+        || path == "crates/kode_terminal/src/conpty_win32.rs"
+        || is_src_subtree(path, "crates/kpui_platform_windows/src/")
+        || is_src_subtree(path, "crates/kpui_hal_d3d11/src/")
+        || is_src_subtree(path, "crates/kpui_text_windows/src/")
+        || is_src_subtree(path, "crates/kpui_shader_build/src/")
 }
 
-/// Detects `unsafe` keywords or `allow(unsafe_code)` outside comments and string literals.
-pub(crate) fn contains_unsafe_usage(rs_source: &str) -> bool {
-    let stripped = strip_rust_comments_and_strings(rs_source);
-    if stripped.contains("unsafe_code") && stripped.contains("allow") {
-        return true;
-    }
-    has_standalone_ident(&stripped, "unsafe")
+/// Requires at least one path component below a native FFI crate's `src/` directory.
+fn is_src_subtree(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|relative| !relative.is_empty())
 }
 
-/// Returns the 1-based line number of the first CJK character inside any Rust comment.
-///
-/// String, byte-string, raw-string, and char literals are skipped so CJK IME/text tests remain valid.
-/// Standard English typography and math symbols (`≤`, `≥`, `×`, `—`, `–`, `→`, `·`, `∪`, `≠`, `…`) are allowed.
-pub(crate) fn find_cjk_comment_line(rs_source: &str) -> Option<usize> {
-    let bytes = rs_source.as_bytes();
-    let mut i = 0usize;
-    let mut line = 1usize;
+/// Detects real `unsafe` tokens and `allow(unsafe_code)` attributes outside comments and strings.
+pub(crate) fn contains_unsafe_usage(source: &str) -> bool {
+    let code = strip_rust_comments_and_strings(source);
+    has_unsafe_allow_attribute(&code) || has_standalone_ident(&code, "unsafe")
+}
 
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            line += 1;
-            i += 1;
-            continue;
-        }
-        // Line comment (`//`, `///`, `//!`).
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+/// Detects an `allow(...)` attribute only when its own argument list names `unsafe_code`.
+fn has_unsafe_allow_attribute(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut search = 0;
+    while let Some(relative) = code[search..].find("allow") {
+        let start = search + relative;
+        let end = start + "allow".len();
+        if (start == 0 || !is_ident_byte(bytes[start - 1]))
+            && (end == bytes.len() || !is_ident_byte(bytes[end]))
+        {
+            let mut open = end;
+            while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+                open += 1;
             }
-            if contains_cjk(&rs_source[start..i]) {
-                return Some(line);
-            }
-            continue;
-        }
-        // Nested block comment (`/* ... */`, `/** ... */`, `/*! ... */`).
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth = 1usize;
-            i += 2;
-            let mut seg_start = i;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'\n' {
-                    if contains_cjk(&rs_source[seg_start..i]) {
-                        return Some(line);
-                    }
-                    line += 1;
-                    i += 1;
-                    seg_start = i;
-                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    if depth == 1 && contains_cjk(&rs_source[seg_start..i]) {
-                        return Some(line);
-                    }
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+            if bytes.get(open) == Some(&b'(') {
+                let close = code[open + 1..].find(')').map(|offset| open + 1 + offset);
+                if close.is_some_and(|close| {
+                    has_standalone_ident(&code[open + 1..close], "unsafe_code")
+                }) {
+                    return true;
                 }
             }
-            if depth > 0 && contains_cjk(&rs_source[seg_start..i]) {
+        }
+        search = end;
+        if search >= code.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Returns the one-based first line containing a CJK code point inside a Rust comment token.
+pub(crate) fn find_cjk_comment_line(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    let mut line = 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\n' {
+            line += 1;
+            index += 1;
+        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index += 2;
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            if contains_cjk(&source[start..index]) {
                 return Some(line);
             }
-            continue;
+        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            let (next, found_line, next_line) = scan_block_comment(source, index, line);
+            if found_line.is_some() {
+                return found_line;
+            }
+            index = next;
+            line = next_line;
+        } else if let Some(end) = skip_raw_string(bytes, index) {
+            line += count_newlines(&bytes[index..end]);
+            index = end;
+        } else if bytes[index] == b'"' {
+            let end = skip_quoted_string(bytes, index);
+            line += count_newlines(&bytes[index..end]);
+            index = end;
+        } else if let Some(end) = skip_char_literal(source, index) {
+            line += count_newlines(&bytes[index..end]);
+            index = end;
+        } else {
+            index += utf8_char_len(bytes[index]);
         }
-        // Raw string literal (`r#"..."#`, `br#"..."#`, `cr#"..."#`).
-        if let Some(next_i) = skip_raw_string(bytes, i) {
-            line += count_newlines(&bytes[i..next_i]);
-            i = next_i;
-            continue;
-        }
-        // Normal or byte string literal (`"..."`, `b"..."`).
-        if bytes[i] == b'"' {
-            let next_i = skip_quoted_string(bytes, i);
-            line += count_newlines(&bytes[i..next_i]);
-            i = next_i;
-            continue;
-        }
-        // Char/byte literal vs lifetime tick (`'a`, `'static`).
-        if let Some(next_i) = skip_char_literal(rs_source, i) {
-            i = next_i;
-            continue;
-        }
-        i += utf8_char_len(bytes[i]);
     }
     None
 }
 
-#[inline]
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{3000}'..='\u{303F}'
-            | '\u{3400}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{9FFF}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{FF00}'..='\u{FFEF}'
-    )
+/// Scans nested block comments and returns the earliest CJK line plus the updated source cursor.
+fn scan_block_comment(
+    source: &str,
+    start: usize,
+    mut line: usize,
+) -> (usize, Option<usize>, usize) {
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut index = start + 2;
+    let mut segment_start = index;
+    while index < bytes.len() && depth > 0 {
+        if bytes[index] == b'\n' {
+            if contains_cjk(&source[segment_start..index]) {
+                return (index, Some(line), line);
+            }
+            line += 1;
+            index += 1;
+            segment_start = index;
+        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            depth += 1;
+            index += 2;
+        } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+            if depth == 1 && contains_cjk(&source[segment_start..index]) {
+                return (index, Some(line), line);
+            }
+            depth -= 1;
+            index += 2;
+        } else {
+            index += utf8_char_len(bytes[index]);
+        }
+    }
+    if depth > 0 && contains_cjk(&source[segment_start..index]) {
+        return (index, Some(line), line);
+    }
+    (index, None, line)
 }
 
-#[inline]
-fn contains_cjk(slice: &str) -> bool {
-    slice.chars().any(is_cjk_char)
+/// Checks a Unicode slice for CJK unified, compatibility, punctuation, and full-width ranges.
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|character| {
+        matches!(character,
+        '\u{3000}'..='\u{303F}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+    })
 }
 
-#[inline]
+/// Counts newline bytes in a valid UTF-8 byte range.
 fn count_newlines(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| b == b'\n').count()
+    bytes.iter().filter(|&&byte| byte == b'\n').count()
 }
 
-#[inline]
+/// Returns the byte length of the UTF-8 scalar beginning at a known character boundary.
 const fn utf8_char_len(first: u8) -> usize {
     if first < 0x80 {
         1
@@ -145,17 +172,16 @@ const fn utf8_char_len(first: u8) -> usize {
     }
 }
 
-/// Skips a valid char literal starting at `start` without consuming Rust lifetimes like `'a`.
-fn skip_char_literal(src: &str, start: usize) -> Option<usize> {
-    let bytes = src.as_bytes();
+/// Skips a valid character literal while leaving Rust lifetime apostrophes untouched.
+fn skip_char_literal(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
     if bytes.get(start) != Some(&b'\'') {
         return None;
     }
-    let rest = src.get(start + 1..)?;
+    let rest = source.get(start + 1..)?;
     let mut chars = rest.char_indices();
     let (_, first) = chars.next()?;
     if first == '\\' {
-        // Escaped char literal such as `'\''`, `'\\'`, `'\n'`, `'\x7f'`, `'\u{4e2d}'`.
         let mut cursor = start + 2;
         while cursor < bytes.len() && bytes[cursor] != b'\n' {
             if bytes[cursor] == b'\'' {
@@ -171,96 +197,94 @@ fn skip_char_literal(src: &str, start: usize) -> Option<usize> {
     if first == '\'' {
         return None;
     }
-    let (end_off, after) = chars.next()?;
-    if after == '\'' {
-        return Some(start + 1 + end_off + 1);
-    }
-    None
+    let (offset, after) = chars.next()?;
+    (after == '\'').then_some(start + 1 + offset + 1)
 }
 
+/// Skips a normal quoted string, honoring escaped quote and backslash bytes.
 fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
-        } else if bytes[i] == b'"' {
-            return i + 1;
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index = (index + 2).min(bytes.len());
+        } else if bytes[index] == b'"' {
+            return index + 1;
         } else {
-            i += 1;
+            index += 1;
         }
     }
     bytes.len()
 }
 
+/// Detects a standalone ASCII identifier without slicing at a Unicode continuation byte.
 fn has_standalone_ident(code: &str, target: &str) -> bool {
     let bytes = code.as_bytes();
-    let tlen = target.len();
-    let mut i = 0usize;
-    while i + tlen <= bytes.len() {
-        if &code[i..i + tlen] == target {
-            let prev_ident = i > 0 && is_ident_byte(bytes[i - 1]);
-            let next_ident = i + tlen < bytes.len() && is_ident_byte(bytes[i + tlen]);
-            if !prev_ident && !next_ident {
-                return true;
+    let needle = target.as_bytes();
+    (0..=bytes.len().saturating_sub(needle.len())).any(|index| {
+        bytes.get(index..index + needle.len()) == Some(needle)
+            && (index == 0 || !is_ident_byte(bytes[index - 1]))
+            && (index + needle.len() == bytes.len() || !is_ident_byte(bytes[index + needle.len()]))
+    })
+}
+
+/// Returns whether one byte can continue an ASCII Rust identifier.
+const fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Removes comments and quoted strings while retaining code bytes for keyword scanning.
+fn strip_rust_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut output = String::with_capacity(source.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
             }
+            output.push('\n');
+        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            let start = index;
+            index = skip_block_comment(bytes, index);
+            for byte in &bytes[start..index] {
+                output.push(if *byte == b'\n' { '\n' } else { ' ' });
+            }
+        } else if let Some(end) = skip_raw_string(bytes, index) {
+            output.push_str("\"\"");
+            index = end;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted_string(bytes, index);
+            output.push_str("\"\"");
+        } else {
+            let width = utf8_char_len(bytes[index]);
+            output.push_str(&source[index..index + width]);
+            index += width;
         }
-        i += 1;
     }
-    false
+    output
 }
 
-#[inline]
-const fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn strip_rust_comments_and_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+/// Skips nested block-comment bytes and returns the first byte after the outer terminator.
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut index = start + 2;
+    while index + 1 < bytes.len() && depth > 0 {
+        if bytes[index] == b'/' && bytes[index + 1] == b'*' {
+            depth += 1;
+            index += 2;
+        } else if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+            depth -= 1;
+            index += 2;
+        } else {
+            index += 1;
         }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth = 1usize;
-            i += 2;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        if let Some(next_i) = skip_raw_string(bytes, i) {
-            out.push_str("\"\"");
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = skip_quoted_string(bytes, i);
-            out.push_str("\"\"");
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
     }
-    out
+    index
 }
 
+/// Skips raw, byte-raw, or C-raw string syntax with any number of matching hash marks.
 fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
-    let r_pos = if bytes.get(start) == Some(&b'r') {
+    let raw_start = if bytes.get(start) == Some(&b'r') {
         start
     } else if matches!(bytes.get(start), Some(b'b' | b'c')) && bytes.get(start + 1) == Some(&b'r') {
         start + 1
@@ -270,27 +294,76 @@ fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     if start > 0 && is_ident_byte(bytes[start - 1]) {
         return None;
     }
-    let mut hashes = 0usize;
-    let mut p = r_pos + 1;
-    while bytes.get(p) == Some(&b'#') {
+    let mut hashes = 0;
+    let mut index = raw_start + 1;
+    while bytes.get(index) == Some(&b'#') {
         hashes += 1;
-        p += 1;
+        index += 1;
     }
-    if bytes.get(p) != Some(&b'"') {
+    if bytes.get(index) != Some(&b'"') {
         return None;
     }
-    p += 1;
-    while p < bytes.len() {
-        if bytes[p] == b'"' {
-            let mut close_hashes = 0usize;
-            while close_hashes < hashes && bytes.get(p + 1 + close_hashes) == Some(&b'#') {
-                close_hashes += 1;
-            }
-            if close_hashes == hashes {
-                return Some(p + 1 + hashes);
-            }
+    index += 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && (0..hashes).all(|offset| bytes.get(index + 1 + offset) == Some(&b'#'))
+        {
+            return Some(index + 1 + hashes);
         }
-        p += 1;
+        index += 1;
     }
     Some(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Confirms only exact single files and source-tree descendants are approved.
+    #[test]
+    fn unsafe_allowlist_excludes_crate_roots_and_test_directories() {
+        assert!(is_approved_unsafe_path(
+            "crates/kpui_platform_windows/src/window.rs"
+        ));
+        assert!(!is_approved_unsafe_path("crates/kpui_platform_windows/src"));
+        assert!(!is_approved_unsafe_path(
+            "crates/kpui_platform_windows/tests/window.rs"
+        ));
+        assert!(!is_approved_unsafe_path(
+            "crates/kpui_platform_windows/build.rs"
+        ));
+        assert!(is_approved_unsafe_path(
+            "tools/kpui_bench/src/alloc_probe.rs"
+        ));
+        assert!(!is_approved_unsafe_path("tools/kpui_bench/src/other.rs"));
+    }
+
+    /// Confirms Unicode strings and comments do not panic or trigger false unsafe detection.
+    #[test]
+    fn unsafe_scanner_skips_unicode_literals_and_comments() {
+        assert!(!contains_unsafe_usage(
+            "// 中文 \nconst TEXT: &str = \"unsafe { }\";\nfn safe() {}"
+        ));
+        assert!(contains_unsafe_usage(
+            "fn bad() { unsafe { core::hint::unreachable_unchecked() } }"
+        ));
+        assert!(contains_unsafe_usage("#![allow(unsafe_code)]"));
+    }
+
+    /// Confirms CJK comment scanning allows literal text and rejects actual comment content.
+    #[test]
+    fn cjk_scanner_distinguishes_comment_tokens_from_literals() {
+        assert_eq!(
+            find_cjk_comment_line("const TEXT: &str = \"中文\";\n// English -> ok"),
+            None
+        );
+        assert_eq!(
+            find_cjk_comment_line("fn demo() {}\n/// 中文注释\n"),
+            Some(2)
+        );
+        assert_eq!(
+            find_cjk_comment_line("/* outer\n /* nested */ 中文 */\n"),
+            Some(2)
+        );
+    }
 }
