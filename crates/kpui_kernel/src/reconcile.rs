@@ -254,6 +254,82 @@ impl Kernel {
         self.scopes.get(id)
     }
 
+    /// Returns the actual committed slot slice for a live scope.
+    #[must_use]
+    pub fn committed_scope_slots(&self, scope: ScopeId) -> Option<&[Slot]> {
+        let record = self.scopes.get(scope)?;
+        self.slot_pool.get(record.committed.handle)
+    }
+
+    /// Returns dynamic payload bytes addressed by a committed text slot.
+    #[must_use]
+    pub fn committed_payload_slice(&self, scope: ScopeId, slot: &Slot) -> Option<&[u8]> {
+        if slot.kind != crate::slot::SlotKind::Text as u16 {
+            return None;
+        }
+        self.scopes
+            .get(scope)?
+            .committed
+            .payloads
+            .payload_bytes(slot.payload)
+    }
+
+    /// Returns committed UTF-8 text for a text slot, including static descriptors.
+    #[must_use]
+    pub fn committed_text(&self, scope: ScopeId, slot: &Slot) -> Option<&str> {
+        if slot.kind != crate::slot::SlotKind::Text as u16 {
+            return None;
+        }
+        self.scopes
+            .get(scope)?
+            .committed
+            .payloads
+            .get_text(slot.payload)
+    }
+
+    /// Returns the committed chunk generation as a scope revision.
+    #[must_use]
+    pub fn committed_scope_revision(&self, scope: ScopeId) -> Option<kpui_types::Revision> {
+        self.scopes
+            .get(scope)
+            .map(|record| kpui_types::Revision(u64::from(record.committed.generation)))
+    }
+
+    /// Returns route and registry identities for a committed slot's action bindings.
+    ///
+    /// The slot must come from this scope's committed slot slice. A valid unbound slot returns an empty iterator.
+    #[must_use]
+    pub fn committed_binding_routes(
+        &self,
+        scope: ScopeId,
+        slot: &Slot,
+    ) -> Option<impl Iterator<Item = (kpui_types::RouteId, RegistryId)> + '_> {
+        let record = self.scopes.get(scope)?;
+        let actions = record.committed.payloads.actions();
+        let bindings = if slot.binding == Slot::NONE_INDEX {
+            actions.get(0..0)?
+        } else {
+            let start = (slot.binding & 0xffff) as usize;
+            let count = (slot.binding >> 16) as usize;
+            let end = start.checked_add(count)?;
+            actions.get(start..end)?
+        };
+        let registry_id = record.committed.registry_id;
+        if !bindings.is_empty() && registry_id.is_none() {
+            return None;
+        }
+        Some(
+            bindings
+                .iter()
+                .filter_map(move |binding| registry_id.map(|owner| (binding.route, owner))),
+        )
+    }
+
+    /// Iterates every live scope handle without allocating.
+    pub fn committed_scopes(&self) -> impl Iterator<Item = ScopeId> + '_ {
+        self.scopes.iter()
+    }
+
     /// Checks whether a node handle resolves to a live arena entry.
     #[must_use]
     pub fn is_node_alive(&self, id: NodeId) -> bool {

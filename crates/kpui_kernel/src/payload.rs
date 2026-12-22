@@ -359,6 +359,18 @@ impl ScopePayloadBank {
         self.bytes.len()
     }
 
+    /// Returns the dynamic bytes addressed by a text descriptor, if it is not static.
+    #[must_use]
+    pub(crate) fn payload_bytes(&self, index: u32) -> Option<&[u8]> {
+        if index & 0x8000_0000 != 0 {
+            return None;
+        }
+        let &(offset, len) = self.ranges.get(index as usize)?;
+        let start = offset as usize;
+        let end = start.checked_add(len as usize)?;
+        self.bytes.get(start..end)
+    }
+
     /// Returns all mount descriptors.
     #[must_use]
     pub fn mounts(&self) -> &[MountDescriptor] {

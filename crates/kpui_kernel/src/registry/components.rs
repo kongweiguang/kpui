@@ -211,4 +211,18 @@ impl Registry {
             })
             .collect()
     }
+
+    /// Returns unique owner scopes with mounted component instances in stable raw-ID order.
+    #[must_use]
+    pub fn mounted_component_scopes(&self) -> Vec<ScopeId> {
+        let mut scopes = self
+            .component_arena
+            .instances
+            .values()
+            .map(|instance| instance.scope)
+            .collect::<Vec<_>>();
+        scopes.sort_unstable_by_key(|scope| scope.raw());
+        scopes.dedup();
+        scopes
+    }
 }

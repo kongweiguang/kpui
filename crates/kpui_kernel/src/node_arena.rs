@@ -301,6 +301,16 @@ impl ScopeArena {
             .flatten()
     }
 
+    /// Iterates live scope handles without allocating or visiting retired records.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ScopeId> + '_ {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let raw_index = u32::try_from(index).ok()?;
+            let generation = NonZeroU32::new(slot.generation)?;
+            slot.value.as_ref()?;
+            Some(ScopeId::new(raw_index, generation))
+        })
+    }
+
     /// Returns mutable scope metadata only for a live matching generation.
     pub(crate) fn get_mut(&mut self, id: ScopeId) -> Option<&mut ScopeRecord> {
         let slot = self.slots.get_mut(id.index() as usize)?;

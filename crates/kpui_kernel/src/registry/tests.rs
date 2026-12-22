@@ -2,6 +2,8 @@
 
 //! Unit tests for multi-domain rollback, pre-tx snapshot reads, foreign `Registry` isolation, and independent route generation recycling.
 
+mod committed_state;
+
 use super::*;
 use crate::context::{
     ActionPayload, ComponentError, Effect, MountCtx, ReadCtx, RegisterError, Tx, UnmountCtx,

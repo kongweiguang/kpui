@@ -14,7 +14,7 @@ use crate::driver::{
 };
 use crate::route::{RouteArena, SignalArena};
 use crate::store::StoreState;
-use crate::subscription::SubscriptionGraph;
+use crate::subscription::{SubscriptionGraph, SubscriptionKey};
 use core::any::{Any, TypeId};
 use core::fmt;
 use core::marker::PhantomData;
@@ -325,9 +325,17 @@ impl Registry {
     pub fn replace_scope_subscriptions(
         &mut self,
         scope: kpui_types::ScopeId,
-        keys: &[crate::subscription::SubscriptionKey],
+        keys: &[SubscriptionKey],
     ) {
         self.subscriptions.replace_scope(scope, keys);
+    }
+
+    /// Iterates the registered topic subscriptions for one scope without allocating.
+    pub fn scope_subscriptions(
+        &self,
+        scope: kpui_types::ScopeId,
+    ) -> impl Iterator<Item = SubscriptionKey> + '_ {
+        self.subscriptions.scope_subscriptions(scope)
     }
 
     /// Removes every reverse-indexed topic edge for a scope.

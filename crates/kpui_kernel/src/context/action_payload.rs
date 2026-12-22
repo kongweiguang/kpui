@@ -197,6 +197,8 @@ pub enum ComponentError {
     UpdateFailed(&'static str),
     /// Custom scene primitives emitted by the component contain non-finite coordinates.
     InvalidGeometry,
+    /// No mounted component state is registered for the requested scope.
+    MissingScope,
     /// Internal type-erased slot does not match the driver type.
     TypeMismatch,
 }
@@ -207,6 +209,7 @@ impl fmt::Display for ComponentError {
             Self::MountFailed(msg) => write!(f, "component mount failed: {msg}"),
             Self::UpdateFailed(msg) => write!(f, "component update failed: {msg}"),
             Self::InvalidGeometry => write!(f, "component custom paint geometry is non-finite"),
+            Self::MissingScope => write!(f, "component scope has no mounted state"),
             Self::TypeMismatch => write!(f, "component driver type mismatch"),
         }
     }

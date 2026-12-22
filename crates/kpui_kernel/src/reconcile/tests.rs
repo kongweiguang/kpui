@@ -8,6 +8,7 @@ use crate::slot::SlotFlags;
 use core::fmt;
 use kpui_types::{NodeKey, RowKey, StyleId};
 
+mod committed_state;
 mod contracts;
 mod kernel;
 mod page_pool;

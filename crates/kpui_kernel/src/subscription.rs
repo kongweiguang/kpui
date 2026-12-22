@@ -237,6 +237,17 @@ impl SubscriptionGraph {
         self.reverse.get(&scope).map_or(0, Vec::len)
     }
 
+    /// Iterates the exact registered topic keys for one scope without allocating.
+    pub(crate) fn scope_subscriptions(
+        &self,
+        scope: ScopeId,
+    ) -> impl Iterator<Item = SubscriptionKey> + '_ {
+        self.reverse
+            .get(&scope)
+            .into_iter()
+            .flat_map(|edges| edges.iter().map(|edge| edge.key))
+    }
+
     /// Returns the number of scopes subscribed to a domain topic.
     #[must_use]
     pub fn subscriber_count(&self, key: SubscriptionKey) -> usize {
