@@ -1,34 +1,61 @@
 // @author kongweiguang
 
-//! Windows native `DirectWrite` text backend with zero bundled dictionaries (implements the open `kpui_text::TextBackend` strategy contract).
+#![deny(unsafe_code)]
 
-use kpui_text::{
-    DeterministicMetricsModel, GlyphBitmap, GlyphRasterRequest, ParagraphLayout, ParagraphRequest,
-    TextBackend, TextError, TextProfile, layout_with_metrics_model, rasterize_synthetic_glyph,
+//! Zero-dictionary native Windows DirectWrite backend for `kpui_text`.
+
+pub use kpui_text::{
+    GlyphBitmap, GlyphPixelFormat, GlyphRasterRequest, ParagraphLayout, ParagraphRequest,
+    TextBackend, TextError, TextProfile,
 };
+#[cfg(not(windows))]
 use std::sync::Arc;
 
-/// `DirectWrite` text layout strategy adapter (strictly preserves the same hard-break and ink-overhang invariants prior to `WP-14` native COM shaping).
+#[cfg(windows)]
+mod cache_bridge;
+#[cfg(windows)]
+mod com;
+#[cfg(windows)]
+mod raster;
+#[cfg(windows)]
+mod shaper;
+#[cfg(windows)]
+mod utf16;
+
+#[cfg(windows)]
+pub use cache_bridge::DirectWriteBackend;
+#[cfg(windows)]
+pub use com::live_com_objects;
+
+#[cfg(windows)]
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
+
+#[cfg(not(windows))]
 #[derive(Debug, Default)]
 pub struct DirectWriteBackend;
 
+#[cfg(not(windows))]
 impl DirectWriteBackend {
-    const MODEL: DeterministicMetricsModel = DeterministicMetricsModel {
-        ascii_width_factor: 0.6,
-        wide_width_factor: 1.0,
-        line_height_min_factor: 1.4,
-        aa_fringe_px: 1.0,
-        italic_overhang_factor: 0.25,
-        backend_salt: 0x4457_5249_5445_5733,
-    };
-
-    /// Creates a `DirectWrite` text backend instance.
+    /// Creates a platform placeholder that reports native text as unavailable.
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
+
+    /// Returns the platform availability error for this Windows-only backend.
+    pub fn try_new() -> Result<Self, TextError> {
+        Err(TextError::BackendUnavailable)
+    }
+
+    /// Reports that Windows font collections cannot be refreshed on this target.
+    pub fn notify_font_collection_changed(&self) -> Result<kpui_types::Revision, TextError> {
+        Err(TextError::BackendUnavailable)
+    }
 }
 
+#[cfg(not(windows))]
 impl TextBackend for DirectWriteBackend {
     fn profile(&self) -> TextProfile {
         TextProfile::Native
@@ -36,33 +63,12 @@ impl TextBackend for DirectWriteBackend {
 
     fn layout_paragraph(
         &self,
-        request: &ParagraphRequest,
+        _request: &ParagraphRequest,
     ) -> Result<Arc<ParagraphLayout>, TextError> {
-        layout_with_metrics_model(request, Self::MODEL)
+        Err(TextError::BackendUnavailable)
     }
 
-    fn rasterize(&self, request: &GlyphRasterRequest) -> Result<GlyphBitmap, TextError> {
-        rasterize_synthetic_glyph(request)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kpui_text::TextSpanStyle;
-    use kpui_types::Px;
-
-    #[test]
-    fn directwrite_backend_respects_hard_line_breaks_and_overhang_ink_bounds() {
-        let backend = DirectWriteBackend::new();
-        let req = ParagraphRequest::new(
-            "first line\nsecond line\n",
-            TextSpanStyle::new(Px(14.0)).with_italic(true),
-        );
-        let layout = backend.layout_paragraph(&req).unwrap();
-        assert_eq!(layout.metrics().line_count(), 3);
-        assert!(
-            layout.metrics().ink_bounds().size.width.0 > layout.metrics().advance_bounds().width.0
-        );
+    fn rasterize(&self, _request: &GlyphRasterRequest) -> Result<GlyphBitmap, TextError> {
+        Err(TextError::BackendUnavailable)
     }
 }
