@@ -1,16 +1,21 @@
 // @author kongweiguang
 
-//! Exclusive non-`Clone` VRAM lease `ResourceLease`, frame pin guard `PinnedResourceGuard`, and `GpuResourceLedger` with in-flight deferred retirement.
+//! Linear VRAM accounting, immediate frame pins, deferred retirement, and explicit fence completion.
 
+mod stats;
+mod submission;
 mod types;
 
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub use submission::{PinnedResourceGuard, SubmissionLease};
 
 pub use types::{
-    DeviceGeneration, LeaseState, RenderError, ResourceId, ResourceLease, SubmissionId,
+    DeviceGeneration, LeaseState, RenderError, ResourceId, ResourceLease, RetireDisposition,
+    RetireError, SubmissionId,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -18,115 +23,52 @@ struct LeaseRecord {
     device: DeviceGeneration,
     bytes: u64,
     pin_count: u32,
+    last_submission: SubmissionId,
     state: LeaseState,
-    orphaned: bool,
 }
 
 #[derive(Debug)]
-struct LedgerInner {
+struct LedgerState {
+    device_generation: DeviceGeneration,
+    next_resource_id: Option<NonZeroU64>,
+    active_unretired_bytes: u64,
+    pending_retirement_bytes: u64,
+    pooled_free_bytes: u64,
+    device_lost_orphaned_bytes: u64,
+    high_water_bytes: u64,
+    alloc_failure_count: u64,
+    completed_submission: SubmissionId,
+    records: HashMap<ResourceId, LeaseRecord>,
+    in_flight: HashMap<SubmissionId, Vec<ResourceId>>,
+}
+
+/// Shared state identity used by frame guards and submission registration.
+#[derive(Debug)]
+pub(crate) struct LedgerInner {
     ledger_id: NonZeroU64,
-    live_bytes: AtomicU64,
-    pending_retirement_bytes: AtomicU64,
-    peak_bytes: AtomicU64,
-    orphaned_bytes: AtomicU64,
-    device_generation: AtomicU64,
-    next_resource_id: AtomicU64,
-    table: Mutex<HashMap<ResourceId, LeaseRecord>>,
+    state: Mutex<LedgerState>,
+}
+
+impl LedgerInner {
+    fn lock(&self) -> MutexGuard<'_, LedgerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 static NEXT_LEDGER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_ledger_id() -> NonZeroU64 {
-    let raw = NEXT_LEDGER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+    let result =
+        NEXT_LEDGER_INSTANCE_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        });
+    let raw = result.unwrap_or(u64::MAX);
     NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN)
 }
 
-/// RAII resource pin guard held by the current frame or an in-flight submission (non-`Clone`).
-///
-/// Invariant: whether `FrameResources` is dropped on mid-`RenderBackend::prepare` rollback or `SubmissionLease` is released after the GPU fence completes,
-/// `Drop` decrements `pin_count` and settles the final byte accounting as soon as a `PendingRetirement` entry reaches zero.
-#[derive(Debug)]
-pub struct PinnedResourceGuard {
-    inner: Arc<LedgerInner>,
-    resource_id: ResourceId,
-}
-
-impl PinnedResourceGuard {
-    /// Returns the pinned resource ID.
-    #[inline]
-    #[must_use]
-    pub const fn resource_id(&self) -> ResourceId {
-        self.resource_id
-    }
-}
-
-impl Drop for PinnedResourceGuard {
-    fn drop(&mut self) {
-        let mut table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(rec) = table.get_mut(&self.resource_id) else {
-            return;
-        };
-        rec.pin_count = rec.pin_count.saturating_sub(1);
-        if rec.pin_count == 0 && rec.state == LeaseState::PendingRetirement {
-            let bytes = rec.bytes;
-            let was_orphaned = rec.orphaned;
-            table.remove(&self.resource_id);
-            let prev_pend = self.inner.pending_retirement_bytes.load(Ordering::Acquire);
-            self.inner
-                .pending_retirement_bytes
-                .store(prev_pend.saturating_sub(bytes), Ordering::Release);
-            if was_orphaned {
-                let prev_orph = self.inner.orphaned_bytes.load(Ordering::Acquire);
-                self.inner
-                    .orphaned_bytes
-                    .store(prev_orph.saturating_sub(bytes), Ordering::Release);
-            } else {
-                let prev_live = self.inner.live_bytes.load(Ordering::Acquire);
-                self.inner
-                    .live_bytes
-                    .store(prev_live.saturating_sub(bytes), Ordering::Release);
-            }
-        }
-    }
-}
-
-/// Collection of resource leases for an in-flight GPU submission bound to a `SubmissionId` (dropped to batch-unpin after fence completion).
-#[derive(Debug)]
-pub struct SubmissionLease {
-    submission_id: SubmissionId,
-    guards: Vec<PinnedResourceGuard>,
-}
-
-impl SubmissionLease {
-    /// Constructs an in-flight submission lease bundle promoted from `PreparedFrame`.
-    #[must_use]
-    pub const fn new(submission_id: SubmissionId, guards: Vec<PinnedResourceGuard>) -> Self {
-        Self {
-            submission_id,
-            guards,
-        }
-    }
-
-    /// Returns the corresponding GPU submission batch ID.
-    #[inline]
-    #[must_use]
-    pub const fn submission_id(&self) -> SubmissionId {
-        self.submission_id
-    }
-
-    /// Returns the number of resources pinned in flight.
-    #[inline]
-    #[must_use]
-    pub fn pinned_count(&self) -> usize {
-        self.guards.len()
-    }
-}
-
-/// Real-time exact VRAM and graphics resource ledger (authoritatively tracks `ledger_id`, `pin_count`, and `PendingRetirement` deferred retirement).
+/// Exact VRAM ledger with mutually exclusive active and pending-retirement byte buckets.
 #[derive(Debug)]
 pub struct GpuResourceLedger {
     inner: Arc<LedgerInner>,
@@ -139,247 +81,295 @@ impl Default for GpuResourceLedger {
 }
 
 impl GpuResourceLedger {
-    /// Creates an empty ledger initialized at `DeviceGeneration(1)`.
+    /// Creates an empty ledger at `DeviceGeneration::INITIAL`.
     #[must_use]
     pub fn new() -> Self {
         Self {
             inner: Arc::new(LedgerInner {
                 ledger_id: alloc_ledger_id(),
-                live_bytes: AtomicU64::new(0),
-                pending_retirement_bytes: AtomicU64::new(0),
-                peak_bytes: AtomicU64::new(0),
-                orphaned_bytes: AtomicU64::new(0),
-                device_generation: AtomicU64::new(DeviceGeneration::INITIAL.0),
-                next_resource_id: AtomicU64::new(1),
-                table: Mutex::new(HashMap::new()),
+                state: Mutex::new(LedgerState {
+                    device_generation: DeviceGeneration::INITIAL,
+                    next_resource_id: NonZeroU64::new(1),
+                    active_unretired_bytes: 0,
+                    pending_retirement_bytes: 0,
+                    pooled_free_bytes: 0,
+                    device_lost_orphaned_bytes: 0,
+                    high_water_bytes: 0,
+                    alloc_failure_count: 0,
+                    completed_submission: SubmissionId(0),
+                    records: HashMap::new(),
+                    in_flight: HashMap::new(),
+                }),
             }),
         }
     }
 
-    /// Returns this ledger's unique instance ID.
-    #[inline]
+    /// Returns this logical ledger's unique instance ID.
     #[must_use]
     pub fn id(&self) -> NonZeroU64 {
         self.inner.ledger_id
     }
 
-    /// Records a `bytes` VRAM allocation and returns its unique non-`Clone` `ResourceLease`.
+    /// Records a GPU allocation and returns its exclusive lease.
     pub fn allocate(&self, bytes: u64) -> Result<ResourceLease, RenderError> {
+        let mut state = self.inner.lock();
         if bytes == 0 {
+            record_alloc_failure(&mut state);
             return Err(RenderError::ZeroByteAllocation);
         }
-        let mut table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cur_live = self.inner.live_bytes.load(Ordering::Acquire);
-        let new_live = cur_live
-            .checked_add(bytes)
-            .ok_or(RenderError::LedgerOverflow)?;
-        let device_gen = DeviceGeneration(self.inner.device_generation.load(Ordering::Acquire));
-        let id = ResourceId(self.inner.next_resource_id.fetch_add(1, Ordering::Relaxed));
-
-        self.inner.live_bytes.store(new_live, Ordering::Release);
-        self.inner.peak_bytes.fetch_max(new_live, Ordering::AcqRel);
-        table.insert(
+        let Some(id_raw) = state.next_resource_id else {
+            record_alloc_failure(&mut state);
+            return Err(RenderError::LedgerOverflow);
+        };
+        let Some(active) = state.active_unretired_bytes.checked_add(bytes) else {
+            record_alloc_failure(&mut state);
+            return Err(RenderError::LedgerOverflow);
+        };
+        let Some(total) = active.checked_add(state.pending_retirement_bytes) else {
+            record_alloc_failure(&mut state);
+            return Err(RenderError::LedgerOverflow);
+        };
+        let id = ResourceId(id_raw.get());
+        state.next_resource_id = id_raw.get().checked_add(1).and_then(NonZeroU64::new);
+        state.active_unretired_bytes = active;
+        state.high_water_bytes = state.high_water_bytes.max(total);
+        let generation = state.device_generation;
+        state.records.insert(
             id,
             LeaseRecord {
-                device: device_gen,
+                device: generation,
                 bytes,
                 pin_count: 0,
+                last_submission: SubmissionId(0),
                 state: LeaseState::Live,
-                orphaned: false,
             },
         );
-        drop(table);
-
         Ok(ResourceLease {
             id,
             ledger_id: self.inner.ledger_id,
-            device: device_gen,
+            device: generation,
             bytes,
             last_submission: SubmissionId(0),
         })
     }
 
-    /// Pins a live resource for the current frame (validates `ledger_id`, `DeviceGeneration`, and `LeaseState::Live`).
+    /// Pins a live allocation for the current frame.
     pub fn pin(&self, lease: &ResourceLease) -> Result<PinnedResourceGuard, RenderError> {
         if lease.ledger_id != self.inner.ledger_id {
             return Err(RenderError::ForeignLedgerLease(lease.id));
         }
-        let mut table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = table.get_mut(&lease.id) else {
+        let mut state = self.inner.lock();
+        let current = state.device_generation;
+        let Some(record) = state.records.get_mut(&lease.id) else {
             return Err(RenderError::ResourceNotLive(lease.id));
         };
+        if record.device != current
+            || lease.device != current
+            || record.state == LeaseState::OrphanedDeviceLost
+        {
+            return Err(RenderError::StaleDeviceGeneration {
+                lease_gen: lease.device,
+                current_gen: current,
+            });
+        }
         if record.state != LeaseState::Live {
             return Err(RenderError::ResourceNotLive(lease.id));
         }
-        let current_gen = DeviceGeneration(self.inner.device_generation.load(Ordering::Acquire));
-        if record.orphaned || record.device != current_gen || lease.device != current_gen {
-            return Err(RenderError::StaleDeviceGeneration {
-                lease_gen: lease.device,
-                current_gen,
-            });
+        if record.bytes != lease.bytes {
+            return Err(RenderError::ResourceNotLive(lease.id));
         }
         record.pin_count = record
             .pin_count
             .checked_add(1)
             .ok_or(RenderError::LedgerOverflow)?;
-        drop(table);
-
+        drop(state);
         Ok(PinnedResourceGuard {
             inner: Arc::clone(&self.inner),
             resource_id: lease.id,
+            active: true,
         })
     }
 
-    /// Requests retirement of a resource lease: if `pin_count > 0`, transitions to `PendingRetirement` without clearing in-flight bytes; otherwise releases immediately.
-    pub fn retire(&self, lease: ResourceLease) -> Result<(), RenderError> {
+    /// Requests retirement without consuming the lease on validation failure.
+    pub fn request_retire(&self, lease: ResourceLease) -> Result<RetireDisposition, RetireError> {
         if lease.ledger_id != self.inner.ledger_id {
-            return Err(RenderError::ForeignLedgerLease(lease.id));
-        }
-        let mut table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current_gen = DeviceGeneration(self.inner.device_generation.load(Ordering::Acquire));
-        let Some(record) = table.get_mut(&lease.id) else {
-            return Err(RenderError::DoubleRetire(lease.id));
-        };
-        if record.state != LeaseState::Live {
-            return Err(RenderError::DoubleRetire(lease.id));
-        }
-        if record.orphaned || record.device != current_gen {
-            let stale_gen = record.device;
-            if record.pin_count > 0 {
-                record.state = LeaseState::PendingRetirement;
-                let prev_pend = self.inner.pending_retirement_bytes.load(Ordering::Acquire);
-                self.inner
-                    .pending_retirement_bytes
-                    .store(prev_pend.saturating_add(record.bytes), Ordering::Release);
-            } else {
-                let bytes = record.bytes;
-                table.remove(&lease.id);
-                let prev_orph = self.inner.orphaned_bytes.load(Ordering::Acquire);
-                self.inner
-                    .orphaned_bytes
-                    .store(prev_orph.saturating_sub(bytes), Ordering::Release);
-            }
-            return Err(RenderError::StaleDeviceGeneration {
-                lease_gen: stale_gen,
-                current_gen,
+            let id = lease.id;
+            return Err(RetireError {
+                lease,
+                error: RenderError::ForeignLedgerLease(id),
             });
         }
-        if record.pin_count > 0 {
-            record.state = LeaseState::PendingRetirement;
-            let prev_pend = self.inner.pending_retirement_bytes.load(Ordering::Acquire);
-            self.inner
-                .pending_retirement_bytes
-                .store(prev_pend.saturating_add(record.bytes), Ordering::Release);
-            return Ok(());
+        let result = {
+            let mut state = self.inner.lock();
+            let current = state.device_generation;
+            let Some(record) = state.records.get(&lease.id).copied() else {
+                let id = lease.id;
+                return Err(RetireError {
+                    lease,
+                    error: RenderError::DoubleRetire(id),
+                });
+            };
+            if record.device != current
+                || lease.device != current
+                || record.state == LeaseState::OrphanedDeviceLost
+            {
+                Err(RenderError::StaleDeviceGeneration {
+                    lease_gen: lease.device,
+                    current_gen: current,
+                })
+            } else if record.state != LeaseState::Live || record.bytes != lease.bytes {
+                Err(RenderError::DoubleRetire(lease.id))
+            } else if record.pin_count == 0 && record.last_submission <= state.completed_submission
+            {
+                let Some(active) = state.active_unretired_bytes.checked_sub(record.bytes) else {
+                    return Err(RetireError {
+                        lease,
+                        error: RenderError::LedgerOverflow,
+                    });
+                };
+                state.active_unretired_bytes = active;
+                state.records.remove(&lease.id);
+                Ok(RetireDisposition::Retired)
+            } else {
+                let Some(active) = state.active_unretired_bytes.checked_sub(record.bytes) else {
+                    return Err(RetireError {
+                        lease,
+                        error: RenderError::LedgerOverflow,
+                    });
+                };
+                let Some(pending) = state.pending_retirement_bytes.checked_add(record.bytes) else {
+                    return Err(RetireError {
+                        lease,
+                        error: RenderError::LedgerOverflow,
+                    });
+                };
+                if let Some(current_record) = state.records.get_mut(&lease.id) {
+                    current_record.state = LeaseState::PendingRetirement;
+                }
+                state.active_unretired_bytes = active;
+                state.pending_retirement_bytes = pending;
+                Ok(RetireDisposition::PendingRetirement)
+            }
+        };
+        result.map_err(|error| RetireError { lease, error })
+    }
+
+    /// Compatibility retirement API; stale orphan bytes are explicitly reclaimed when no pins remain.
+    pub fn retire(&self, lease: ResourceLease) -> Result<(), RenderError> {
+        match self.request_retire(lease) {
+            Ok(_) => Ok(()),
+            Err(failure) => {
+                if matches!(failure.error, RenderError::StaleDeviceGeneration { .. }) {
+                    let _ = self.retire_orphaned(failure.lease);
+                }
+                Err(failure.error)
+            }
         }
-        let bytes = record.bytes;
-        table.remove(&lease.id);
-        let prev_live = self.inner.live_bytes.load(Ordering::Acquire);
-        self.inner
-            .live_bytes
-            .store(prev_live.saturating_sub(bytes), Ordering::Release);
+    }
+
+    /// Explicitly releases a device-lost allocation after confirming that no frame pins remain.
+    pub fn retire_orphaned(&self, lease: ResourceLease) -> Result<(), RetireError> {
+        if lease.ledger_id != self.inner.ledger_id {
+            let id = lease.id;
+            return Err(RetireError {
+                lease,
+                error: RenderError::ForeignLedgerLease(id),
+            });
+        }
+        let mut state = self.inner.lock();
+        let Some(record) = state.records.get(&lease.id).copied() else {
+            let id = lease.id;
+            return Err(RetireError {
+                lease,
+                error: RenderError::DoubleRetire(id),
+            });
+        };
+        if record.state != LeaseState::OrphanedDeviceLost || record.pin_count != 0 {
+            let id = lease.id;
+            return Err(RetireError {
+                lease,
+                error: RenderError::ResourceNotLive(id),
+            });
+        }
+        let Some(orphaned) = state.device_lost_orphaned_bytes.checked_sub(record.bytes) else {
+            return Err(RetireError {
+                lease,
+                error: RenderError::LedgerOverflow,
+            });
+        };
+        state.device_lost_orphaned_bytes = orphaned;
+        state.records.remove(&lease.id);
         Ok(())
     }
 
-    /// Advances the device generation on driver reset (`Device Lost`) and moves previous-generation allocations into `orphaned_bytes`.
-    pub fn bump_device_generation(&self) -> DeviceGeneration {
-        let mut table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_gen = DeviceGeneration(
-            self.inner
-                .device_generation
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1),
-        );
-        let mut moved_to_orphaned = 0u64;
-        for record in table.values_mut() {
-            if !record.orphaned && record.device != next_gen {
-                record.orphaned = true;
-                moved_to_orphaned = moved_to_orphaned.saturating_add(record.bytes);
+    /// Completes exactly one registered GPU submission and releases only that submission's pins.
+    pub fn complete_submission(&self, lease: SubmissionLease) -> Result<(), RenderError> {
+        if !lease.registered {
+            return Err(RenderError::UnknownSubmission(lease.submission_id));
+        }
+        if lease.ledger_id != Some(self.inner.ledger_id) {
+            return Err(RenderError::ForeignSubmission(lease.submission_id));
+        }
+        let mut state = self.inner.lock();
+        let Some(ids) = state.in_flight.get(&lease.submission_id).cloned() else {
+            return Err(RenderError::UnknownSubmission(lease.submission_id));
+        };
+        let mut counts = HashMap::<ResourceId, u32>::new();
+        for id in &ids {
+            let Some(next) = counts.get(id).copied().unwrap_or(0u32).checked_add(1) else {
+                return Err(RenderError::LedgerOverflow);
+            };
+            counts.insert(*id, next);
+        }
+        for (id, count) in &counts {
+            if state
+                .records
+                .get(id)
+                .is_none_or(|record| record.pin_count < *count)
+            {
+                return Err(RenderError::LedgerOverflow);
             }
         }
-        let prev_live = self.inner.live_bytes.load(Ordering::Acquire);
-        self.inner.live_bytes.store(
-            prev_live.saturating_sub(moved_to_orphaned),
-            Ordering::Release,
-        );
-        let prev_orph = self.inner.orphaned_bytes.load(Ordering::Acquire);
-        self.inner.orphaned_bytes.store(
-            prev_orph.saturating_add(moved_to_orphaned),
-            Ordering::Release,
-        );
-        next_gen
+        state.in_flight.remove(&lease.submission_id);
+        state.completed_submission = state.completed_submission.max(lease.submission_id);
+        for (id, count) in counts {
+            if let Some(record) = state.records.get_mut(&id)
+                && let Some(remaining) = record.pin_count.checked_sub(count)
+            {
+                record.pin_count = remaining;
+            }
+            settle_record(&mut state, id);
+        }
+        Ok(())
     }
+}
 
-    /// Bytes in use for the active device generation (includes `PendingRetirement` bytes still pinned by in-flight frames).
-    #[inline]
-    #[must_use]
-    pub fn live_bytes(&self) -> u64 {
-        self.inner.live_bytes.load(Ordering::Acquire)
+fn settle_record(state: &mut LedgerState, id: ResourceId) {
+    let Some(record) = state.records.get(&id).copied() else {
+        return;
+    };
+    if record.pin_count != 0 || record.last_submission > state.completed_submission {
+        return;
     }
-
-    /// Bytes awaiting deferred retirement after `retire` until the last in-flight frame/submission guard drops.
-    #[inline]
-    #[must_use]
-    pub fn pending_retirement_bytes(&self) -> u64 {
-        self.inner.pending_retirement_bytes.load(Ordering::Acquire)
+    match record.state {
+        LeaseState::PendingRetirement => {
+            if let Some(next) = state.pending_retirement_bytes.checked_sub(record.bytes) {
+                state.pending_retirement_bytes = next;
+                state.records.remove(&id);
+            }
+        }
+        LeaseState::OrphanedDeviceLost => {
+            if let Some(next) = state.device_lost_orphaned_bytes.checked_sub(record.bytes) {
+                state.device_lost_orphaned_bytes = next;
+                state.records.remove(&id);
+            }
+        }
+        LeaseState::Live | LeaseState::Released => {}
     }
+}
 
-    /// High-water mark of live VRAM bytes observed over the ledger's lifetime.
-    #[inline]
-    #[must_use]
-    pub fn peak_bytes(&self) -> u64 {
-        self.inner.peak_bytes.load(Ordering::Acquire)
-    }
-
-    /// Orphaned resource bytes not yet reclaimed after device loss.
-    #[inline]
-    #[must_use]
-    pub fn orphaned_bytes(&self) -> u64 {
-        self.inner.orphaned_bytes.load(Ordering::Acquire)
-    }
-
-    /// Queries the current active frame pin count for the given resource.
-    #[must_use]
-    pub fn pin_count(&self, id: ResourceId) -> u32 {
-        let table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table.get(&id).map_or(0, |r| r.pin_count)
-    }
-
-    /// Queries the current lifecycle state of the given resource (returns `LeaseState::Released` once fully freed).
-    #[must_use]
-    pub fn lease_state(&self, id: ResourceId) -> LeaseState {
-        let table = self
-            .inner
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table.get(&id).map_or(LeaseState::Released, |r| r.state)
-    }
-
-    /// Returns the active graphics device generation.
-    #[inline]
-    #[must_use]
-    pub fn device_generation(&self) -> DeviceGeneration {
-        DeviceGeneration(self.inner.device_generation.load(Ordering::Acquire))
+fn record_alloc_failure(state: &mut LedgerState) {
+    if let Some(next) = state.alloc_failure_count.checked_add(1) {
+        state.alloc_failure_count = next;
     }
 }

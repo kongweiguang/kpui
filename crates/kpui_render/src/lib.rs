@@ -1,20 +1,27 @@
 // @author kongweiguang
 
+#![deny(unsafe_code)]
+
 //! Render backend execution contract `RenderBackend`, generational VRAM ledger `GpuResourceLedger`, and three-tier open/closed extension seams.
 
+pub mod atlas;
+pub mod color_pipe;
 pub mod ledger;
 #[cfg(test)]
 mod ledger_tests;
 pub mod seams;
 
+use crate::ledger::LedgerInner;
 use core::fmt;
-use kpui_scene::SurfaceId;
 use kpui_types::Revision;
+use std::sync::Arc;
 
+pub use atlas::{AtlasError, AtlasPageFormat, AtlasPageId, GlyphAtlas, GlyphLocation, GlyphMode};
 pub use kpui_scene::FramePlan;
+pub use kpui_types::SurfaceId;
 pub use ledger::{
     DeviceGeneration, GpuResourceLedger, LeaseState, PinnedResourceGuard, RenderError, ResourceId,
-    ResourceLease, SubmissionId, SubmissionLease,
+    ResourceLease, RetireDisposition, RetireError, SubmissionId, SubmissionLease,
 };
 pub use seams::{
     CanvasCtx, CanvasError, CanvasPainter, ExternalSurface, ImportCtx, PassEncoder,
@@ -118,12 +125,11 @@ impl<'a> FrameResources<'a> {
     /// Transfers ownership of all acquired `PinnedResourceGuard`s into a submittable `PreparedFrame`.
     #[must_use]
     pub fn into_prepared_frame(self, revision: Revision, op_count: u32) -> PreparedFrame {
-        let pinned_resources = u32::try_from(self.pinned_guards.len()).unwrap_or(u32::MAX);
         PreparedFrame {
             revision,
             op_count,
-            pinned_resources,
             pinned_guards: self.pinned_guards,
+            ledger_inner: Some(self.ledger.inner_handle()),
         }
     }
 }
@@ -133,19 +139,19 @@ impl<'a> FrameResources<'a> {
 pub struct PreparedFrame {
     revision: Revision,
     op_count: u32,
-    pinned_resources: u32,
     pinned_guards: Vec<PinnedResourceGuard>,
+    ledger_inner: Option<Arc<LedgerInner>>,
 }
 
 impl PreparedFrame {
     /// Constructs a prepared frame token for simple backends with no external pinned resources.
     #[must_use]
-    pub const fn new(revision: Revision, op_count: u32, pinned_resources: u32) -> Self {
+    pub const fn new(revision: Revision, op_count: u32, _pinned_resources: u32) -> Self {
         Self {
             revision,
             op_count,
-            pinned_resources,
             pinned_guards: Vec::new(),
+            ledger_inner: None,
         }
     }
 
@@ -163,14 +169,48 @@ impl PreparedFrame {
 
     /// Returns the number of resources pinned for this frame.
     #[must_use]
-    pub const fn pinned_resources(&self) -> u32 {
-        self.pinned_resources
+    pub fn pinned_resources(&self) -> u32 {
+        u32::try_from(self.pinned_guards.len()).unwrap_or(u32::MAX)
     }
 
-    /// Moves all pin guards during `submit` into an in-flight submission lease bundle bound to `submission_id`.
-    #[must_use]
+    /// Moves this frame's real pins into a ledger-owned submission record.
     pub fn into_submission_lease(self, submission_id: SubmissionId) -> SubmissionLease {
-        SubmissionLease::new(submission_id, self.pinned_guards)
+        let Some(inner) = self.ledger_inner else {
+            return SubmissionLease::unbound(submission_id);
+        };
+        inner
+            .register_submission(submission_id, self.pinned_guards)
+            .unwrap_or_else(|_| SubmissionLease::unbound(submission_id))
+    }
+}
+
+impl From<CanvasError> for RenderError {
+    fn from(error: CanvasError) -> Self {
+        match error {
+            CanvasError::NonFiniteGeometry => {
+                Self::ExtensionFailed("canvas geometry is non-finite")
+            }
+            CanvasError::InvalidStrokeWidth => {
+                Self::ExtensionFailed("canvas stroke width is invalid")
+            }
+            CanvasError::CommandLimitExceeded => {
+                Self::ExtensionFailed("canvas command limit exceeded")
+            }
+            CanvasError::PainterRejected(reason) => Self::ExtensionFailed(reason),
+        }
+    }
+}
+
+impl From<SurfaceError> for RenderError {
+    fn from(error: SurfaceError) -> Self {
+        match error {
+            SurfaceError::InvalidDimensions => {
+                Self::ExtensionFailed("external surface dimensions are invalid")
+            }
+            SurfaceError::StaleDeviceGeneration { .. } => Self::DeviceLost,
+            SurfaceError::Unavailable => Self::ExtensionFailed("external surface is unavailable"),
+            SurfaceError::ImportFailed(reason) => Self::ExtensionFailed(reason),
+        }
     }
 }
 
