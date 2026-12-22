@@ -15,6 +15,8 @@ impl StateMask {
     pub const NONE: Self = Self(0);
     /// Pointer hover state.
     pub const HOVER: Self = Self(1 << 0);
+    /// Compatibility alias for `HOVER`.
+    pub const HOVERED: Self = Self::HOVER;
     /// Pointer or keyboard pressed/active state.
     pub const ACTIVE: Self = Self(1 << 1);
     /// Logical focus owner state.

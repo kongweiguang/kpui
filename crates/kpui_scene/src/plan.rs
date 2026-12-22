@@ -20,7 +20,7 @@ impl fmt::Display for SceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidViewport => write!(f, "scene viewport dimensions must exceed 0 px"),
-            Self::UnknownSurface(id) => write!(f, "unknown scene surface {}", id.0),
+            Self::UnknownSurface(id) => write!(f, "unknown scene surface {}", id.raw()),
         }
     }
 }

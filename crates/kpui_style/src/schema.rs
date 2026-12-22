@@ -23,6 +23,8 @@ pub enum DisplayMode {
     Stack,
     /// Parent-local absolute positioning removed from normal flow.
     Absolute,
+    /// Overlay container whose children are positioned over the same content region.
+    Overlay,
     /// Viewport-clipped scrolling container.
     Scroll,
     /// Custom solver registered via the open `LayoutAlgorithm` extension point.

@@ -7,17 +7,9 @@ pub mod surface;
 use core::fmt;
 use kpui_types::{Point, Px, Rect, ScaleFactor, Size};
 
+pub use kpui_types::{PopupId, WindowId};
+
 pub use surface::{CoalescedWaker, SurfaceExtent, WindowConfig};
-
-/// Unique handle for a logical window.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct WindowId(pub u64);
-
-/// Unique handle for a popup/popover surface that may extend beyond the main window bounds.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PopupId(pub u64);
 
 /// Event-loop wait timeout deadline (monotonic milliseconds; private field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,8 +77,8 @@ impl fmt::Display for PlatformError {
             Self::SurfaceDimensionOutOfRange { width, height } => {
                 write!(f, "surface dimensions {width}x{height} exceed 16384 limit")
             }
-            Self::UnknownWindow(id) => write!(f, "unknown window id {}", id.0),
-            Self::UnknownPopup(id) => write!(f, "unknown popup id {}", id.0),
+            Self::UnknownWindow(id) => write!(f, "unknown window id {}", id.raw()),
+            Self::UnknownPopup(id) => write!(f, "unknown popup id {}", id.raw()),
             Self::HostClosed => write!(f, "platform host event loop is closed"),
             Self::BackendFailure(msg) => write!(f, "platform backend failure: {msg}"),
         }

@@ -209,12 +209,16 @@ struct ExternalVideoSurface {
 }
 
 impl ExternalSurface for ExternalVideoSurface {
+    #[allow(
+        clippy::unwrap_used,
+        reason = "The external-consumer fixture uses a fixed nonzero generation seed"
+    )]
     fn acquire(&mut self, cx: &mut ImportCtx) -> Result<SurfaceLease, SurfaceError> {
         if cx.device_generation().0 == 0 {
             return Err(SurfaceError::Unavailable);
         }
         Ok(SurfaceLease::new(
-            SurfaceId(1),
+            SurfaceId::new(1, NonZeroU32::new(1).unwrap()),
             Size::new(DevicePx(1920), DevicePx(1080)),
             self.rev,
         ))
@@ -232,18 +236,22 @@ impl ExternalSurface for ExternalVideoSurface {
 // 7. Platform & Popup Host Family: PlatformHost + PlatformPopupHost
 #[derive(Debug, Default)]
 struct ExternalHeadlessHost {
-    windows: u64,
-    popups: u64,
+    windows: u32,
+    popups: u32,
 }
 
 impl PlatformHost for ExternalHeadlessHost {
+    #[allow(
+        clippy::unwrap_used,
+        reason = "The external-consumer fixture uses a fixed nonzero generation seed"
+    )]
     fn create_window(&mut self, config: WindowConfig) -> Result<WindowId, PlatformError> {
         let sz = config.initial_size();
         if !sz.width.0.is_finite() || sz.width.0 <= 0.0 {
             return Err(PlatformError::InvalidWindowConfig);
         }
         self.windows += 1;
-        Ok(WindowId(self.windows))
+        Ok(WindowId::new(self.windows, NonZeroU32::new(1).unwrap()))
     }
 
     fn next_event(&mut self, _deadline: Option<Deadline>) -> Result<PlatformEvent, PlatformError> {
@@ -272,9 +280,13 @@ impl PlatformPopupHost for ExternalHeadlessHost {
         Some(Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0))
     }
 
+    #[allow(
+        clippy::unwrap_used,
+        reason = "The external-consumer fixture uses a fixed nonzero generation seed"
+    )]
     fn show_popup(&mut self, _frame: PopupFrame) -> Result<PopupId, PlatformError> {
         self.popups += 1;
-        Ok(PopupId(self.popups))
+        Ok(PopupId::new(self.popups, NonZeroU32::new(1).unwrap()))
     }
 
     fn update_popup(&mut self, _id: PopupId, _frame: PopupFrame) -> Result<(), PlatformError> {
@@ -355,6 +367,10 @@ fn external_consumer_instantiates_all_open_extension_families_via_public_api() {
     verify_text_and_platform_seams().unwrap();
 }
 
+#[allow(
+    clippy::unwrap_used,
+    reason = "The external-consumer fixture constructs a known valid glyph identifier"
+)]
 fn verify_text_and_platform_seams() -> Result<(), Box<dyn core::error::Error>> {
     // Family 6: TextBackend via checked public ParagraphLayout::build_checked
     let text_backend = ExternalMockTextBackend;
@@ -362,7 +378,11 @@ fn verify_text_and_platform_seams() -> Result<(), Box<dyn core::error::Error>> {
     let req = ParagraphRequest::with_default_style(Arc::<str>::from("line1\nline2"), Px(14.0));
     let para = text_backend.layout_paragraph(&req)?;
     assert_eq!(para.metrics().line_count(), 2);
-    let bmp = text_backend.rasterize(&GlyphRasterRequest::new(GlyphCacheId(1), 65, Px(14.0)))?;
+    let bmp = text_backend.rasterize(&GlyphRasterRequest::new(
+        GlyphCacheId::new(1).unwrap(),
+        65,
+        Px(14.0),
+    ))?;
     assert_eq!(bmp.width_px(), 14);
 
     // Family 7: PlatformHost + PlatformPopupHost

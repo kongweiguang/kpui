@@ -6,7 +6,10 @@ use crate::palette::{ColorVal, ThemeTokenId};
 use crate::schema::{DisplayMode, LayoutStyle, PaintStyle, ScrollGutterPolicy, Sizing};
 use crate::variants::{PaintOverride, StyleEntry, VariantSet};
 use core::fmt;
-use kpui_types::{Corners, Edges, Px, StyleId, mix64};
+use kpui_types::{Corners, Edges, MAX_LAYOUT_EXTENT_PX, Px, StyleId, mix64};
+
+const MIN_GROW_WEIGHT: f32 = 1e-4;
+const MAX_GROW_WEIGHT: f32 = 1e6;
 
 /// Error returned during style interning validation or resolution.
 #[non_exhaustive]
@@ -20,6 +23,10 @@ pub enum StyleError {
     MinExceedsMax,
     /// `Percent` value is negative.
     InvalidPercent,
+    /// Nonzero `Grow` weight is outside the supported inclusive range.
+    OutOfRangeWeight,
+    /// A layout extent exceeds `MAX_LAYOUT_EXTENT_PX`.
+    ExtentOutOfDomain,
     /// `AspectRatio` is `<= 0.0`.
     InvalidAspectRatio,
     /// `opacity` is outside the closed interval `0.0..=1.0`.
@@ -39,6 +46,11 @@ impl fmt::Display for StyleError {
             Self::NegativeDimension => write!(f, "style dimension must be non-negative"),
             Self::MinExceedsMax => write!(f, "minimum constraint exceeds maximum constraint"),
             Self::InvalidPercent => write!(f, "percentage sizing must be finite and >= 0.0"),
+            Self::OutOfRangeWeight => write!(f, "nonzero grow weight must be within 1e-4..=1e6"),
+            Self::ExtentOutOfDomain => write!(
+                f,
+                "layout extent must be within -{MAX_LAYOUT_EXTENT_PX}..={MAX_LAYOUT_EXTENT_PX}"
+            ),
             Self::InvalidAspectRatio => write!(f, "aspect ratio must be finite and > 0.0"),
             Self::InvalidOpacity => write!(f, "opacity must be finite within 0.0..=1.0"),
             Self::UnknownStyleId(id) => write!(f, "unknown style id {}", id.0),
@@ -59,17 +71,26 @@ fn canon_f32(v: f32) -> Result<f32, StyleError> {
 }
 
 #[inline]
+/// Canonicalizes a non-negative extent and rejects values outside the shared layout domain.
 fn canon_non_neg_px(px: Px) -> Result<Px, StyleError> {
     let v = canon_f32(px.0)?;
     if v < 0.0 {
         return Err(StyleError::NegativeDimension);
     }
+    if v > MAX_LAYOUT_EXTENT_PX {
+        return Err(StyleError::ExtentOutOfDomain);
+    }
     Ok(Px(v))
 }
 
+/// Keeps signed margins within the supported `[-MAX_LAYOUT_EXTENT_PX, MAX_LAYOUT_EXTENT_PX]` domain.
 #[inline]
 fn canon_signed_px(px: Px) -> Result<Px, StyleError> {
-    Ok(Px(canon_f32(px.0)?))
+    let value = canon_f32(px.0)?;
+    if value.abs() > MAX_LAYOUT_EXTENT_PX {
+        return Err(StyleError::ExtentOutOfDomain);
+    }
+    Ok(Px(value))
 }
 
 fn canon_edges_non_neg(e: Edges<Px>) -> Result<Edges<Px>, StyleError> {
@@ -99,6 +120,7 @@ fn canon_corners(c: Corners<Px>) -> Result<Corners<Px>, StyleError> {
     ))
 }
 
+/// Canonicalizes one sizing constraint, including grow-weight and extent bounds.
 fn canon_sizing(sizing: Sizing) -> Result<Sizing, StyleError> {
     match sizing {
         Sizing::Fixed(px) => Ok(Sizing::Fixed(canon_non_neg_px(px)?)),
@@ -125,6 +147,9 @@ fn canon_sizing(sizing: Sizing) -> Result<Sizing, StyleError> {
             let cw = canon_f32(weight)?;
             if cw < 0.0 {
                 return Err(StyleError::NegativeDimension);
+            }
+            if cw != 0.0 && !(MIN_GROW_WEIGHT..=MAX_GROW_WEIGHT).contains(&cw) {
+                return Err(StyleError::OutOfRangeWeight);
             }
             let cmin = min.map(canon_non_neg_px).transpose()?;
             let cmax = max.map(canon_non_neg_px).transpose()?;
@@ -157,6 +182,7 @@ fn canon_opacity(opacity: f32) -> Result<f32, StyleError> {
     Ok(co)
 }
 
+/// Validates layout and paint values and canonicalizes every float before hashing.
 pub(crate) fn canonicalize_entry(entry: StyleEntry) -> Result<StyleEntry, StyleError> {
     let l = entry.layout();
     let cl = LayoutStyle::new()
@@ -172,6 +198,9 @@ pub(crate) fn canonicalize_entry(entry: StyleEntry) -> Result<StyleEntry, StyleE
     let font_px = canon_f32(p.font_size().0)?;
     if font_px <= 0.0 {
         return Err(StyleError::NegativeDimension);
+    }
+    if font_px > MAX_LAYOUT_EXTENT_PX {
+        return Err(StyleError::ExtentOutOfDomain);
     }
     let cp = PaintStyle::new()
         .with_background(p.background())
@@ -196,6 +225,12 @@ pub(crate) fn canonicalize_entry(entry: StyleEntry) -> Result<StyleEntry, StyleE
         }
         if let Some(op) = ov.opacity() {
             cov = cov.with_opacity(canon_opacity(op)?);
+        }
+        if let Some(widths) = ov.border_widths() {
+            cov = cov.with_border_widths(canon_edges_non_neg(widths)?);
+        }
+        if let Some(radii) = ov.corner_radii() {
+            cov = cov.with_corner_radii(canon_corners(radii)?);
         }
         cv = cv.with_rule(mask, cov);
     }
@@ -234,6 +269,59 @@ impl HashAcc {
         }
     }
 
+    /// Feeds an optional color with a presence tag so absent and transparent overrides remain distinct.
+    fn feed_optional_color_val(&mut self, value: Option<ColorVal>) {
+        match value {
+            Some(color) => {
+                self.feed_u64(1);
+                self.feed_color_val(color);
+            }
+            None => self.feed_u64(0),
+        }
+    }
+
+    /// Feeds an optional opacity with a presence tag.
+    fn feed_optional_f32(&mut self, value: Option<f32>) {
+        match value {
+            Some(number) => {
+                self.feed_u64(1);
+                self.feed_f32(number);
+            }
+            None => self.feed_u64(0),
+        }
+    }
+
+    /// Feeds optional edge widths with a presence tag and fixed top-right-bottom-left order.
+    fn feed_optional_edges(&mut self, value: Option<Edges<Px>>) {
+        match value {
+            Some(edges) => {
+                self.feed_u64(1);
+                for edge in [edges.top, edges.right, edges.bottom, edges.left] {
+                    self.feed_f32(edge.0);
+                }
+            }
+            None => self.feed_u64(0),
+        }
+    }
+
+    /// Feeds optional corner radii with a presence tag and fixed clockwise order.
+    fn feed_optional_corners(&mut self, value: Option<Corners<Px>>) {
+        match value {
+            Some(corners) => {
+                self.feed_u64(1);
+                for radius in [
+                    corners.top_left,
+                    corners.top_right,
+                    corners.bottom_right,
+                    corners.bottom_left,
+                ] {
+                    self.feed_f32(radius.0);
+                }
+            }
+            None => self.feed_u64(0),
+        }
+    }
+
     fn feed_sizing(&mut self, s: Sizing) {
         match s {
             Sizing::Fixed(px) => {
@@ -264,67 +352,65 @@ impl HashAcc {
     }
 }
 
+/// Hashes a canonical style with explicit tags for enum variants and optional override fields.
 pub(crate) fn hash_canonical_entry(entry: &StyleEntry) -> u64 {
     let mut h = HashAcc::new();
-    let l = entry.layout();
-    let disp_tag = match l.display() {
-        DisplayMode::FlexRow => 1,
-        DisplayMode::FlexCol => 2,
-        DisplayMode::Stack => 3,
-        DisplayMode::Absolute => 4,
-        DisplayMode::Scroll => 5,
-        DisplayMode::Custom(id) => 0x100 | u64::from(id.0),
-    };
-    h.feed_u64(disp_tag);
-    h.feed_sizing(l.width());
-    h.feed_sizing(l.height());
-    for e in [l.padding(), l.margin()] {
-        for v in [e.top.0, e.right.0, e.bottom.0, e.left.0] {
-            h.feed_f32(v);
+    let layout = entry.layout();
+    match layout.display() {
+        DisplayMode::FlexRow => h.feed_u64(1),
+        DisplayMode::FlexCol => h.feed_u64(2),
+        DisplayMode::Stack => h.feed_u64(3),
+        DisplayMode::Absolute => h.feed_u64(4),
+        DisplayMode::Scroll => h.feed_u64(5),
+        DisplayMode::Overlay => h.feed_u64(6),
+        DisplayMode::Custom(id) => {
+            h.feed_u64(7);
+            h.feed_u64(u64::from(id.0));
         }
     }
-    h.feed_f32(l.gap().0);
-    let gutter_tag = match l.scroll_gutter() {
+    h.feed_sizing(layout.width());
+    h.feed_sizing(layout.height());
+    for edges in [layout.padding(), layout.margin()] {
+        for value in [edges.top, edges.right, edges.bottom, edges.left] {
+            h.feed_f32(value.0);
+        }
+    }
+    h.feed_f32(layout.gap().0);
+    let gutter_tag = match layout.scroll_gutter() {
         ScrollGutterPolicy::Reserved => 1,
         ScrollGutterPolicy::Overlay => 2,
         ScrollGutterPolicy::AutoFirstPass => 3,
     };
     h.feed_u64(gutter_tag);
 
-    let p = entry.paint();
-    h.feed_color_val(p.background());
-    h.feed_color_val(p.foreground());
-    h.feed_color_val(p.border_color());
-    for v in [
-        p.border_widths().top.0,
-        p.border_widths().right.0,
-        p.border_widths().bottom.0,
-        p.border_widths().left.0,
-        p.corner_radii().top_left.0,
-        p.corner_radii().top_right.0,
-        p.corner_radii().bottom_right.0,
-        p.corner_radii().bottom_left.0,
-        p.font_size().0,
-        p.opacity(),
+    let paint = entry.paint();
+    h.feed_color_val(paint.background());
+    h.feed_color_val(paint.foreground());
+    h.feed_color_val(paint.border_color());
+    for value in [
+        paint.border_widths().top.0,
+        paint.border_widths().right.0,
+        paint.border_widths().bottom.0,
+        paint.border_widths().left.0,
+        paint.corner_radii().top_left.0,
+        paint.corner_radii().top_right.0,
+        paint.corner_radii().bottom_right.0,
+        paint.corner_radii().bottom_left.0,
+        paint.font_size().0,
+        paint.opacity(),
     ] {
-        h.feed_f32(v);
+        h.feed_f32(value);
     }
 
     h.feed_u64(entry.variants().rules().len() as u64);
-    for &(mask, ref ov) in entry.variants().rules() {
+    for &(mask, ref override_values) in entry.variants().rules() {
         h.feed_u64(u64::from(mask.0));
-        if let Some(bg) = ov.background() {
-            h.feed_color_val(bg);
-        }
-        if let Some(fg) = ov.foreground() {
-            h.feed_color_val(fg);
-        }
-        if let Some(bc) = ov.border_color() {
-            h.feed_color_val(bc);
-        }
-        if let Some(op) = ov.opacity() {
-            h.feed_f32(op);
-        }
+        h.feed_optional_color_val(override_values.background());
+        h.feed_optional_color_val(override_values.foreground());
+        h.feed_optional_color_val(override_values.border_color());
+        h.feed_optional_f32(override_values.opacity());
+        h.feed_optional_edges(override_values.border_widths());
+        h.feed_optional_corners(override_values.corner_radii());
     }
     h.0
 }

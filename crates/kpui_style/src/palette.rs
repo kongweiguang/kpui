@@ -141,6 +141,22 @@ impl Palette {
         p
     }
 
+    /// Builds a built-in light productivity palette with all core semantic tokens populated.
+    #[must_use]
+    pub fn light_default() -> Self {
+        let mut palette = Self::new();
+        palette.slots = vec![
+            Some(Color::from_rgba8_unpremultiplied(250, 250, 252, 255)),
+            Some(Color::from_rgba8_unpremultiplied(255, 255, 255, 255)),
+            Some(Color::from_rgba8_unpremultiplied(29, 36, 51, 255)),
+            Some(Color::from_rgba8_unpremultiplied(21, 94, 239, 255)),
+            Some(Color::from_rgba8_unpremultiplied(152, 162, 179, 255)),
+            Some(Color::from_rgba8_unpremultiplied(220, 235, 255, 255)),
+            Some(Color::from_rgba8_unpremultiplied(180, 35, 24, 255)),
+        ];
+        palette
+    }
+
     /// Inserts or updates a semantic token color; advances `revision` only when the value actually changes to avoid redundant repaints.
     pub fn set(&mut self, token: ThemeTokenId, color: Color) -> Result<(), StyleError> {
         let idx = usize::from(token.0);
@@ -169,5 +185,29 @@ impl Palette {
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Confirms all core tokens are populated and differ from the dark palette.
+    #[test]
+    fn light_default_populates_core_tokens_and_differs_from_dark_default() {
+        let light = Palette::light_default();
+        let dark = Palette::dark_default();
+        for token in [
+            ThemeTokenId::BACKGROUND,
+            ThemeTokenId::SURFACE,
+            ThemeTokenId::FOREGROUND,
+            ThemeTokenId::PRIMARY,
+            ThemeTokenId::BORDER,
+            ThemeTokenId::ACCENT,
+            ThemeTokenId::DANGER,
+        ] {
+            assert!(light.get(token).is_some());
+        }
+        assert_ne!(light, dark);
     }
 }

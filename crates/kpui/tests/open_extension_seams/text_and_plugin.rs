@@ -85,7 +85,8 @@ impl TextBackend for ExternalMockTextBackend {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "external test helper assembling LineMetrics + PositionedGlyphRun"
+    clippy::unwrap_used,
+    reason = "The external test helper assembles glyph runs with a fixed nonzero cache ID"
 )]
 fn push_mock_line(
     full_text: &str,
@@ -105,7 +106,7 @@ fn push_mock_line(
     let mut x = 0.0f32;
     for (rel, ch) in full_text[start..end].char_indices() {
         glyphs.push(PositionedGlyph {
-            cache_id: GlyphCacheId(0x9000 + u64::from(u32::from(ch))),
+            cache_id: GlyphCacheId::new(0x9000 + u64::from(u32::from(ch))).unwrap(),
             glyph_id: u32::from(ch),
             byte_offset: start + rel,
             char_byte_len: ch.len_utf8() as u8,

@@ -69,7 +69,8 @@ pub mod prelude {
     };
     pub use kpui_types::{
         ActionId, Affine2D, AssetId, ClipId, Color, Corners, DevicePx, DirtyFlags, DocPx, Edges,
-        GlyphCacheId, NodeId, NodeKey, Point, Px, Rect, Revision, RouteId, RowKey, ScaleFactor,
-        ScopeId, SignalId, Size, SourceSite, StateMask, StyleId, TopicId, TransformId,
+        GlyphCacheId, ImeTargetSnapshot, LocalNodeKey, MAX_LAYOUT_EXTENT_PX, NodeId, NodeKey,
+        Point, PopupId, Px, Rect, Revision, RouteId, RowKey, ScaleFactor, ScopeId, SignalId, Size,
+        SourceSite, StateMask, StyleId, SurfaceId, TopicId, TransformId, WindowId,
     };
 }

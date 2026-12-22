@@ -4,6 +4,7 @@
 
 use crate::paragraph::{ParagraphRequest, WrapMode};
 use crate::{GlyphRasterRequest, TextError};
+use core::num::NonZeroU64;
 use kpui_types::{Color, GlyphCacheId, NodeKey, Px, ScaleFactor, mix64};
 use std::sync::Arc;
 
@@ -161,7 +162,11 @@ impl GlyphRasterKey {
         let h1 = mix64(backend_salt ^ self.font_id);
         let h2 = mix64(h1 ^ ((self.glyph_id as u64) << 17) ^ packed_style);
         let final_hash = mix64(h2 ^ self.features);
-        GlyphCacheId(if final_hash == 0 { 1 } else { final_hash })
+        let nz = match NonZeroU64::new(final_hash) {
+            Some(v) => v,
+            None => NonZeroU64::MIN,
+        };
+        GlyphCacheId::from_nonzero(nz)
     }
 }
 

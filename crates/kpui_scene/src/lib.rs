@@ -7,6 +7,7 @@ pub mod plan;
 use kpui_types::{ClipId, Color, GlyphCacheId, TransformId};
 
 pub use kpui_layout::ScrollStrategy;
+pub use kpui_types::SurfaceId;
 pub use plan::{FramePlan, SceneError, SceneStore};
 
 /// Maximum number of retained damage rectangles for partial redraw.
@@ -216,11 +217,6 @@ pub struct LayerId(pub u32);
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PassId(pub u32);
-
-/// Logical identifier for a render target or embedded external surface.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct SurfaceId(pub u32);
 
 /// Scene render operation stream with explicit barrier boundaries (fixes `A10` and `A11`).
 ///

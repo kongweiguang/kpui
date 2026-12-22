@@ -3,8 +3,10 @@
 //! Three strongly typed pixel coordinate spaces, 2D affine transforms, and fractional-DPI shared-edge geometry primitives.
 
 mod dpi;
+mod ime;
 
 pub use dpi::{GeometryError, ScaleFactor};
+pub use ime::{ImeTargetSnapshot, MAX_LAYOUT_EXTENT_PX};
 
 /// Window logical pixels (layout coordinates before DPI scaling).
 #[repr(transparent)]
@@ -115,6 +117,19 @@ impl Rect<Px> {
             && self.size.height.0 >= 0.0
             && self.max_x().is_finite()
             && self.max_y().is_finite()
+    }
+
+    /// Checks whether finite, non-negative rectangle geometry fits the shared single-box layout domain.
+    #[inline]
+    #[must_use]
+    pub fn is_within_layout_extent(self) -> bool {
+        self.is_valid_finite()
+            && self.origin.x.0.abs() <= MAX_LAYOUT_EXTENT_PX
+            && self.origin.y.0.abs() <= MAX_LAYOUT_EXTENT_PX
+            && self.size.width.0 <= MAX_LAYOUT_EXTENT_PX
+            && self.size.height.0 <= MAX_LAYOUT_EXTENT_PX
+            && self.max_x().abs() <= MAX_LAYOUT_EXTENT_PX
+            && self.max_y().abs() <= MAX_LAYOUT_EXTENT_PX
     }
 
     /// Returns the intersection with a clip rectangle, used to detect interactive controls clipped out by an ancestor (`KUI005`).
@@ -274,7 +289,7 @@ impl Affine2D {
         }
         let [a, b, c, d, tx, ty] = self.0;
         let det = f64::from(a) * f64::from(d) - f64::from(b) * f64::from(c);
-        if !det.is_finite() || det.abs() <= 1e-12 {
+        if !det.is_finite() || det.abs() <= 1e-6 {
             return None;
         }
         let inv_det = 1.0 / det;
@@ -290,84 +305,4 @@ impl Affine2D {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn doc_px_preserves_subpixel_precision_at_30_million_pixels() {
-        let origin = DocPx(30_000_000.0);
-        let row_y = DocPx(30_000_028.25);
-        let local = row_y.to_viewport_local(origin);
-        assert!((local.0 - 28.25).abs() < 1e-5);
-    }
-
-    #[test]
-    fn rect_is_valid_finite_rejects_sum_overflow_to_infinity() {
-        let huge = Rect::from_xywh(f32::MAX, 0.0, f32::MAX, 10.0);
-        assert!(!huge.is_valid_finite());
-        assert!(Rect::from_xywh(10.0, 20.0, 300.0, 120.0).is_valid_finite());
-    }
-
-    #[test]
-    fn shared_edge_snapping_eliminates_fractional_dpi_seam_cracks() {
-        let widths = [1.0f32, 1.0, 3.0, 7.5, 11.25, 19.75, 42.5];
-        for factor in [1.25, 1.5, 1.75] {
-            let scale = ScaleFactor::new(factor).unwrap();
-            let mut cursor = 0.0f32;
-            let mut snapped = Vec::new();
-            for w in widths {
-                let r = Rect::from_xywh(cursor, 0.0, w, 24.0);
-                snapped.push(scale.snap_rect_to_device(r).unwrap());
-                cursor += w;
-            }
-            for pair in snapped.windows(2) {
-                let prev_right = pair[0].origin.x.0 + pair[0].size.width.0;
-                assert_eq!(prev_right, pair[1].origin.x.0, "seam crack at {factor}x");
-            }
-            let total_parent = scale
-                .snap_rect_to_device(Rect::from_xywh(0.0, 0.0, cursor, 24.0))
-                .unwrap();
-            let last = snapped.last().unwrap();
-            assert_eq!(
-                last.origin.x.0 + last.size.width.0,
-                total_parent.size.width.0
-            );
-        }
-    }
-
-    #[test]
-    fn snap_partition_edges_closes_decimal_125x_seam_and_negative_half_tie() {
-        let scale = ScaleFactor::new(1.25).unwrap();
-        // Negative half-integer tie: -0.4 * 1.25 = -0.5 -> floor(-0.5 + 0.5) == 0 (never -1).
-        assert_eq!(scale.snap_edge(-0.4).unwrap(), DevicePx(0));
-        assert_eq!(scale.snap_edge(-1.2).unwrap(), DevicePx(-1));
-
-        // Codex P1-02 decimal seam regression: start = 0.7f32, spans = [0.5f32, 0.8f32] at 1.25x.
-        let mut edges = Vec::new();
-        scale
-            .snap_partition_edges(Px(0.7), &[Px(0.5), Px(0.8)], &mut edges)
-            .unwrap();
-        assert_eq!(edges.len(), 3);
-        let child0_left = edges[0].0;
-        let child0_right = edges[1].0;
-        let child1_left = edges[1].0;
-        let child1_right = edges[2].0;
-        assert_eq!(child0_right, child1_left);
-        assert_eq!(
-            (child0_right - child0_left) + (child1_right - child1_left),
-            child1_right - child0_left
-        );
-    }
-
-    #[test]
-    fn affine2d_inverse_handles_valid_and_singular_matrices() {
-        let m = Affine2D::from_coeffs([2.0, 0.0, 0.0, 4.0, 10.0, -8.0]);
-        let p = Point::new(Px(3.0), Px(5.0));
-        let tp = m.transform_point(p);
-        let inv = m.inverse().unwrap();
-        let back = inv.transform_point(tp);
-        assert!((back.x.0 - p.x.0).abs() < 1e-5);
-        assert!((back.y.0 - p.y.0).abs() < 1e-5);
-        assert!(Affine2D::scale(0.0, 1.0).inverse().is_none());
-    }
-}
+mod tests;

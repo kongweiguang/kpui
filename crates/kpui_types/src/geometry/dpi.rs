@@ -9,7 +9,7 @@ use core::fmt;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GeometryError {
-    /// DPI scale factor is non-finite or outside the valid physical range `[0.25, 8.0]`.
+    /// DPI scale factor is non-finite or outside the valid physical range `(0.0, 16.0]`.
     InvalidScaleFactor(f64),
     /// Input logical coordinates contain `NaN`, `Inf`, or a negative dimension.
     NonFiniteCoordinate,
@@ -21,7 +21,7 @@ impl fmt::Display for GeometryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidScaleFactor(s) => {
-                write!(f, "scale factor {s} must be finite within 0.25..=8.0")
+                write!(f, "scale factor {s} must be finite within (0.0, 16.0]")
             }
             Self::NonFiniteCoordinate => write!(f, "geometry contains non-finite or negative size"),
             Self::CoordinateOverflow => write!(f, "device pixel coordinate overflowed i32 range"),
@@ -31,7 +31,7 @@ impl fmt::Display for GeometryError {
 
 impl core::error::Error for GeometryError {}
 
-/// Validated display DPI scale factor constrained to the finite closed interval `0.25..=8.0`.
+/// Validated display DPI scale factor constrained to the finite interval `(0.0, 16.0]`.
 ///
 /// Rationale: on fractional scales (`125%`, `150%`, `175%`), rounding sibling `origin` and `width` independently
 /// creates `1px` seam cracks or overlapping blends; always snap accumulated `f64` logical edges via `snap_partition_edges` / `snap_edge`
@@ -49,20 +49,25 @@ impl Default for ScaleFactor {
 impl ScaleFactor {
     /// Standard `100%` (96 DPI) scale factor.
     pub const STANDARD_1X: Self = Self(1.0);
-    /// Minimum permitted physical scale factor.
-    pub const MIN: f64 = 0.25;
     /// Maximum permitted physical scale factor.
-    pub const MAX: f64 = 8.0;
+    pub const MAX: f64 = 16.0;
 
-    /// Validates and constructs a `ScaleFactor`, rejecting `NaN`, `Inf`, and values outside `0.25..=8.0`.
+    /// Validates and constructs a `ScaleFactor`, rejecting non-finite values and values outside `(0.0, 16.0]`.
     pub fn new(factor: f64) -> Result<Self, GeometryError> {
-        if !factor.is_finite() || !(Self::MIN..=Self::MAX).contains(&factor) {
+        if !factor.is_finite() || factor <= 0.0 || factor > Self::MAX {
             return Err(GeometryError::InvalidScaleFactor(factor));
         }
         Ok(Self(factor))
     }
 
     /// Returns the underlying `f64` scale multiplier.
+    #[inline]
+    #[must_use]
+    pub const fn value(self) -> f64 {
+        self.0
+    }
+
+    /// Alias for `value` retained for existing callers.
     #[inline]
     #[must_use]
     pub const fn get(self) -> f64 {
@@ -155,5 +160,23 @@ impl ScaleFactor {
             return Err(GeometryError::CoordinateOverflow);
         }
         Ok(DevicePx((raw as i32).max(1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks scale-factor rejection and acceptance at both bounds.
+    #[test]
+    fn scale_factor_validates_the_open_lower_and_closed_upper_bounds() {
+        for invalid in [0.0, -1.0, 16.001, f64::NAN, f64::INFINITY] {
+            assert!(ScaleFactor::new(invalid).is_err());
+        }
+        for valid in [1e-6, 1.0, 16.0] {
+            let scale = ScaleFactor::new(valid).unwrap();
+            assert_eq!(scale.value(), valid);
+            assert_eq!(scale.value(), scale.get());
+        }
     }
 }

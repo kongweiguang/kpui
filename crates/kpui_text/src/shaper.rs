@@ -369,7 +369,7 @@ mod tests {
             ink_bounds: Rect::from_xywh(0.0, 0.0, 40.0, 20.0),
         };
         let mk_glyph = |ch: char, byte_offset: usize, x: f32| PositionedGlyph {
-            cache_id: GlyphCacheId(1 + byte_offset as u64),
+            cache_id: GlyphCacheId::new(1 + byte_offset as u64).unwrap(),
             glyph_id: u32::from(ch),
             byte_offset,
             char_byte_len: ch.len_utf8() as u8,

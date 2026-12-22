@@ -1,25 +1,26 @@
 // @author kongweiguang
 
-//! Paint-only interaction pseudo-class overrides (`VariantSet`), full style entry (`StyleEntry`), and resolved style dirty diff (`ResolvedStyle`).
+//! State-based paint overrides, stable rule precedence, and the shared paint invalidation lattice.
 
 use crate::palette::ColorVal;
 use crate::schema::{LayoutStyle, PaintStyle};
 use kpui_types::{Color, Corners, DirtyFlags, Edges, Px, StateMask};
 
-/// Paint-only override for an interaction pseudo-class.
+/// Override values selected by an interaction pseudo-class rule.
 ///
-/// Design constraint: only colors and opacity may be overridden; mutating `LayoutStyle` or font size in `:hover` / `:active`
-/// is disallowed so pointer-hover fast paths never trigger reflow.
+/// Border metrics are included because state transitions can change layout and semantics as well as paint.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PaintOverride {
     background: Option<ColorVal>,
     foreground: Option<ColorVal>,
     border_color: Option<ColorVal>,
     opacity: Option<f32>,
+    border_widths: Option<Edges<Px>>,
+    corner_radii: Option<Corners<Px>>,
 }
 
 impl PaintOverride {
-    /// Creates an empty pseudo-class paint override.
+    /// Creates an empty pseudo-class override.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -27,6 +28,8 @@ impl PaintOverride {
             foreground: None,
             border_color: None,
             opacity: None,
+            border_widths: None,
+            corner_radii: None,
         }
     }
 
@@ -58,32 +61,58 @@ impl PaintOverride {
         self
     }
 
-    /// Returns the background override color.
+    /// Overrides all four border widths while the pseudo-class is active.
+    #[must_use]
+    pub const fn with_border_widths(mut self, border_widths: Edges<Px>) -> Self {
+        self.border_widths = Some(border_widths);
+        self
+    }
+
+    /// Overrides all four corner radii while the pseudo-class is active.
+    #[must_use]
+    pub const fn with_corner_radii(mut self, corner_radii: Corners<Px>) -> Self {
+        self.corner_radii = Some(corner_radii);
+        self
+    }
+
+    /// Returns the background override.
     #[must_use]
     pub const fn background(&self) -> Option<ColorVal> {
         self.background
     }
 
-    /// Returns the foreground override color.
+    /// Returns the foreground override.
     #[must_use]
     pub const fn foreground(&self) -> Option<ColorVal> {
         self.foreground
     }
 
-    /// Returns the border override color.
+    /// Returns the border color override.
     #[must_use]
     pub const fn border_color(&self) -> Option<ColorVal> {
         self.border_color
     }
 
-    /// Returns the opacity override value.
+    /// Returns the opacity override.
     #[must_use]
     pub const fn opacity(&self) -> Option<f32> {
         self.opacity
     }
+
+    /// Returns the border width override.
+    #[must_use]
+    pub const fn border_widths(&self) -> Option<Edges<Px>> {
+        self.border_widths
+    }
+
+    /// Returns the corner radius override.
+    #[must_use]
+    pub const fn corner_radii(&self) -> Option<Corners<Px>> {
+        self.corner_radii
+    }
 }
 
-/// Ordered set of paint-only pseudo-class rules layered by `StateMask`.
+/// Ordered pseudo-class rules with fixed semantic precedence and zero-allocation application.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VariantSet {
     rules: Vec<(StateMask, PaintOverride)>,
@@ -96,7 +125,7 @@ impl VariantSet {
         Self { rules: Vec::new() }
     }
 
-    /// Appends a paint-only override rule applied when `state.contains(mask)` (later higher-priority rules like `ACTIVE` override `HOVER`).
+    /// Appends a rule applied when `state` contains every bit in `mask`.
     #[must_use]
     pub fn with_rule(mut self, mask: StateMask, paint_override: PaintOverride) -> Self {
         if mask != StateMask::NONE {
@@ -105,33 +134,97 @@ impl VariantSet {
         self
     }
 
-    /// Returns the registered pseudo-class override rule slice.
+    /// Returns the registered pseudo-class rules in insertion order.
     #[must_use]
     pub fn rules(&self) -> &[(StateMask, PaintOverride)] {
         &self.rules
     }
 
-    /// Applies all rules matching `state` sequentially onto the base `PaintStyle`.
+    /// Applies matching rules from lowest to highest semantic precedence without allocating.
     #[must_use]
     pub fn apply(&self, state: StateMask, mut paint: PaintStyle) -> PaintStyle {
-        for &(mask, ref ov) in &self.rules {
-            if state.contains(mask) {
-                if let Some(bg) = ov.background {
-                    paint.background = bg;
+        for rank in 0u8..=5 {
+            for &(mask, ref override_values) in &self.rules {
+                if rule_priority(mask) != rank || !state.contains(mask) {
+                    continue;
                 }
-                if let Some(fg) = ov.foreground {
-                    paint.foreground = fg;
+                if let Some(value) = override_values.background {
+                    paint.background = value;
                 }
-                if let Some(bc) = ov.border_color {
-                    paint.border_color = bc;
+                if let Some(value) = override_values.foreground {
+                    paint.foreground = value;
                 }
-                if let Some(op) = ov.opacity {
-                    paint.opacity = op;
+                if let Some(value) = override_values.border_color {
+                    paint.border_color = value;
+                }
+                if let Some(value) = override_values.opacity {
+                    paint.opacity = value;
+                }
+                if let Some(value) = override_values.border_widths {
+                    paint.border_widths = value;
+                }
+                if let Some(value) = override_values.corner_radii {
+                    paint.corner_radii = value;
                 }
             }
         }
         paint
     }
+}
+
+/// Maps compound masks to their strongest state so insertion order cannot weaken standard pseudo-class precedence.
+const fn rule_priority(mask: StateMask) -> u8 {
+    if mask.contains(StateMask::DISABLED) {
+        5
+    } else if mask.contains(StateMask::ACTIVE) {
+        4
+    } else if mask.contains(StateMask::FOCUS_VISIBLE) {
+        3
+    } else if mask.contains(StateMask::SELECTED) {
+        2
+    } else if mask.contains(StateMask::HOVER) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Classifies changes to paint attributes using the shared invalidation lattice.
+pub(crate) fn classify_paint_diff(previous: &PaintStyle, next: &PaintStyle) -> DirtyFlags {
+    let mut flags = DirtyFlags::NONE;
+    if previous.background() != next.background()
+        || previous.foreground() != next.foreground()
+        || previous.border_color() != next.border_color()
+    {
+        flags |= DirtyFlags::PAINT | DirtyFlags::DAMAGE;
+    }
+    if previous.corner_radii() != next.corner_radii() {
+        flags |= DirtyFlags::PAINT | DirtyFlags::DAMAGE | DirtyFlags::SPATIAL;
+    }
+    if previous.opacity() != next.opacity() {
+        let crosses_threshold = (previous.opacity() == 1.0) != (next.opacity() == 1.0)
+            || (previous.opacity() == 0.0) != (next.opacity() == 0.0);
+        if crosses_threshold {
+            flags |= DirtyFlags::COMPOSITE
+                | DirtyFlags::SPATIAL
+                | DirtyFlags::SEMANTICS
+                | DirtyFlags::PAINT
+                | DirtyFlags::DAMAGE;
+        } else {
+            flags |= DirtyFlags::COMPOSITE | DirtyFlags::PAINT | DirtyFlags::DAMAGE;
+        }
+    }
+    if previous.border_widths() != next.border_widths()
+        || previous.font_size().0.to_bits() != next.font_size().0.to_bits()
+    {
+        flags |= DirtyFlags::MEASURE
+            | DirtyFlags::PLACE
+            | DirtyFlags::SPATIAL
+            | DirtyFlags::PAINT
+            | DirtyFlags::DAMAGE
+            | DirtyFlags::SEMANTICS;
+    }
+    flags
 }
 
 /// Complete style definition entry ready to be interned into `StyleTable`.
@@ -167,7 +260,7 @@ impl StyleEntry {
         self
     }
 
-    /// Sets the paint-only pseudo-class variant set.
+    /// Sets the pseudo-class variant set.
     #[must_use]
     pub fn with_variants(mut self, variants: VariantSet) -> Self {
         self.variants = variants;
@@ -255,43 +348,13 @@ impl ResolvedStyle {
         self.opacity
     }
 
-    /// Computes the minimal safe `DirtyFlags` set required between two `ResolvedStyle` snapshots.
-    ///
-    /// Invalidation rules (aligned 1:1 with spec volume `01` §6.2):
-    /// - Color-only changes (background/foreground/border color) -> `PAINT | DAMAGE`.
-    /// - Corner radius changes -> `PAINT | DAMAGE | SPATIAL` (affects rounded clipping and hit bounds).
-    /// - Opacity tweaks strictly inside `(0.0, 1.0)` on an existing isolated layer -> `COMPOSITE | PAINT | DAMAGE`.
-    /// - Opacity crossing the `1.0` group-isolation threshold or `0.0` full-transparency visibility boundary -> `COMPOSITE | SPATIAL | SEMANTICS | PAINT | DAMAGE`.
-    /// - Font size, border widths, or any `LayoutStyle` field change -> `MEASURE | PLACE | SPATIAL | PAINT | DAMAGE | SEMANTICS`.
+    /// Computes the minimal safe invalidation flags between two resolved snapshots.
     #[must_use]
     pub fn diff_dirty_flags(&self, newer: &Self) -> DirtyFlags {
-        let mut flags = DirtyFlags::NONE;
-        if self.background != newer.background
-            || self.foreground != newer.foreground
-            || self.border_color != newer.border_color
-        {
-            flags |= DirtyFlags::PAINT | DirtyFlags::DAMAGE;
-        }
-        if self.corner_radii != newer.corner_radii {
-            flags |= DirtyFlags::PAINT | DirtyFlags::DAMAGE | DirtyFlags::SPATIAL;
-        }
-        if self.opacity != newer.opacity {
-            let crosses_threshold = (self.opacity == 1.0) != (newer.opacity == 1.0)
-                || (self.opacity == 0.0) != (newer.opacity == 0.0);
-            if crosses_threshold {
-                flags |= DirtyFlags::COMPOSITE
-                    | DirtyFlags::SPATIAL
-                    | DirtyFlags::SEMANTICS
-                    | DirtyFlags::PAINT
-                    | DirtyFlags::DAMAGE;
-            } else {
-                flags |= DirtyFlags::COMPOSITE | DirtyFlags::PAINT | DirtyFlags::DAMAGE;
-            }
-        }
-        if self.layout != newer.layout
-            || self.border_widths != newer.border_widths
-            || self.font_size.0.to_bits() != newer.font_size.0.to_bits()
-        {
+        let previous = resolved_paint(self);
+        let next = resolved_paint(newer);
+        let mut flags = classify_paint_diff(&previous, &next);
+        if self.layout != newer.layout {
             flags |= DirtyFlags::MEASURE
                 | DirtyFlags::PLACE
                 | DirtyFlags::SPATIAL
@@ -303,86 +366,17 @@ impl ResolvedStyle {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::schema::Sizing;
-
-    fn sample_style() -> ResolvedStyle {
-        ResolvedStyle {
-            layout: LayoutStyle::new(),
-            background: Color::BLACK,
-            foreground: Color::WHITE,
-            border_color: Color::TRANSPARENT,
-            border_widths: Edges::all(Px(0.0)),
-            corner_radii: Corners::all(Px(0.0)),
-            font_size: Px(14.0),
-            opacity: 1.0,
-        }
-    }
-
-    fn assert_bidirectional(a: &ResolvedStyle, b: &ResolvedStyle, expected: DirtyFlags) {
-        assert_eq!(a.diff_dirty_flags(b), expected);
-        assert_eq!(b.diff_dirty_flags(a), expected);
-    }
-
-    #[test]
-    fn invalidation_classifier_matches_every_normative_row_bidirectionally() {
-        let base = sample_style();
-        assert_eq!(base.diff_dirty_flags(&base), DirtyFlags::NONE);
-
-        let mut bg = base;
-        bg.background = Color::from_rgba8_unpremultiplied(32, 64, 128, 255);
-        assert_bidirectional(&base, &bg, DirtyFlags::PAINT | DirtyFlags::DAMAGE);
-
-        let mut border_col = base;
-        border_col.border_color = Color::WHITE;
-        assert_bidirectional(&base, &border_col, DirtyFlags::PAINT | DirtyFlags::DAMAGE);
-
-        let mut radius = base;
-        radius.corner_radii = Corners::all(Px(6.0));
-        assert_bidirectional(
-            &base,
-            &radius,
-            DirtyFlags::PAINT | DirtyFlags::DAMAGE | DirtyFlags::SPATIAL,
-        );
-
-        let mut op_half = base;
-        op_half.opacity = 0.5;
-        let threshold_expected = DirtyFlags::COMPOSITE
-            | DirtyFlags::SPATIAL
-            | DirtyFlags::SEMANTICS
-            | DirtyFlags::PAINT
-            | DirtyFlags::DAMAGE;
-        assert_bidirectional(&base, &op_half, threshold_expected);
-
-        let mut op_six = base;
-        op_six.opacity = 0.6;
-        assert_bidirectional(
-            &op_half,
-            &op_six,
-            DirtyFlags::COMPOSITE | DirtyFlags::PAINT | DirtyFlags::DAMAGE,
-        );
-
-        let mut op_zero = base;
-        op_zero.opacity = 0.0;
-        assert_bidirectional(&op_half, &op_zero, threshold_expected);
-
-        let layout_expected = DirtyFlags::MEASURE
-            | DirtyFlags::PLACE
-            | DirtyFlags::SPATIAL
-            | DirtyFlags::PAINT
-            | DirtyFlags::DAMAGE
-            | DirtyFlags::SEMANTICS;
-
-        let mut border_w = base;
-        border_w.border_widths = Edges::all(Px(1.0));
-        assert_bidirectional(&base, &border_w, layout_expected);
-
-        let mut padded = base;
-        padded.layout = LayoutStyle::new()
-            .with_width(Sizing::Fixed(Px(160.0)))
-            .with_padding(Edges::all(Px(8.0)));
-        assert_bidirectional(&base, &padded, layout_expected);
-    }
+/// Converts resolved colors into literal paint values for the shared diff classifier.
+fn resolved_paint(style: &ResolvedStyle) -> PaintStyle {
+    PaintStyle::new()
+        .with_background(ColorVal::literal(style.background))
+        .with_foreground(ColorVal::literal(style.foreground))
+        .with_border_color(ColorVal::literal(style.border_color))
+        .with_border_widths(style.border_widths)
+        .with_corner_radii(style.corner_radii)
+        .with_font_size(style.font_size)
+        .with_opacity(style.opacity)
 }
+
+#[cfg(test)]
+mod tests;
