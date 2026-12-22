@@ -72,7 +72,7 @@ pub(crate) fn run_self_test(allocator: &CountingAlloc) -> Result<SelfTestReport,
     check_abi_invariants().map_err(internal_error)?;
     let ten_k_core_bytes = 10_000 * size_of::<kpui_kernel::Slot>()
         + 10_000 * size_of::<kpui_layout::LayoutBox>()
-        + 2_000 * size_of::<kpui_kernel::ActionBinding>()
+        + 2_000 * kpui_kernel::ACTION_BINDING_BYTES
         + 500 * size_of::<kpui_kernel::PropBinding>();
     verify_budget(
         "10k structural records",
@@ -110,6 +110,11 @@ pub(crate) fn run_self_test(allocator: &CountingAlloc) -> Result<SelfTestReport,
         warm_emit_commit::SAMPLE_COUNT,
     )
     .map_err(internal_error)?;
+    verify_budget(
+        "warmed emit/reconcile/reclaim steady-state allocation",
+        warm.alloc_bytes as usize,
+        0,
+    )?;
     let alloc_fail = verify_budget("deliberate steady allocation", 4096, 0);
     let binary_fail = verify_budget("deliberate binary cap", 2_500_001, 2_500_000);
     if alloc_fail.is_ok() || binary_fail.is_ok() {

@@ -1,40 +1,46 @@
 // @author kongweiguang
 
-//! Fixed-size integer-only 32-byte `Slot`, `SlotFlags`, 16-byte `ActionBinding`/`PropBinding`, and internal chunk handle ABI.
+//! Fixed-size integer-only slot ABI, registry-owned bound actions, and internal binding records.
 
+use crate::payload::EmitError;
+use core::mem::{align_of, size_of};
+use core::num::NonZeroU64;
 use kpui_types::{NodeKey, RouteId, SignalId, StyleId};
 
-/// Number of 32-byte `Slot` records per regular `64 KiB` page (`2,048 * 32 == 65,536`).
-pub const REGULAR_PAGE_SLOTS: usize = 2048;
+/// Number of 32-byte slots in a regular 64 KiB page.
+pub const REGULAR_PAGE_SLOTS: usize = 2_048;
 
-/// Maximum slots allowed per `ScopeId` (`u16::MAX == 65,535`, accommodating oversize 4,096-node plugin panels).
+/// Maximum number of slots in one scope.
 pub const MAX_SLOTS_PER_SCOPE: usize = u16::MAX as usize;
 
-/// Declarative node primitive kind (encoded in `Slot.kind: u16`).
+/// Unique owner identity attached to externally carried actions.
+pub type RegistryId = NonZeroU64;
+
+/// Declarative node primitive kind encoded in `Slot.kind`.
 #[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SlotKind {
     /// Layout and style container node.
     Container = 0,
-    /// Text paragraph leaf node (`payload` indexes the scope-local `ScopePayloadBank`).
+    /// Text paragraph leaf node.
     Text = 1,
     /// Vector or atlas icon leaf node.
     Icon = 2,
-    /// Lightweight embedded sub-scope mount point.
-    SubScope = 3,
-    /// Million-row sparse virtual list viewport node.
-    VirtualList = 4,
-    /// Retained-path 2D vector canvas node.
-    Canvas = 5,
-    /// External texture, video frame, or native child surface composition node.
+    /// Raster image leaf node.
+    Image = 3,
+    /// Retained path canvas node.
+    Canvas = 4,
+    /// Custom rendering pass node.
+    CustomPass = 5,
+    /// Imported external surface node.
     ExternalSurface = 6,
-    /// Strongly typed stateful `ComponentDriver` mount slot.
+    /// Stateful component mount node.
     Component = 7,
 }
 
 impl SlotKind {
-    /// Decodes a raw `u16` from `Slot.kind` into a `SlotKind`.
+    /// Decodes a raw ABI discriminant.
     #[inline]
     #[must_use]
     pub const fn from_raw(raw: u16) -> Option<Self> {
@@ -42,9 +48,9 @@ impl SlotKind {
             0 => Some(Self::Container),
             1 => Some(Self::Text),
             2 => Some(Self::Icon),
-            3 => Some(Self::SubScope),
-            4 => Some(Self::VirtualList),
-            5 => Some(Self::Canvas),
+            3 => Some(Self::Image),
+            4 => Some(Self::Canvas),
+            5 => Some(Self::CustomPass),
             6 => Some(Self::ExternalSurface),
             7 => Some(Self::Component),
             _ => None,
@@ -52,27 +58,24 @@ impl SlotKind {
     }
 }
 
-/// Orthogonal node attribute bit flags encoded in `Slot.flags: u16`.
-///
-/// Rationale: physically separates the `ROW_KEYED` namespace produced by `SlotWriter::begin_row` from static
-/// `NodeKey::from_str` keys so an arbitrary 64-bit FNV string hash can never falsely collide with a bijective `RowKey`
-/// under the same parent (fixes `A02`).
+/// Orthogonal node attribute bits encoded in `Slot.flags`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SlotFlags;
 
 impl SlotFlags {
-    /// No special flags set.
+    /// No special flags.
     pub const NONE: u16 = 0;
-    /// Slot key originates from the `RowKey` namespace (physically isolated from static string/sub-index keys).
+    /// Key belongs to the persistent row namespace.
     pub const ROW_KEYED: u16 = 1 << 0;
-    /// Off-viewport overscan buffer row in a virtual list (exempts empty clip hitboxes from `KUI005`).
-    pub const OVERSCAN: u16 = 1 << 1;
+    /// Slot has one or more property bindings.
+    pub const HAS_PROP_BINDING: u16 = 1 << 1;
+    /// Slot may receive keyboard focus.
+    pub const FOCUSABLE: u16 = 1 << 2;
+    /// Slot is an off-viewport overscan row.
+    pub const OVERSCAN: u16 = 1 << 3;
 }
 
-/// Declarative UI slot (strictly 32 bytes, integer-only with zero padding or float fields).
-///
-/// Constraint: fits exactly one slot per half `64B` cache line; pure integers avoid float `NaN`/`-0.0` and uninitialized
-/// padding bytes breaking chunk equality checks, with zero `Drop` overhead.
+/// Integer-only retained node record with a frozen 32-byte C layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -87,10 +90,10 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// `u32` sentinel indicating no child, no sibling, or no action binding.
+    /// Sentinel for an absent child, sibling, or action binding.
     pub const NONE_INDEX: u32 = u32::MAX;
 
-    /// Constructs a default leaf or empty container slot with `first_child`, `next_sibling`, and `binding` set to `NONE_INDEX`.
+    /// Creates a leaf or empty container slot.
     #[inline]
     #[must_use]
     pub const fn new(key: NodeKey, kind: SlotKind, style: StyleId) -> Self {
@@ -107,7 +110,7 @@ impl Slot {
     }
 }
 
-/// Kernel-internal physical storage handle for a slot chunk (16 bytes, matches spec `01` §4.1 size classes).
+/// Internal physical storage handle for one slot chunk.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChunkHandle {
@@ -123,7 +126,6 @@ pub(crate) struct ChunkHandle {
 impl ChunkHandle {
     pub(crate) const CAP_CLASS_OVERSIZE: u8 = 10;
     pub(crate) const CAP_CLASS_EMPTY: u8 = 0xFF;
-
     pub(crate) const STORAGE_EMPTY: u8 = 0;
     pub(crate) const STORAGE_REGULAR_PAGE: u8 = 1;
     pub(crate) const STORAGE_OVERSIZE_BLOCK: u8 = 2;
@@ -137,60 +139,81 @@ impl ChunkHandle {
         storage_kind: Self::STORAGE_EMPTY,
         reserved: 0,
     };
+}
 
-    /// Classifies an emitted slot count into an internal handle: `0` -> `0xFF`, `1..=2048` -> classes `0..=9` (`4..=2048`), `2049..=65535` -> class `10`.
-    #[must_use]
-    pub(crate) const fn for_staged_len(len: u16) -> Self {
-        if len == 0 {
-            Self::EMPTY
-        } else if (len as usize) <= REGULAR_PAGE_SLOTS {
-            let rounded = if len <= 4 {
-                4u16
-            } else {
-                len.next_power_of_two()
-            };
-            let class = (rounded.trailing_zeros() - 2) as u8;
-            Self {
-                pool_index: 0,
-                pool_generation: 1,
-                offset: 0,
-                len,
-                cap_class: class,
-                storage_kind: Self::STORAGE_REGULAR_PAGE,
-                reserved: 0,
-            }
-        } else {
-            Self {
-                pool_index: 0,
-                pool_generation: 1,
-                offset: 0,
-                len,
-                cap_class: Self::CAP_CLASS_OVERSIZE,
-                storage_kind: Self::STORAGE_OVERSIZE_BLOCK,
-                reserved: 0,
-            }
+impl Default for ChunkHandle {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Registry-bound action token that cannot be lowered without an owner check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundAction {
+    registry_id: RegistryId,
+    route: RouteId,
+    payload: u64,
+}
+
+impl BoundAction {
+    /// Creates a token for the registry that owns its route.
+    pub(crate) const fn new(registry_id: RegistryId, route: RouteId, payload: u64) -> Self {
+        Self {
+            registry_id,
+            route,
+            payload,
         }
     }
-}
 
-/// Closure-free event action binding record (strictly 16 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ActionBinding {
-    pub route: RouteId,
-    pub payload: u64,
-}
+    /// Lowers the token to its internal ABI record after verifying its owner.
+    pub(crate) fn lower_for(self, expected: RegistryId) -> Result<ActionBinding, EmitError> {
+        if self.registry_id != expected {
+            return Err(EmitError::ForeignRegistryRoute {
+                expected: Some(expected),
+                actual: self.registry_id,
+                site: kpui_types::SourceSite::synthetic("slot", 0, 0),
+            });
+        }
+        Ok(ActionBinding {
+            route: self.route,
+            payload: self.payload,
+        })
+    }
 
-impl ActionBinding {
-    /// Constructs a pure-data action descriptor bound to a generational route and 64-bit payload.
+    /// Returns the owning registry identifier.
     #[inline]
     #[must_use]
-    pub const fn new(route: RouteId, payload: u64) -> Self {
-        Self { route, payload }
+    pub const fn registry_id(&self) -> RegistryId {
+        self.registry_id
+    }
+
+    /// Returns the generational route identifier.
+    #[inline]
+    #[must_use]
+    pub const fn route(&self) -> RouteId {
+        self.route
+    }
+
+    /// Returns the packed route payload.
+    #[inline]
+    #[must_use]
+    pub const fn payload(&self) -> u64 {
+        self.payload
     }
 }
 
-/// High-frequency presentation-layer signal pass-through binding record (strictly 16 bytes).
+/// Closure-free event binding stored only after `BoundAction` ownership validation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActionBinding {
+    pub(crate) route: RouteId,
+    pub(crate) payload: u64,
+}
+
+/// Number of bytes in an internal action binding record.
+pub const ACTION_BINDING_BYTES: usize = size_of::<ActionBinding>();
+
+/// High-frequency signal-to-slot presentation binding.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PropBinding {
@@ -201,7 +224,7 @@ pub struct PropBinding {
 }
 
 impl PropBinding {
-    /// Constructs a presentation property binding guarded by a generational signal ID.
+    /// Constructs a presentation property binding.
     #[inline]
     #[must_use]
     pub const fn new(signal: SignalId, target_slot: u32, prop_kind: u16, flags: u16) -> Self {
@@ -218,6 +241,7 @@ const _: () = {
     assert!(size_of::<Slot>() == 32);
     assert!(align_of::<Slot>() == 8);
     assert!(size_of::<ChunkHandle>() == 16);
-    assert!(size_of::<ActionBinding>() == 16);
+    assert!(ACTION_BINDING_BYTES == 16);
+    assert!(align_of::<ActionBinding>() == 8);
     assert!(size_of::<PropBinding>() == 16);
 };

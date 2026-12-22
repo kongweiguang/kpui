@@ -4,6 +4,13 @@
 
 use super::*;
 use crate::payload::MAX_SCOPE_PAYLOAD_BYTES;
+use crate::slot::SlotFlags;
+use core::fmt;
+use kpui_types::{NodeKey, RowKey, StyleId};
+
+mod contracts;
+mod kernel;
+mod page_pool;
 
 #[track_caller]
 fn helper_emit_label(ui: &mut SlotWriter, key: NodeKey, label: &str) {

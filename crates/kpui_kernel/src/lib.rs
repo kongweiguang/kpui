@@ -1,30 +1,37 @@
 // @author kongweiguang
 
-//! KPUI monomorphized retained slot-table kernel, transactional `SlotWriter`, reentrancy-safe phase machine, and typed `ComponentDriver`.
+//! KPUI monomorphized retained slot kernel, transactional reconciliation, and typed component registry.
 
 pub mod context;
+pub mod diff;
 pub mod driver;
+pub mod node_arena;
+pub mod page_pool;
 pub mod payload;
 pub mod phase;
 pub mod reconcile;
 pub mod registry;
 pub mod slot;
+pub mod writer;
 
 pub use context::{
     ActionPayload, ComponentError, Effect, MountCtx, ReadCtx, ReduceError, RegisterError,
     StoreState, SubscriptionKey, Tx, UnmountCtx,
 };
+pub use diff::{ChunkDiff, CommitDelta};
 pub use driver::{
     ComponentDriver, ComponentId, ComponentPaintCtx, ComponentSceneCtx, DomainHandle,
     ImeCursorArea, ImeQueryCtx, Mailbox, PropsChangeOutcome, Reducer, Route,
 };
+pub use node_arena::{ArenaExhausted, NodeArena, NodeMeta, ScopeArena, ScopeRecord};
 pub use payload::{
-    EmitError, MAX_CONTAINER_DEPTH, MAX_SCOPE_PAYLOAD_BYTES, MAX_TREE_DEPTH, ReconcileKey,
-    ScopePayloadBank,
+    CommittedChunk, EmitError, MAX_CONTAINER_DEPTH, MAX_SCOPE_PAYLOAD_BYTES, MAX_TREE_DEPTH,
+    MountDescriptor, ReconcileKey, ScopePayloadBank,
 };
 pub use phase::{Phase, PhaseError, PhaseGuard, is_legal_transition};
-pub use reconcile::{SlotWriter, StagedChunk};
+pub use reconcile::{Kernel, ReconcileError, ReconcileHooks, SlotWriter, StagedChunk};
 pub use registry::{Registry, TransactionOutcome, TxBatch};
 pub use slot::{
-    ActionBinding, MAX_SLOTS_PER_SCOPE, PropBinding, REGULAR_PAGE_SLOTS, Slot, SlotFlags, SlotKind,
+    ACTION_BINDING_BYTES, BoundAction, MAX_SLOTS_PER_SCOPE, PropBinding, REGULAR_PAGE_SLOTS,
+    RegistryId, Slot, SlotFlags, SlotKind,
 };

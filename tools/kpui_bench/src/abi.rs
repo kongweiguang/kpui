@@ -7,7 +7,7 @@ use kpui_ext::{
     SPEC_ACTION_RECORD_LEN, SPEC_CHUNK_HEADER_LEN, SPEC_NODE_RECORD_LEN, SpecActionRecordV1,
     SpecChunkHeader, SpecNodeRecordV1,
 };
-use kpui_kernel::{ActionBinding, PropBinding, Slot};
+use kpui_kernel::{ACTION_BINDING_BYTES, PropBinding, Slot};
 use kpui_layout::{BlockSummary, LayoutBox, LayoutMemo};
 use kpui_scene::{GlyphInstance, QuadInstance, RetainedGlyph};
 use std::mem::{align_of, size_of};
@@ -16,7 +16,7 @@ use std::mem::{align_of, size_of};
 pub(crate) fn check_abi_invariants() -> Result<(), String> {
     let checks = [
         ("Slot", size_of::<Slot>(), 32),
-        ("ActionBinding", size_of::<ActionBinding>(), 16),
+        ("ActionBinding", ACTION_BINDING_BYTES, 16),
         ("PropBinding", size_of::<PropBinding>(), 16),
         ("LayoutBox", size_of::<LayoutBox>(), 32),
         ("LayoutMemo", size_of::<LayoutMemo>(), 16),
@@ -49,7 +49,6 @@ pub(crate) fn check_abi_invariants() -> Result<(), String> {
     }
     let aligns = [
         ("Slot", align_of::<Slot>(), 8),
-        ("ActionBinding", align_of::<ActionBinding>(), 8),
         ("PropBinding", align_of::<PropBinding>(), 8),
         ("LayoutBox", align_of::<LayoutBox>(), 4),
         ("LayoutMemo", align_of::<LayoutMemo>(), 8),

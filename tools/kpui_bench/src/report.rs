@@ -242,7 +242,7 @@ impl Metadata {
         )).or_else(|| self_test.map(|_| (
             crate::scenarios::WARMUP_FRAMES,
             crate::scenarios::SAMPLE_COUNT,
-            "SlotWriter emit -> finish_into -> StagedChunk content diff -> double-buffer swap (WP-02 baseline; Kernel::reconcile awaits WP-04)".to_owned(),
+            "SlotWriter emit -> finish_into -> Kernel::reconcile -> previous committed chunk retire/reclaim".to_owned(),
         )));
         let (warmup_frames, sample_count, measurement_boundary) = measurement.map_or(
             (0, 0, "not measured by this gate".to_owned()),

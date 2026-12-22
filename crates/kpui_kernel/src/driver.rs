@@ -6,7 +6,7 @@ use crate::context::{
     ActionPayload, ComponentError, MountCtx, ReadCtx, ReduceError, StoreState, Tx, UnmountCtx,
 };
 use crate::reconcile::SlotWriter;
-use crate::slot::ActionBinding;
+use crate::slot::{BoundAction, RegistryId};
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -326,9 +326,10 @@ impl<S: StoreState, M: 'static> DomainHandle<S, M> {
     }
 }
 
-/// Strongly typed closure-free action route; call `bind(payload)` during emit to produce a 16-byte `ActionBinding`.
+/// Strongly typed closure-free action route with its owning registry identity.
 pub struct Route<P: ActionPayload> {
     pub(crate) id: RouteId,
+    pub(crate) registry_id: RegistryId,
     pub(crate) marker: PhantomData<fn(P)>,
 }
 
@@ -342,7 +343,10 @@ impl<P: ActionPayload> Copy for Route<P> {}
 
 impl<P: ActionPayload> fmt::Debug for Route<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Route").field("id", &self.id).finish()
+        f.debug_struct("Route")
+            .field("id", &self.id)
+            .field("registry_id", &self.registry_id.get())
+            .finish()
     }
 }
 
@@ -354,10 +358,10 @@ impl<P: ActionPayload> Route<P> {
         self.id
     }
 
-    /// Packs a compile-time-checked payload into a 16-byte POD `ActionBinding` with zero heap closure allocation.
+    /// Packs a checked payload into an owner-tagged token for `SlotWriter::on_click`.
     #[inline]
     #[must_use]
-    pub fn bind(self, payload: P) -> ActionBinding {
-        ActionBinding::new(self.id, payload.encode_u64())
+    pub fn bind(self, payload: P) -> BoundAction {
+        BoundAction::new(self.registry_id, self.id, payload.encode_u64())
     }
 }

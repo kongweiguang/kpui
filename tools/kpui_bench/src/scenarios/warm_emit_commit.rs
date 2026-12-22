@@ -1,27 +1,27 @@
 // @author kongweiguang
 #![deny(unsafe_code)]
 
-//! Warm 60 frames and measure 1,000 complete baseline writer-to-double-buffer commit samples.
+//! Warm 60 frames and measure 1,000 writer-to-kernel reconciliation and reclamation samples.
 
 use super::{ScenarioError, ScenarioReport, internal_error};
 use crate::alloc_probe::{AllocSnapshot, CountingAlloc};
 use crate::quantiles::nearest_rank_quantiles;
-use kpui_kernel::{SlotWriter, StagedChunk};
-use kpui_types::{NodeKey, RowKey, StyleId};
+use kpui_kernel::{Kernel, SlotWriter, StagedChunk};
+use kpui_types::{NodeKey, RowKey, ScopeId, StyleId};
 use std::time::Instant;
 
 /// Required pre-sample warm-up count from the benchmark guardrails.
 pub(crate) const WARMUP_FRAMES: usize = 60;
 /// Required steady-state sample count from the benchmark guardrails.
 pub(crate) const SAMPLE_COUNT: usize = 1_000;
-const MEASUREMENT_BOUNDARY: &str = "SlotWriter emit -> finish_into -> StagedChunk content diff -> double-buffer swap (WP-02 baseline; Kernel::reconcile awaits WP-04)";
+const MEASUREMENT_BOUNDARY: &str = "SlotWriter emit -> finish_into -> Kernel::reconcile_reusing -> previous committed chunk retire/reclaim";
 
 /// Runs the standard warm window under the public scenario name.
 pub(crate) fn run(allocator: &CountingAlloc) -> Result<ScenarioReport, ScenarioError> {
     run_with_name(allocator, "warm_emit_commit")
 }
 
-/// Runs the baseline warm harness and records duration quantiles plus allocation-window gauges.
+/// Runs the full writer and kernel loop and records timing plus allocation-window gauges.
 pub(crate) fn run_with_name(
     allocator: &CountingAlloc,
     name: &str,
@@ -41,46 +41,50 @@ pub(crate) fn run_with_name(
     })
 }
 
-/// Executes fixture setup and warm-up before an isolated, allocation-free timed sample window.
+/// Warms the retained tree and kernel state before an isolated timed sample window.
 pub(crate) fn run_probe(
     allocator: &CountingAlloc,
     warmup_frames: usize,
     sample_count: usize,
 ) -> Result<WarmResult, String> {
     if sample_count == 0 {
-        return Err("warm emit/commit requires at least one timed sample".to_owned());
+        return Err("warm emit/reconcile requires at least one timed sample".to_owned());
     }
+    let mut kernel = Kernel::new();
+    let scope = kernel
+        .create_scope()
+        .map_err(|error| format!("create_scope failed: {error:?}"))?;
     let mut writer = SlotWriter::with_capacity(16, 128);
-    let mut committed = StagedChunk::with_capacity(16, 128);
     let mut candidate = StagedChunk::with_capacity(16, 128);
     let mut samples_us = Vec::with_capacity(sample_count);
 
     for frame in 0..warmup_frames {
-        emit_and_commit(&mut writer, &mut candidate, &mut committed, frame as u64)?;
+        emit_and_reconcile(
+            &mut kernel,
+            scope,
+            &mut writer,
+            &mut candidate,
+            frame as u64,
+        )?;
         allocator.mark_committed();
     }
 
     allocator.begin_window()?;
     let before = allocator.snapshot();
     let measured = measure_samples(
+        &mut kernel,
+        scope,
         &mut writer,
         &mut candidate,
-        &mut committed,
         &mut samples_us,
         allocator,
-        sample_count,
-        warmup_frames as u64,
+        warmup_frames as u64..(warmup_frames as u64).saturating_add(sample_count as u64),
     );
     let after = allocator.snapshot();
     allocator.end_window();
     measured?;
 
     let (alloc_count, alloc_bytes) = after.allocation_delta(before);
-    if alloc_count != 0 || alloc_bytes != 0 {
-        return Err(format!(
-            "warm emit/commit allocated during measured window: {alloc_count} calls, {alloc_bytes}B"
-        ));
-    }
     let percentiles_us = nearest_rank_quantiles(&samples_us)?;
     Ok(WarmResult {
         alloc_count,
@@ -91,51 +95,56 @@ pub(crate) fn run_probe(
     })
 }
 
-/// Times each full baseline emit, payload diff, and swap after sample storage has already been reserved.
+/// Times each complete emit, finish, kernel reconciliation, and prior-chunk reclamation cycle.
 fn measure_samples(
+    kernel: &mut Kernel,
+    scope: ScopeId,
     writer: &mut SlotWriter,
     candidate: &mut StagedChunk,
-    committed: &mut StagedChunk,
     samples_us: &mut Vec<f64>,
     allocator: &CountingAlloc,
-    sample_count: usize,
-    first_frame: u64,
+    frames: std::ops::Range<u64>,
 ) -> Result<(), String> {
-    for sample in 0..sample_count {
+    for frame in frames {
         let start = Instant::now();
-        emit_and_commit(writer, candidate, committed, first_frame + sample as u64)?;
+        emit_and_reconcile(kernel, scope, writer, candidate, frame)?;
         allocator.mark_committed();
         samples_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
     }
     Ok(())
 }
 
-/// Emits one stable-shape UI tree, checks the staged payload changed, and swaps the committed buffers.
-fn emit_and_commit(
+/// Emits changing formatted text, finishes into a staging chunk, and reconciles it into the kernel.
+fn emit_and_reconcile(
+    kernel: &mut Kernel,
+    scope: ScopeId,
     writer: &mut SlotWriter,
     candidate: &mut StagedChunk,
-    committed: &mut StagedChunk,
     frame: u64,
 ) -> Result<(), String> {
     const ROOT: NodeKey = NodeKey::from_str("bench/root");
     const STATUS: NodeKey = NodeKey::from_str("bench/status");
+    const DETAILS: NodeKey = NodeKey::from_str("bench/details");
+    const METRIC: NodeKey = NodeKey::from_str("bench/metric");
     writer.clear_keep_capacity();
     writer.container(ROOT, StyleId::DEFAULT, |ui| {
-        if let Some(row) = RowKey::new(1) {
-            ui.row(row, StyleId::DEFAULT, |row_ui| {
-                row_ui.text_fmt(STATUS, format_args!("Frame {frame:010}, Col 19"));
-            });
+        for (row_id, key, column) in [(1, STATUS, 19), (2, DETAILS, 23), (3, METRIC, 42)] {
+            if let Some(row) = RowKey::new(row_id) {
+                ui.row(row, StyleId::DEFAULT, |row_ui| {
+                    row_ui.text_fmt(key, format_args!("Frame {frame:010}, Col {column:02}"));
+                });
+            }
         }
     });
     writer
         .finish_into(candidate)
         .map_err(|error| format!("finish_into failed: {error}"))?;
-    if candidate.is_identical_to(committed) {
-        return Err(
-            "ScopePayloadBank content diff failed to detect changed formatted text".to_owned(),
-        );
+    let delta = kernel
+        .reconcile_reusing(scope, candidate)
+        .map_err(|error| format!("Kernel::reconcile_reusing failed: {error:?}"))?;
+    if !delta.diff().payload_changed() {
+        return Err("Kernel::reconcile_reusing failed to detect changed formatted text".to_owned());
     }
-    core::mem::swap(committed, candidate);
     Ok(())
 }
 
