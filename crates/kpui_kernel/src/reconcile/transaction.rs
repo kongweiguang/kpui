@@ -6,6 +6,7 @@ mod plan;
 
 use super::{Kernel, ReconcileError, ReconcileHooks};
 use crate::diff::{ChunkDiff, CommitDelta};
+use crate::driver::ComponentProps;
 use crate::node_arena::NodeMap;
 use crate::payload::{CommittedChunk, EmitError, ScopePayloadBank};
 use crate::slot::{ChunkHandle, RegistryId, Slot};
@@ -28,11 +29,13 @@ pub(super) fn commit_candidate_reusing(
             .slot_pool
             .get(active_handle)
             .ok_or(ReconcileError::InvalidSlotTopology)?;
-        let diff = ChunkDiff::between(
+        let diff = ChunkDiff::between_components(
             old_slots,
             &record.committed.payloads,
+            &record.committed.component_props,
             candidate.slots(),
             candidate.payloads(),
+            candidate.component_props(),
         );
         (active_handle, diff)
     };
@@ -40,7 +43,7 @@ pub(super) fn commit_candidate_reusing(
         candidate.clear_keep_capacity();
         return Ok(CommitDelta::empty(diff));
     }
-    if !diff.slots_changed() && !diff.mounts_changed() {
+    if !diff.slots_changed() && !diff.mounts_changed() && !diff.component_props_changed() {
         let new_handle = kernel
             .slot_pool
             .allocate(candidate.slots())
@@ -94,10 +97,13 @@ struct CandidateState {
     candidate_registry_id: Option<RegistryId>,
     old_generation: u32,
     old_ids: Vec<NodeId>,
+    old_payloads: ScopePayloadBank,
+    old_component_props: Vec<ComponentProps>,
     old_slots: Vec<Slot>,
     slots: Vec<Slot>,
     sites: Vec<SourceSite>,
     payloads: ScopePayloadBank,
+    component_props: Vec<ComponentProps>,
     layout: CandidateLayout,
     diff: ChunkDiff,
 }
@@ -117,18 +123,23 @@ impl CandidateState {
             .slot_pool
             .get(record.active)
             .ok_or(ReconcileError::InvalidSlotTopology)?;
-        let diff = ChunkDiff::between(
+        let diff = ChunkDiff::between_components(
             old_slots,
             &record.committed.payloads,
+            &record.committed.component_props,
             candidate.slots(),
             candidate.payloads(),
+            candidate.component_props(),
         );
         let scope_root = record.scope_root;
         let registry_id = record.registry_id;
         let old_generation = record.committed.generation;
         let old_ids = record.node_map.as_slice().to_vec();
+        let old_payloads = record.committed.payloads.clone();
+        let old_component_props = record.committed.component_props.clone();
         let old_slots = old_slots.to_vec();
-        let (slots, sites, payloads, candidate_registry_id) = candidate.take_parts();
+        let (slots, sites, payloads, component_props, candidate_registry_id) =
+            candidate.take_parts();
         Ok(Self {
             scope,
             scope_root,
@@ -136,10 +147,13 @@ impl CandidateState {
             candidate_registry_id,
             old_generation,
             old_ids,
+            old_payloads,
+            old_component_props,
             old_slots,
             slots,
             sites,
             payloads,
+            component_props,
             layout,
             diff,
         })
@@ -153,6 +167,9 @@ impl CandidateState {
             slots: &self.slots,
             old_slots: &self.old_slots,
             old_ids: &self.old_ids,
+            old_payloads: &self.old_payloads,
+            old_component_props: &self.old_component_props,
+            component_props: &self.component_props,
             layout: &self.layout,
             payloads: &self.payloads,
         }
@@ -180,6 +197,7 @@ fn restore_candidate(candidate: &mut StagedChunk, mut state: CandidateState) {
         core::mem::take(&mut state.slots),
         core::mem::take(&mut state.sites),
         core::mem::take(&mut state.payloads),
+        core::mem::take(&mut state.component_props),
         state.candidate_registry_id,
     );
 }
@@ -193,15 +211,23 @@ fn run_hooks(
 ) -> Result<(), ReconcileError> {
     for change in &plan.props_changes {
         plan.hook_touched.push(change.node);
-        hooks.on_props_changed(scope, change.node, change.old_slot, change.new_slot)?;
+        hooks.on_component_props_changed(
+            scope,
+            change.node,
+            change.old_slot,
+            change.new_slot,
+            &change.old_props,
+            &change.new_props,
+        )?;
     }
     for mount in &plan.pending_mounts {
         let slot = slots
             .get(mount.slot_index)
             .copied()
             .ok_or(ReconcileError::InvalidSlotTopology)?;
+        let props = mount.props.as_ref();
         plan.hook_touched.push(mount.node);
-        hooks.on_mount(scope, mount.node, slot, mount.mount)?;
+        hooks.on_component_mount(scope, mount.node, slot, mount.mount, props)?;
     }
     Ok(())
 }
@@ -240,6 +266,7 @@ fn publish_candidate(
         CommittedChunk {
             handle,
             payloads: state.payloads,
+            component_props: state.component_props,
             registry_id: state.registry_id,
             generation: next_generation,
         },
@@ -259,14 +286,17 @@ fn publish_candidate(
     }
     let old_handle = old.handle;
     let old_payloads = old.payloads;
+    let old_component_props = old.component_props;
     let _ = kernel.slot_pool.free(old_handle);
     candidate.replace_parts(
         core::mem::take(&mut state.slots),
         core::mem::take(&mut state.sites),
         old_payloads,
+        old_component_props,
         state.candidate_registry_id,
     );
     candidate.clear_keep_capacity();
+    hooks.on_commit(state.scope);
     Ok(CommitDelta::new(
         plan.inserted,
         plan.removed,

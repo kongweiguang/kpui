@@ -53,7 +53,7 @@ pub mod prelude {
     pub use kpui_kernel::{
         BoundAction, ComponentDriver, ComponentId, DomainHandle, Phase, PropBinding,
         PropsChangeOutcome, ReadCtx, ReduceError, Registry, Route, Slot, SlotFlags, SlotKind,
-        SlotWriter, StoreState, Tx, TxBatch,
+        SlotWriter, StoreState, Tx, TxBatch, ValueState,
     };
     pub use kpui_layout::{
         FlexItemSpec, LayoutAlgorithm, LayoutBox, LayoutDeps, LayoutMemo, RowChange, RowSource,

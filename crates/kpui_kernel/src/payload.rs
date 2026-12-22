@@ -2,6 +2,7 @@
 
 //! Parent-local identity, sticky emit errors, and bounded scope-owned payload data.
 
+use crate::driver::ComponentProps;
 use crate::slot::{ActionBinding, PropBinding, RegistryId};
 use core::fmt::{self, Write as _};
 use kpui_types::{LocalNodeKey, NodeId, NodeKey, Revision, ScopeId, SourceSite, mix64};
@@ -69,6 +70,12 @@ pub enum EmitError {
     FormattingFailed { site: SourceSite },
     /// A bound route came from a different registry or from an unbound writer.
     ForeignRegistryRoute {
+        expected: Option<RegistryId>,
+        actual: RegistryId,
+        site: SourceSite,
+    },
+    /// A bound component driver came from a different registry or an unbound writer.
+    ForeignRegistryComponent {
         expected: Option<RegistryId>,
         actual: RegistryId,
         site: SourceSite,
@@ -403,10 +410,11 @@ fn mix_bytes(mut seed: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Immutable committed scope contents and the physical slot allocation that owns their lifetime.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CommittedChunk {
     pub(crate) handle: crate::slot::ChunkHandle,
     pub(crate) payloads: ScopePayloadBank,
+    pub(crate) component_props: Vec<ComponentProps>,
     pub(crate) registry_id: Option<RegistryId>,
     pub(crate) generation: u32,
 }
@@ -418,6 +426,7 @@ impl CommittedChunk {
         Self {
             handle: crate::slot::ChunkHandle::EMPTY,
             payloads: ScopePayloadBank::new(),
+            component_props: Vec::new(),
             registry_id,
             generation: 0,
         }

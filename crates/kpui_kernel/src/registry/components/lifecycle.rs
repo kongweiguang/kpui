@@ -1,0 +1,139 @@
+// @author kongweiguang
+
+//! Public component operations routed through registered erased driver tables.
+
+use super::super::Registry;
+use super::ComponentInstance;
+use crate::context::{ComponentError, Effect, ReadCtx, Tx};
+use crate::driver::{
+    ComponentDriver, ComponentId, ComponentPaintCtx, ComponentVtable, ImeCursorArea, ImeQueryCtx,
+};
+use crate::reconcile::SlotWriter;
+use kpui_types::NodeId;
+
+impl Registry {
+    /// Runs a component update with a checkpoint so an error restores its local state.
+    pub fn update_component<D: ComponentDriver>(
+        &mut self,
+        driver: ComponentId<D>,
+        node: NodeId,
+        msg: D::Msg,
+    ) -> Result<Vec<Effect>, ComponentError> {
+        let vtable = self.component_vtable(driver)?;
+        let snapshots = self.committed_domain_snapshots();
+        let instance = self
+            .component_arena
+            .instances
+            .get_mut(&node)
+            .ok_or(ComponentError::TypeMismatch)?;
+        if instance.vtable.driver_type != vtable.driver_type {
+            return Err(ComponentError::TypeMismatch);
+        }
+        let checkpoint = vtable.checkpoint(instance.state.as_ref())?;
+        let mut tx = Tx::with_committed_snapshots(self.registry_id, snapshots);
+        tx.begin_invocation(instance.scope.index());
+        let result = vtable.update(
+            instance.state.as_mut(),
+            instance.props.as_ref(),
+            Box::new(msg),
+            &mut tx,
+        );
+        if let Err(error) = result {
+            vtable.rollback(instance.state.as_mut(), checkpoint)?;
+            return Err(error);
+        }
+        tx.finish_invocation();
+        Ok(tx.take_effects())
+    }
+
+    /// Emits a mounted component through its registered driver vtable.
+    pub fn emit_component<D: ComponentDriver>(
+        &self,
+        driver: ComponentId<D>,
+        node: NodeId,
+        cx: &ReadCtx,
+        ui: &mut SlotWriter,
+    ) -> Result<(), ComponentError> {
+        let instance = self.component_instance(driver, node)?;
+        instance
+            .vtable
+            .emit(instance.state.as_ref(), instance.props.as_ref(), cx, ui)
+    }
+
+    /// Runs a mounted component's retained custom scene painter.
+    pub fn paint_component_scene<D: ComponentDriver>(
+        &self,
+        driver: ComponentId<D>,
+        node: NodeId,
+        cx: &mut ComponentPaintCtx,
+    ) -> Result<(), ComponentError> {
+        let instance = self.component_instance(driver, node)?;
+        instance
+            .vtable
+            .paint(instance.state.as_ref(), instance.props.as_ref(), cx)
+    }
+
+    /// Queries a mounted component's current IME caret geometry.
+    pub fn component_ime_cursor_area<D: ComponentDriver>(
+        &self,
+        driver: ComponentId<D>,
+        node: NodeId,
+        cx: &ImeQueryCtx,
+    ) -> Result<Option<ImeCursorArea>, ComponentError> {
+        let instance = self.component_instance(driver, node)?;
+        instance
+            .vtable
+            .ime(instance.state.as_ref(), instance.props.as_ref(), cx)
+    }
+
+    /// Returns one mounted component's typed state for host integration and inspection.
+    pub fn component_state<D: ComponentDriver>(
+        &self,
+        driver: ComponentId<D>,
+        node: NodeId,
+    ) -> Result<&D::State, ComponentError> {
+        let instance = self.component_instance(driver, node)?;
+        instance
+            .state
+            .downcast_ref::<D::State>()
+            .ok_or(ComponentError::TypeMismatch)
+    }
+
+    fn component_vtable<D: ComponentDriver>(
+        &self,
+        driver: ComponentId<D>,
+    ) -> Result<ComponentVtable, ComponentError> {
+        if driver.registry_id != self.registry_id {
+            return Err(ComponentError::TypeMismatch);
+        }
+        let vtable = self
+            .components
+            .get(driver.raw as usize)
+            .copied()
+            .ok_or(ComponentError::TypeMismatch)?;
+        if vtable.driver_type != core::any::TypeId::of::<D>() {
+            return Err(ComponentError::TypeMismatch);
+        }
+        Ok(vtable)
+    }
+
+    fn component_instance<D: ComponentDriver>(
+        &self,
+        driver: ComponentId<D>,
+        node: NodeId,
+    ) -> Result<&ComponentInstance, ComponentError> {
+        let vtable = self.component_vtable(driver)?;
+        let instance = self
+            .component_arena
+            .instances
+            .get(&node)
+            .ok_or(ComponentError::TypeMismatch)?;
+        if instance.registry_id != self.registry_id
+            || instance.driver_raw != driver.raw
+            || instance.vtable.driver_type != vtable.driver_type
+        {
+            return Err(ComponentError::TypeMismatch);
+        }
+        Ok(instance)
+    }
+}

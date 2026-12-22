@@ -2,6 +2,7 @@
 
 //! Exact content-aware chunk comparison and immutable reconciliation summaries.
 
+use crate::driver::ComponentProps;
 use crate::payload::ScopePayloadBank;
 use crate::slot::Slot;
 use kpui_types::NodeId;
@@ -14,6 +15,7 @@ pub struct ChunkDiff {
     mounts_changed: bool,
     bindings_changed: bool,
     resources_changed: bool,
+    component_props_changed: bool,
 }
 
 impl ChunkDiff {
@@ -37,7 +39,26 @@ impl ChunkDiff {
             mounts_changed,
             bindings_changed,
             resources_changed,
+            component_props_changed: false,
         }
+    }
+
+    /// Compares regular payloads and typed component props through their erased driver equality functions.
+    pub(crate) fn between_components(
+        old_slots: &[Slot],
+        old_payloads: &ScopePayloadBank,
+        old_component_props: &[ComponentProps],
+        new_slots: &[Slot],
+        new_payloads: &ScopePayloadBank,
+        new_component_props: &[ComponentProps],
+    ) -> Self {
+        let mut diff = Self::between(old_slots, old_payloads, new_slots, new_payloads);
+        diff.component_props_changed = old_component_props.len() != new_component_props.len()
+            || old_component_props
+                .iter()
+                .zip(new_component_props)
+                .any(|(old, new)| old.slot_index != new.slot_index || !old.equal_value(new));
+        diff
     }
 
     /// Reports whether slot records changed.
@@ -70,10 +91,16 @@ impl ChunkDiff {
         self.resources_changed
     }
 
+    /// Reports whether any typed component property value changed.
+    #[must_use]
+    pub const fn component_props_changed(self) -> bool {
+        self.component_props_changed
+    }
+
     /// Reports exact identity across slots and all payload categories.
     #[must_use]
     pub const fn is_identical(self) -> bool {
-        !self.slots_changed && !self.payload_changed
+        !self.slots_changed && !self.payload_changed && !self.component_props_changed
     }
 }
 

@@ -2,11 +2,44 @@
 
 //! Kernel reconciliation identity preservation, provenance, and rollback coverage.
 
+use crate::context::{ComponentError, MountCtx, ReadCtx, Tx, UnmountCtx};
+use crate::driver::ComponentDriver;
 use crate::payload::{EmitError, ScopePayloadBank};
 use crate::reconcile::{Kernel, ReconcileError, ReconcileHooks, SlotWriter, StagedChunk};
+use crate::registry::Registry;
 use crate::slot::{BoundAction, Slot, SlotKind};
+use crate::store::ValueState;
 use core::num::{NonZeroU32, NonZeroU64};
 use kpui_types::{LocalNodeKey, NodeId, NodeKey, RouteId, RowKey, ScopeId, SourceSite, StyleId};
+
+struct MountProbe;
+
+impl ComponentDriver for MountProbe {
+    type Props = u32;
+    type State = ValueState<u32>;
+    type Msg = ();
+
+    fn mount(props: &Self::Props, _cx: &mut MountCtx) -> Result<Self::State, ComponentError> {
+        Ok(ValueState(*props))
+    }
+
+    fn update(
+        state: &mut Self::State,
+        _props: &Self::Props,
+        _msg: Self::Msg,
+        tx: &mut Tx,
+    ) -> Result<(), ComponentError> {
+        state.0 += 1;
+        tx.changed(kpui_types::TopicId(1));
+        Ok(())
+    }
+
+    fn emit(state: &Self::State, _props: &Self::Props, _cx: &ReadCtx, ui: &mut SlotWriter) {
+        ui.text(NodeKey::from_str("mount/probe"), &state.0.to_string());
+    }
+
+    fn unmount(_state: Self::State, _cx: &mut UnmountCtx) {}
+}
 
 fn find_node(kernel: &Kernel, scope: ScopeId, parent: NodeId, key: LocalNodeKey) -> NodeId {
     let record = kernel.scope(scope).unwrap();
@@ -256,8 +289,12 @@ impl ReconcileHooks for FailingMount {
 #[test]
 fn mount_failure_rolls_back_nodes_and_pool_allocation_without_replacing_commit() {
     let mut kernel = Kernel::new();
-    let scope = kernel.create_scope().unwrap();
-    let mut initial = SlotWriter::new();
+    let mut registry = Registry::new();
+    let driver = registry.component::<MountProbe>().unwrap();
+    let scope = kernel
+        .create_scope_for_registry(Some(registry.registry_id()))
+        .unwrap();
+    let mut initial = SlotWriter::for_registry(registry.registry_id());
     initial.text(NodeKey::from_str("stable"), "previous");
     kernel.reconcile(scope, initial.finish().unwrap()).unwrap();
     let old_handle = kernel.scope(scope).unwrap().active;
@@ -265,9 +302,8 @@ fn mount_failure_rolls_back_nodes_and_pool_allocation_without_replacing_commit()
     let old_nodes = kernel.live_node_count();
     let old_live_slots = kernel.live_slot_count();
 
-    let child = ScopeId::new(100, NonZeroU32::MIN);
-    let mut candidate = SlotWriter::new();
-    candidate.component(NodeKey::from_str("component"), 4, child);
+    let mut candidate = SlotWriter::for_registry(registry.registry_id());
+    candidate.component(NodeKey::from_str("component"), driver, 4);
     let mut hooks = FailingMount::default();
     assert_eq!(
         kernel.reconcile_with_hooks(scope, candidate.finish().unwrap(), &mut hooks),

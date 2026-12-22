@@ -93,11 +93,11 @@ struct ExternalTerminalDriver;
 
 impl ComponentDriver for ExternalTerminalDriver {
     type Props = u16;
-    type State = u64;
+    type State = ValueState<u64>;
     type Msg = u64;
 
     fn mount(props: &Self::Props, _cx: &mut MountCtx) -> Result<Self::State, ComponentError> {
-        Ok(u64::from(*props))
+        Ok(ValueState(u64::from(*props)))
     }
 
     fn on_props_changed(
@@ -107,7 +107,7 @@ impl ComponentDriver for ExternalTerminalDriver {
         tx: &mut Tx,
     ) -> Result<PropsChangeOutcome, ComponentError> {
         if new_props != old_props {
-            *state = u64::from(*new_props);
+            state.0 = u64::from(*new_props);
             tx.changed(TopicId(2));
             Ok(PropsChangeOutcome::ReEmit)
         } else {
@@ -121,7 +121,7 @@ impl ComponentDriver for ExternalTerminalDriver {
         msg: Self::Msg,
         tx: &mut Tx,
     ) -> Result<(), ComponentError> {
-        *state = state.saturating_add(msg);
+        state.0 = state.0.saturating_add(msg);
         tx.changed(TopicId(1));
         Ok(())
     }
@@ -129,12 +129,12 @@ impl ComponentDriver for ExternalTerminalDriver {
     fn emit(state: &Self::State, _props: &Self::Props, _cx: &ReadCtx, ui: &mut SlotWriter) {
         ui.text_fmt(
             NodeKey::from_str("term/status"),
-            format_args!("rows={state}"),
+            format_args!("rows={}", state.0),
         );
     }
 
     fn paint_scene(state: &Self::State, _props: &Self::Props, cx: &mut ComponentPaintCtx) {
-        let cursor_x = (*state as f32) * 8.0;
+        let cursor_x = (state.0 as f32) * 8.0;
         let _ = cx.push_colored_rect(Rect::from_xywh(cursor_x, 0.0, 2.0, 18.0), Color::WHITE);
     }
 
@@ -143,7 +143,7 @@ impl ComponentDriver for ExternalTerminalDriver {
         _props: &Self::Props,
         cx: &ImeQueryCtx,
     ) -> Option<ImeCursorArea> {
-        let cursor_x = (*state as f32) * 8.0;
+        let cursor_x = (state.0 as f32) * 8.0;
         Some(ImeCursorArea::new(
             Rect::from_xywh(cursor_x, 0.0, 2.0, 18.0),
             cx.revision(),
@@ -324,7 +324,7 @@ fn external_consumer_instantiates_all_open_extension_families_via_public_api() {
         PropsChangeOutcome::ReEmit
     );
     ExternalTerminalDriver::update(&mut term_state, &40, 5, &mut tx).unwrap();
-    assert_eq!(term_state, 45);
+    assert_eq!(term_state.0, 45);
     let mut paint_cx = ComponentPaintCtx::new(scope);
     ExternalTerminalDriver::paint_scene(&term_state, &40, &mut paint_cx);
     assert_eq!(paint_cx.primitive_count(), 1);

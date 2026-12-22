@@ -5,6 +5,7 @@
 mod validate;
 
 use super::super::{Kernel, ReconcileError};
+use crate::driver::ComponentProps;
 use crate::node_arena::NodeMeta;
 use crate::payload::{MountDescriptor, ScopePayloadBank};
 use crate::slot::{Slot, SlotKind};
@@ -20,6 +21,9 @@ pub(super) struct PlanInput<'a> {
     pub(super) slots: &'a [Slot],
     pub(super) old_slots: &'a [Slot],
     pub(super) old_ids: &'a [NodeId],
+    pub(super) old_payloads: &'a ScopePayloadBank,
+    pub(super) old_component_props: &'a [ComponentProps],
+    pub(super) component_props: &'a [ComponentProps],
     pub(super) layout: &'a CandidateLayout,
     pub(super) payloads: &'a ScopePayloadBank,
 }
@@ -43,6 +47,8 @@ pub(super) struct PropsChange {
     pub(super) node: NodeId,
     pub(super) old_slot: Slot,
     pub(super) new_slot: Slot,
+    pub(super) old_props: ComponentProps,
+    pub(super) new_props: ComponentProps,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +56,7 @@ pub(super) struct PendingMount {
     pub(super) node: NodeId,
     pub(super) slot_index: usize,
     pub(super) mount: Option<MountDescriptor>,
+    pub(super) props: Option<ComponentProps>,
 }
 
 /// Error and provisional node IDs retained so the caller can roll back allocations.
@@ -63,6 +70,8 @@ struct OldNode {
     id: NodeId,
     meta: NodeMeta,
     slot: Slot,
+    component_id: Option<u32>,
+    component_props: Option<ComponentProps>,
 }
 
 struct PlanBuilder<'a> {
@@ -78,6 +87,15 @@ struct PlanBuilder<'a> {
     pending_mounts: Vec<PendingMount>,
     retained: HashSet<NodeId>,
     pending_parents: Vec<(NodeId, Option<usize>)>,
+}
+
+struct PendingNodeAllocation {
+    parent: NodeId,
+    local_key: LocalNodeKey,
+    slot_index: usize,
+    kind: SlotKind,
+    mount: Option<MountDescriptor>,
+    props: Option<ComponentProps>,
 }
 
 /// Matches persistent IDs per parent and allocates only unmatched or incompatible slot kinds.
@@ -157,7 +175,13 @@ impl<'a> PlanBuilder<'a> {
             .get(&parent)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let matches = match_children(old, children, self.input.slots);
+        let matches = match_children(
+            old,
+            children,
+            self.input.slots,
+            &self.mounts,
+            self.input.component_props,
+        );
         for (position, slot_index) in children.iter().copied().enumerate() {
             let slot = *self
                 .input
@@ -167,9 +191,27 @@ impl<'a> PlanBuilder<'a> {
             let local = local_key(slot);
             let kind = SlotKind::from_raw(slot.kind).ok_or(ReconcileError::InvalidSlotTopology)?;
             let mount = self.mounts.get(&slot_index).copied();
+            let component_props = self
+                .input
+                .component_props
+                .iter()
+                .find(|props| props.slot_index as usize == slot_index)
+                .cloned();
             let node = match matches.get(position).and_then(Option::as_ref) {
-                Some(previous) => self.reuse_node(previous, slot, slot_index, kind),
-                None => self.allocate_node(kernel, parent, local, slot_index, kind, mount)?,
+                Some(previous) => {
+                    self.reuse_node(previous, slot, slot_index, kind, component_props)
+                }
+                None => self.allocate_node(
+                    kernel,
+                    PendingNodeAllocation {
+                        parent,
+                        local_key: local,
+                        slot_index,
+                        kind,
+                        mount,
+                        props: component_props,
+                    },
+                )?,
             };
             self.nodes[slot_index] = node;
             if !self.input.layout.children[slot_index].is_empty() {
@@ -180,20 +222,37 @@ impl<'a> PlanBuilder<'a> {
     }
 
     /// Reuses a compatible node and records reorder, data, and component property changes.
-    fn reuse_node(&mut self, old: &OldNode, slot: Slot, index: usize, kind: SlotKind) -> NodeId {
+    fn reuse_node(
+        &mut self,
+        old: &OldNode,
+        slot: Slot,
+        index: usize,
+        kind: SlotKind,
+        new_props: Option<ComponentProps>,
+    ) -> NodeId {
         self.retained.insert(old.id);
         if old.meta.slot_index() as usize != index {
             self.reordered.push(old.id);
         }
-        if old.slot != slot {
+        let props_changed = kind == SlotKind::Component
+            && old.component_props.as_ref().is_some_and(|old_props| {
+                new_props
+                    .as_ref()
+                    .is_some_and(|new_props| !old_props.equal_value(new_props))
+            });
+        if old.slot != slot || props_changed {
             self.updated.push(old.id);
-            if kind == SlotKind::Component {
-                self.props_changes.push(PropsChange {
-                    node: old.id,
-                    old_slot: old.slot,
-                    new_slot: slot,
-                });
-            }
+        }
+        if props_changed
+            && let (Some(old_props), Some(new_props)) = (&old.component_props, new_props)
+        {
+            self.props_changes.push(PropsChange {
+                node: old.id,
+                old_slot: old.slot,
+                new_slot: slot,
+                old_props: old_props.clone(),
+                new_props,
+            });
         }
         old.id
     }
@@ -202,13 +261,17 @@ impl<'a> PlanBuilder<'a> {
     fn allocate_node(
         &mut self,
         kernel: &mut Kernel,
-        parent: NodeId,
-        local: LocalNodeKey,
-        index: usize,
-        kind: SlotKind,
-        mount: Option<MountDescriptor>,
+        allocation: PendingNodeAllocation,
     ) -> Result<NodeId, ReconcileError> {
-        let meta = make_meta(self.input.scope, parent, local, index, kind, mount)?;
+        let PendingNodeAllocation {
+            parent,
+            local_key,
+            slot_index,
+            kind,
+            mount,
+            props,
+        } = allocation;
+        let meta = make_meta(self.input.scope, parent, local_key, slot_index, kind, mount)?;
         let node = kernel
             .nodes
             .allocate(meta)
@@ -217,8 +280,9 @@ impl<'a> PlanBuilder<'a> {
         if kind == SlotKind::Component || mount.is_some() {
             self.pending_mounts.push(PendingMount {
                 node,
-                slot_index: index,
+                slot_index,
                 mount,
+                props,
             });
         }
         Ok(node)
@@ -273,23 +337,54 @@ fn collect_old_groups(
             id,
             meta: meta.clone(),
             slot,
+            component_id: input
+                .old_payloads
+                .mounts()
+                .iter()
+                .find(|mount| mount.slot_index() as usize == index)
+                .and_then(|mount| mount.component_id()),
+            component_props: input
+                .old_component_props
+                .iter()
+                .find(|props| props.slot_index as usize == index)
+                .cloned(),
         });
     }
     Ok(groups)
 }
 
 /// Matches a common prefix and suffix directly, then indexes the reordered middle.
-fn match_children(old: &[OldNode], new: &[usize], slots: &[Slot]) -> Vec<Option<OldNode>> {
+fn match_children(
+    old: &[OldNode],
+    new: &[usize],
+    slots: &[Slot],
+    mounts: &HashMap<usize, MountDescriptor>,
+    component_props: &[ComponentProps],
+) -> Vec<Option<OldNode>> {
     let mut matches = vec![None; new.len()];
     let mut prefix = 0;
-    while prefix < old.len().min(new.len()) && compatible(&old[prefix], slots[new[prefix]]) {
+    while prefix < old.len().min(new.len())
+        && compatible(
+            &old[prefix],
+            new[prefix],
+            slots[new[prefix]],
+            mounts,
+            component_props,
+        )
+    {
         matches[prefix] = Some(old[prefix].clone());
         prefix += 1;
     }
     let (mut old_end, mut new_end) = (old.len(), new.len());
     while old_end > prefix
         && new_end > prefix
-        && compatible(&old[old_end - 1], slots[new[new_end - 1]])
+        && compatible(
+            &old[old_end - 1],
+            new[new_end - 1],
+            slots[new[new_end - 1]],
+            mounts,
+            component_props,
+        )
     {
         old_end -= 1;
         new_end -= 1;
@@ -302,7 +397,13 @@ fn match_children(old: &[OldNode], new: &[usize], slots: &[Slot]) -> Vec<Option<
     for position in prefix..new_end {
         let slot = slots[new[position]];
         if let Some(old_index) = middle.get(&local_key(slot)).copied()
-            && compatible(&old[old_index], slot)
+            && compatible(
+                &old[old_index],
+                new[position],
+                slot,
+                mounts,
+                component_props,
+            )
         {
             matches[position] = Some(old[old_index].clone());
         }
@@ -311,9 +412,28 @@ fn match_children(old: &[OldNode], new: &[usize], slots: &[Slot]) -> Vec<Option<
 }
 
 /// Checks whether an old local identity keeps the same primitive kind.
-fn compatible(old: &OldNode, new: Slot) -> bool {
-    old.meta.local_key() == local_key(new)
-        && SlotKind::from_raw(new.kind).is_some_and(|kind| old.meta.kind() == kind)
+fn compatible(
+    old: &OldNode,
+    new_index: usize,
+    new: Slot,
+    mounts: &HashMap<usize, MountDescriptor>,
+    component_props: &[ComponentProps],
+) -> bool {
+    if old.meta.local_key() != local_key(new)
+        || !SlotKind::from_raw(new.kind).is_some_and(|kind| old.meta.kind() == kind)
+    {
+        return false;
+    }
+    if SlotKind::from_raw(new.kind) != Some(SlotKind::Component) {
+        return true;
+    }
+    let new_component_id = mounts
+        .get(&new_index)
+        .and_then(|mount| mount.component_id());
+    let has_new_props = component_props
+        .iter()
+        .any(|props| props.slot_index as usize == new_index);
+    old.component_id == new_component_id && old.component_props.is_some() && has_new_props
 }
 
 /// Builds new metadata while keeping each node's persistent parent identity.
@@ -366,6 +486,8 @@ fn make_meta(
         local_key,
         slot_index,
         kind,
-        mounted_scope: mount.map(MountDescriptor::child_scope),
+        mounted_scope: mount
+            .map(MountDescriptor::child_scope)
+            .filter(|scope| scope.is_defined()),
     })
 }

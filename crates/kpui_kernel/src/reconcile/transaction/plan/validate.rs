@@ -73,7 +73,7 @@ pub(in crate::reconcile::transaction) fn validate_mount_uniqueness(
 ) -> Result<(), ReconcileError> {
     let mut scopes = HashSet::with_capacity(payloads.mounts().len());
     for mount in payloads.mounts() {
-        if !scopes.insert(mount.child_scope()) {
+        if mount.child_scope().is_defined() && !scopes.insert(mount.child_scope()) {
             return Err(ReconcileError::DuplicateMount);
         }
     }

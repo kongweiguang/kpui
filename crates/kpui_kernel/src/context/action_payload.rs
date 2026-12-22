@@ -10,47 +10,6 @@ pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
-/// State storage contract supporting pre-transaction checkpointing and atomic failure rollback (fixes `P0-03` mutable rollback and `KUI015` component rebuild).
-///
-/// Rationale: `Reducer<S, M>` and `ComponentDriver::on_props_changed` mutate `&mut S` in place, so the runtime relies on
-/// explicit checkpoints to recover when a multi-domain transaction or sibling mount fails midway. Standard `Clone` types
-/// get a blanket impl; large documents can implement `StoreState` directly to snapshot only an `O(1)` persistent tree root.
-pub trait StoreState: Sized + 'static {
-    /// Checkpoint type required for transaction rollback or deterministic rebuild.
-    type Checkpoint: 'static;
-
-    /// Captures a checkpoint of the current committed state before entering a mutable transaction.
-    fn checkpoint(&self) -> Self::Checkpoint;
-
-    /// Restores state exactly to `checkpoint` when a transaction aborts.
-    fn rollback(&mut self, checkpoint: Self::Checkpoint);
-
-    /// Optional: produces a consistent committed read-only projection for cross-domain `Tx::read_committed` (enabled automatically for `Clone`).
-    #[must_use]
-    fn committed_projection(&self) -> Option<Self> {
-        None
-    }
-}
-
-impl<T: Clone + 'static> StoreState for T {
-    type Checkpoint = Self;
-
-    #[inline]
-    fn checkpoint(&self) -> Self::Checkpoint {
-        self.clone()
-    }
-
-    #[inline]
-    fn rollback(&mut self, checkpoint: Self::Checkpoint) {
-        *self = checkpoint;
-    }
-
-    #[inline]
-    fn committed_projection(&self) -> Option<Self> {
-        Some(self.clone())
-    }
-}
-
 /// Sealed value-payload contract lossless-encoded and checked-decoded into the 16-byte `ActionBinding.payload` (Pattern 1 `sealed::Sealed`).
 pub trait ActionPayload: sealed::Sealed + Copy + 'static {
     /// Losslessly encodes a strongly typed payload into a 64-bit integer.
@@ -212,8 +171,6 @@ pub enum ReduceError {
     StaleDomain,
     /// Internal type-erased storage does not match the handle type.
     TypeMismatch,
-    /// Custom non-`Clone` state did not provide a `committed_projection` snapshot.
-    UnprojectedMutation,
 }
 
 impl fmt::Display for ReduceError {
@@ -224,9 +181,6 @@ impl fmt::Display for ReduceError {
             Self::ForeignRegistry => write!(f, "domain handle belongs to a foreign registry"),
             Self::StaleDomain => write!(f, "domain handle is stale or unregistered"),
             Self::TypeMismatch => write!(f, "domain state or message type mismatch"),
-            Self::UnprojectedMutation => {
-                write!(f, "domain state does not expose a committed projection")
-            }
         }
     }
 }

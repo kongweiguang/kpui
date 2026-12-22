@@ -6,6 +6,7 @@ pub(crate) mod sibling_map;
 mod transaction;
 mod transfer;
 
+use crate::driver::ComponentProps;
 use crate::node_arena::{ArenaExhausted, NodeArena, NodeMeta, ScopeArena, ScopeRecord};
 use crate::page_pool::SlotPagePool;
 use crate::payload::{EmitError, MountDescriptor};
@@ -58,6 +59,19 @@ pub trait ReconcileHooks {
         Ok(())
     }
 
+    /// Stages a typed component mount when the candidate includes erased props.
+    fn on_component_mount(
+        &mut self,
+        scope: ScopeId,
+        node: NodeId,
+        slot: Slot,
+        mount: Option<MountDescriptor>,
+        props: Option<&ComponentProps>,
+    ) -> Result<(), ReconcileError> {
+        let _ = props;
+        self.on_mount(scope, node, slot, mount)
+    }
+
     /// Stages property changes for a retained component node.
     fn on_props_changed(
         &mut self,
@@ -70,6 +84,20 @@ pub trait ReconcileHooks {
         Ok(())
     }
 
+    /// Stages erased typed props through the component driver lifecycle.
+    fn on_component_props_changed(
+        &mut self,
+        scope: ScopeId,
+        node: NodeId,
+        old_slot: Slot,
+        new_slot: Slot,
+        old_props: &ComponentProps,
+        new_props: &ComponentProps,
+    ) -> Result<(), ReconcileError> {
+        let _ = (old_props, new_props);
+        self.on_props_changed(scope, node, old_slot, new_slot)
+    }
+
     /// Releases a removed component or child scope after successful publication.
     fn on_unmount(&mut self, scope: ScopeId, node: NodeId, old_slot: Slot) {
         let _ = (scope, node, old_slot);
@@ -78,6 +106,11 @@ pub trait ReconcileHooks {
     /// Reverses pending hook work after a candidate fails.
     fn on_rollback(&mut self, scope: ScopeId, node: NodeId) {
         let _ = (scope, node);
+    }
+
+    /// Finalizes staged state and effects after the candidate becomes committed.
+    fn on_commit(&mut self, scope: ScopeId) {
+        let _ = scope;
     }
 }
 
