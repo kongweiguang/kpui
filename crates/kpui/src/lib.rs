@@ -51,7 +51,7 @@ pub use kpui_inspect as inspect;
 /// Minimal prelude re-exporting core value types, flyweight style builders, phase contexts, and extension handles.
 pub mod prelude {
     pub use kpui_kernel::{
-        ActionBinding, ComponentDriver, ComponentId, DomainHandle, Phase, PropBinding,
+        BoundAction, ComponentDriver, ComponentId, DomainHandle, Phase, PropBinding,
         PropsChangeOutcome, ReadCtx, ReduceError, Registry, Route, Slot, SlotFlags, SlotKind,
         SlotWriter, StoreState, Tx, TxBatch,
     };

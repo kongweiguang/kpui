@@ -17,8 +17,7 @@ use std::sync::Arc;
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_registry_id() -> NonZeroU64 {
-    let raw = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
-    NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN)
+    NonZeroU64::new(NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed)).unwrap_or(NonZeroU64::MIN)
 }
 
 trait ErasedDomain: fmt::Debug {
@@ -131,14 +130,12 @@ impl TxBatch {
     }
 
     /// Returns the number of commands in the batch.
-    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.commands.len()
     }
 
     /// Reports whether the batch contains no commands.
-    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
@@ -154,14 +151,12 @@ pub struct TransactionOutcome {
 
 impl TransactionOutcome {
     /// Returns the FIFO slice of committed effects queued for `Phase::Effects`.
-    #[inline]
     #[must_use]
     pub fn effects(&self) -> &[Effect] {
         &self.effects
     }
 
-    /// Reports whether this committed transaction invalidates subscribers of `(domain_index, sub_topic)`.
-    #[inline]
+    /// Reports whether this transaction invalidates subscribers of `(domain_index, sub_topic)`.
     #[must_use]
     pub fn invalidates_subscription(&self, domain_index: u32, sub_topic: TopicId) -> bool {
         self.tx.invalidates_subscription(domain_index, sub_topic)
@@ -199,10 +194,15 @@ impl Registry {
         }
     }
 
-    /// Returns the unique instance identifier of this registry.
-    #[inline]
+    #[doc = "Returns the unique instance identifier of this registry."]
     #[must_use]
     pub const fn id(&self) -> NonZeroU64 {
+        self.registry_id
+    }
+
+    #[doc = "Returns the registry identity used by routes and scope writers."]
+    #[must_use]
+    pub const fn registry_id(&self) -> NonZeroU64 {
         self.registry_id
     }
 
@@ -298,6 +298,7 @@ impl Registry {
         self.live_route_count += 1;
         Ok(Route {
             id,
+            registry_id: self.registry_id,
             marker: PhantomData,
         })
     }
@@ -332,10 +333,7 @@ impl Registry {
         self.execute_transaction(batch)
     }
 
-    /// Atomically executes a cross-domain transaction:
-    /// 1. Exposes consistent pre-transaction committed snapshots to `tx.read_committed`;
-    /// 2. Captures `StoreState::checkpoint` the first time each domain is touched;
-    /// 3. On any `Err(ReduceError)`, rolls back every mutated domain in reverse order and discards all queued `Effect`s.
+    /// Atomically executes a cross-domain transaction, rolling back all touched state and effects on any reducer error.
     pub fn execute_transaction(
         &mut self,
         batch: TxBatch,
@@ -428,37 +426,31 @@ impl Registry {
     }
 
     /// Returns the number of registered domains.
-    #[inline]
     #[must_use]
     pub fn domain_count(&self) -> usize {
         self.domains.len()
     }
 
     /// Returns the number of currently live registered routes.
-    #[inline]
     #[must_use]
     pub fn route_count(&self) -> usize {
         self.live_route_count
     }
 
     /// Reports whether the generational `RouteId` is still live in this registry.
-    #[inline]
     #[must_use]
     pub fn is_route_alive(&self, route_id: RouteId) -> bool {
-        route_id.is_defined()
-            && self
-                .routes
-                .get(route_id.index() as usize)
-                .is_some_and(|slot| {
-                    !slot.permanently_retired
-                        && slot.active.is_some()
-                        && slot.generation == route_id.generation()
-                })
+        self.routes
+            .get(route_id.index() as usize)
+            .is_some_and(|slot| {
+                route_id.is_defined()
+                    && !slot.permanently_retired
+                    && slot.active.is_some()
+                    && slot.generation == route_id.generation()
+            })
     }
 
     /// Returns the number of registered component drivers.
-    #[inline]
-    #[must_use]
     pub fn component_count(&self) -> usize {
         self.components.len()
     }

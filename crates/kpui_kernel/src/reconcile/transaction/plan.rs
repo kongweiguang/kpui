@@ -1,0 +1,371 @@
+// @author kongweiguang
+
+//! Prefix, suffix, then hash matching for persistent sibling identities.
+
+mod validate;
+
+use super::super::{Kernel, ReconcileError};
+use crate::node_arena::NodeMeta;
+use crate::payload::{MountDescriptor, ScopePayloadBank};
+use crate::slot::{Slot, SlotKind};
+use kpui_types::{LocalNodeKey, NodeId, ScopeId};
+use std::collections::{HashMap, HashSet};
+use validate::local_key;
+pub(super) use validate::{CandidateLayout, validate_layout, validate_mount_uniqueness};
+
+/// Borrowed data required to build a persistent identity map.
+pub(super) struct PlanInput<'a> {
+    pub(super) scope: ScopeId,
+    pub(super) scope_root: NodeId,
+    pub(super) slots: &'a [Slot],
+    pub(super) old_slots: &'a [Slot],
+    pub(super) old_ids: &'a [NodeId],
+    pub(super) layout: &'a CandidateLayout,
+    pub(super) payloads: &'a ScopePayloadBank,
+}
+
+/// Reconciliation result prepared before any committed state is replaced.
+#[derive(Debug)]
+pub(super) struct NodePlan {
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) metas: Vec<NodeMeta>,
+    pub(super) inserted: Vec<NodeId>,
+    pub(super) removed: Vec<NodeId>,
+    pub(super) reordered: Vec<NodeId>,
+    pub(super) updated: Vec<NodeId>,
+    pub(super) props_changes: Vec<PropsChange>,
+    pub(super) pending_mounts: Vec<PendingMount>,
+    pub(super) hook_touched: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PropsChange {
+    pub(super) node: NodeId,
+    pub(super) old_slot: Slot,
+    pub(super) new_slot: Slot,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingMount {
+    pub(super) node: NodeId,
+    pub(super) slot_index: usize,
+    pub(super) mount: Option<MountDescriptor>,
+}
+
+/// Error and provisional node IDs retained so the caller can roll back allocations.
+pub(super) struct PlanFailure {
+    pub(super) error: ReconcileError,
+    pub(super) created: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+struct OldNode {
+    id: NodeId,
+    meta: NodeMeta,
+    slot: Slot,
+}
+
+struct PlanBuilder<'a> {
+    input: PlanInput<'a>,
+    old_groups: HashMap<NodeId, Vec<OldNode>>,
+    mounts: HashMap<usize, MountDescriptor>,
+    nodes: Vec<NodeId>,
+    inserted: Vec<NodeId>,
+    removed: Vec<NodeId>,
+    reordered: Vec<NodeId>,
+    updated: Vec<NodeId>,
+    props_changes: Vec<PropsChange>,
+    pending_mounts: Vec<PendingMount>,
+    retained: HashSet<NodeId>,
+    pending_parents: Vec<(NodeId, Option<usize>)>,
+}
+
+/// Matches persistent IDs per parent and allocates only unmatched or incompatible slot kinds.
+pub(super) fn build_node_plan(
+    kernel: &mut Kernel,
+    input: PlanInput<'_>,
+) -> Result<NodePlan, PlanFailure> {
+    let old_groups = match collect_old_groups(kernel, &input) {
+        Ok(groups) => groups,
+        Err(error) => {
+            return Err(PlanFailure {
+                error,
+                created: Vec::new(),
+            });
+        }
+    };
+    let mounts = input
+        .payloads
+        .mounts()
+        .iter()
+        .map(|mount| (mount.slot_index() as usize, *mount))
+        .collect();
+    let mut builder = PlanBuilder::new(input, old_groups, mounts);
+    while let Some((parent, parent_slot)) = builder.pending_parents.pop() {
+        if let Err(error) = builder.process_parent(kernel, parent, parent_slot) {
+            return Err(PlanFailure {
+                error,
+                created: builder.inserted,
+            });
+        }
+    }
+    builder.finish(kernel)
+}
+
+impl<'a> PlanBuilder<'a> {
+    /// Initializes output vectors and starts from the scope root's child list.
+    fn new(
+        input: PlanInput<'a>,
+        old_groups: HashMap<NodeId, Vec<OldNode>>,
+        mounts: HashMap<usize, MountDescriptor>,
+    ) -> Self {
+        let count = input.slots.len();
+        Self {
+            pending_parents: vec![(input.scope_root, None)],
+            input,
+            old_groups,
+            mounts,
+            nodes: vec![NodeId::INVALID; count],
+            inserted: Vec::new(),
+            removed: Vec::new(),
+            reordered: Vec::new(),
+            updated: Vec::new(),
+            props_changes: Vec::new(),
+            pending_mounts: Vec::new(),
+            retained: HashSet::new(),
+        }
+    }
+
+    /// Reconciles one parent's children and queues their descendants.
+    fn process_parent(
+        &mut self,
+        kernel: &mut Kernel,
+        parent: NodeId,
+        parent_slot: Option<usize>,
+    ) -> Result<(), ReconcileError> {
+        let children = match parent_slot {
+            Some(index) => self
+                .input
+                .layout
+                .children
+                .get(index)
+                .ok_or(ReconcileError::InvalidSlotTopology)?,
+            None => &self.input.layout.roots,
+        };
+        let old = self
+            .old_groups
+            .get(&parent)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let matches = match_children(old, children, self.input.slots);
+        for (position, slot_index) in children.iter().copied().enumerate() {
+            let slot = *self
+                .input
+                .slots
+                .get(slot_index)
+                .ok_or(ReconcileError::InvalidSlotTopology)?;
+            let local = local_key(slot);
+            let kind = SlotKind::from_raw(slot.kind).ok_or(ReconcileError::InvalidSlotTopology)?;
+            let mount = self.mounts.get(&slot_index).copied();
+            let node = match matches.get(position).and_then(Option::as_ref) {
+                Some(previous) => self.reuse_node(previous, slot, slot_index, kind),
+                None => self.allocate_node(kernel, parent, local, slot_index, kind, mount)?,
+            };
+            self.nodes[slot_index] = node;
+            if !self.input.layout.children[slot_index].is_empty() {
+                self.pending_parents.push((node, Some(slot_index)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reuses a compatible node and records reorder, data, and component property changes.
+    fn reuse_node(&mut self, old: &OldNode, slot: Slot, index: usize, kind: SlotKind) -> NodeId {
+        self.retained.insert(old.id);
+        if old.meta.slot_index() as usize != index {
+            self.reordered.push(old.id);
+        }
+        if old.slot != slot {
+            self.updated.push(old.id);
+            if kind == SlotKind::Component {
+                self.props_changes.push(PropsChange {
+                    node: old.id,
+                    old_slot: old.slot,
+                    new_slot: slot,
+                });
+            }
+        }
+        old.id
+    }
+
+    /// Allocates a node for an unmatched slot and registers its pending mount hook.
+    fn allocate_node(
+        &mut self,
+        kernel: &mut Kernel,
+        parent: NodeId,
+        local: LocalNodeKey,
+        index: usize,
+        kind: SlotKind,
+        mount: Option<MountDescriptor>,
+    ) -> Result<NodeId, ReconcileError> {
+        let meta = make_meta(self.input.scope, parent, local, index, kind, mount)?;
+        let node = kernel
+            .nodes
+            .allocate(meta)
+            .map_err(|_| ReconcileError::NodeArenaExhausted)?;
+        self.inserted.push(node);
+        if kind == SlotKind::Component || mount.is_some() {
+            self.pending_mounts.push(PendingMount {
+                node,
+                slot_index: index,
+                mount,
+            });
+        }
+        Ok(node)
+    }
+
+    /// Finalizes removals and builds metadata aligned with candidate slots.
+    fn finish(mut self, kernel: &Kernel) -> Result<NodePlan, PlanFailure> {
+        for old in self.input.old_ids.iter().copied() {
+            if !self.retained.contains(&old) {
+                self.removed.push(old);
+            }
+        }
+        let metas = match build_metas(kernel, &self.input, &self.nodes, &self.mounts) {
+            Ok(metas) => metas,
+            Err(error) => {
+                return Err(PlanFailure {
+                    error,
+                    created: self.inserted,
+                });
+            }
+        };
+        Ok(NodePlan {
+            nodes: self.nodes,
+            metas,
+            inserted: self.inserted,
+            removed: self.removed,
+            reordered: self.reordered,
+            updated: self.updated,
+            props_changes: self.props_changes,
+            pending_mounts: self.pending_mounts,
+            hook_touched: Vec::new(),
+        })
+    }
+}
+
+/// Groups previous child identities by persistent parent in committed slot order.
+fn collect_old_groups(
+    kernel: &Kernel,
+    input: &PlanInput<'_>,
+) -> Result<HashMap<NodeId, Vec<OldNode>>, ReconcileError> {
+    let mut groups: HashMap<NodeId, Vec<OldNode>> = HashMap::new();
+    for (index, id) in input.old_ids.iter().copied().enumerate() {
+        let meta = kernel
+            .nodes
+            .get(id)
+            .ok_or(ReconcileError::InvalidSlotTopology)?;
+        let slot = *input
+            .old_slots
+            .get(index)
+            .ok_or(ReconcileError::InvalidSlotTopology)?;
+        groups.entry(meta.parent()).or_default().push(OldNode {
+            id,
+            meta: meta.clone(),
+            slot,
+        });
+    }
+    Ok(groups)
+}
+
+/// Matches a common prefix and suffix directly, then indexes the reordered middle.
+fn match_children(old: &[OldNode], new: &[usize], slots: &[Slot]) -> Vec<Option<OldNode>> {
+    let mut matches = vec![None; new.len()];
+    let mut prefix = 0;
+    while prefix < old.len().min(new.len()) && compatible(&old[prefix], slots[new[prefix]]) {
+        matches[prefix] = Some(old[prefix].clone());
+        prefix += 1;
+    }
+    let (mut old_end, mut new_end) = (old.len(), new.len());
+    while old_end > prefix
+        && new_end > prefix
+        && compatible(&old[old_end - 1], slots[new[new_end - 1]])
+    {
+        old_end -= 1;
+        new_end -= 1;
+        matches[new_end] = Some(old[old_end].clone());
+    }
+    let mut middle = HashMap::with_capacity(old_end.saturating_sub(prefix));
+    for (index, entry) in old[prefix..old_end].iter().enumerate() {
+        middle.insert(entry.meta.local_key(), prefix + index);
+    }
+    for position in prefix..new_end {
+        let slot = slots[new[position]];
+        if let Some(old_index) = middle.get(&local_key(slot)).copied()
+            && compatible(&old[old_index], slot)
+        {
+            matches[position] = Some(old[old_index].clone());
+        }
+    }
+    matches
+}
+
+/// Checks whether an old local identity keeps the same primitive kind.
+fn compatible(old: &OldNode, new: Slot) -> bool {
+    old.meta.local_key() == local_key(new)
+        && SlotKind::from_raw(new.kind).is_some_and(|kind| old.meta.kind() == kind)
+}
+
+/// Builds new metadata while keeping each node's persistent parent identity.
+fn build_metas(
+    kernel: &Kernel,
+    input: &PlanInput<'_>,
+    nodes: &[NodeId],
+    mounts: &HashMap<usize, MountDescriptor>,
+) -> Result<Vec<NodeMeta>, ReconcileError> {
+    let mut metas = Vec::with_capacity(input.slots.len());
+    for (index, slot) in input.slots.iter().copied().enumerate() {
+        let parent = match input.layout.parent_slots[index] {
+            Some(parent_slot) => *nodes
+                .get(parent_slot)
+                .ok_or(ReconcileError::InvalidSlotTopology)?,
+            None => {
+                kernel
+                    .scopes
+                    .get(input.scope)
+                    .ok_or(ReconcileError::StaleScope)?
+                    .scope_root
+            }
+        };
+        let kind = SlotKind::from_raw(slot.kind).ok_or(ReconcileError::InvalidSlotTopology)?;
+        metas.push(make_meta(
+            input.scope,
+            parent,
+            local_key(slot),
+            index,
+            kind,
+            mounts.get(&index).copied(),
+        )?);
+    }
+    Ok(metas)
+}
+
+/// Creates node metadata after checking the compact local slot index.
+fn make_meta(
+    scope: ScopeId,
+    parent: NodeId,
+    local_key: LocalNodeKey,
+    index: usize,
+    kind: SlotKind,
+    mount: Option<MountDescriptor>,
+) -> Result<NodeMeta, ReconcileError> {
+    let slot_index = u16::try_from(index).map_err(|_| ReconcileError::InvalidSlotTopology)?;
+    Ok(NodeMeta {
+        scope,
+        parent,
+        local_key,
+        slot_index,
+        kind,
+        mounted_scope: mount.map(MountDescriptor::child_scope),
+    })
+}
