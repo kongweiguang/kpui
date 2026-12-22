@@ -119,6 +119,16 @@ fn synchronous_snapshot_queries_are_classified_before_async_routing() {
         assert!(super::wnd_proc::is_synchronous_snapshot_query(message));
     }
     assert!(!super::wnd_proc::is_synchronous_snapshot_query(0x0200));
+    assert!(super::wnd_proc::is_nonclient_outside_press(0x00a1));
+    assert!(super::wnd_proc::is_nonclient_outside_press(0x00a4));
+    assert!(super::wnd_proc::is_nonclient_outside_press(0x00a7));
+    assert!(super::wnd_proc::activation_is_outside_press(0, false));
+    assert!(!super::wnd_proc::activation_is_outside_press(0, true));
+    let context = super::wnd_proc::WndProcContext::new();
+    if super::wnd_proc::is_nonclient_outside_press(0x00a1) {
+        context.queue_event(PlatformEvent::OutsidePress);
+    }
+    assert_eq!(context.pop_event(), Some(PlatformEvent::OutsidePress));
 }
 
 /// Checks callback context overflow is counted without growing or panicking in the callback.

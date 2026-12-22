@@ -37,8 +37,7 @@ impl WakeProtocol {
         })
     }
 
-    /// Returns whether the latch is armed.
-    #[cfg(test)]
+    /// Returns whether the wake latch is armed after any concurrent producer or drain operation.
     pub(crate) fn is_armed(&self) -> bool {
         self.latch.is_pending()
     }

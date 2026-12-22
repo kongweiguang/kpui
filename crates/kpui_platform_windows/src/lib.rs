@@ -4,17 +4,30 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(not(windows))]
+use kpui_platform::MockPlatformHost;
 #[cfg(any(windows, test))]
 mod bootstrap;
 #[cfg(any(windows, test))]
+mod dcomp_surface;
+#[cfg(any(windows, test))]
 mod lifecycle;
+#[cfg(any(windows, test))]
+mod modal_pump;
+#[allow(
+    unsafe_code,
+    reason = "This module is the narrow non-activating popup FFI boundary"
+)]
+mod popup_host;
 #[cfg(any(windows, test))]
 mod reentrancy;
 #[cfg(any(windows, test))]
+mod timers;
+#[cfg(any(windows, test))]
+mod titlebar;
+#[cfg(any(windows, test))]
 mod wnd_proc;
 
-#[cfg(not(windows))]
-use kpui_platform::MockPlatformHost;
 use kpui_platform::{
     Deadline, PlatformCommand, PlatformError, PlatformEvent, PlatformHost, WindowConfig, WindowId,
 };
@@ -23,6 +36,14 @@ use kpui_platform::{
 use std::marker::PhantomData;
 #[cfg(windows)]
 use std::sync::{Arc, MutexGuard};
+
+#[cfg(windows)]
+pub use dcomp_surface::DCompSurface;
+#[cfg(windows)]
+pub use titlebar::{
+    CommittedHitTestSnapshot, HitTestWindowState, SurfacePath as WindowSurfacePath,
+    extended_style_for_path,
+};
 
 /// Windows platform host facade; native calls stay behind the Win32 bootstrap boundary.
 #[derive(Debug)]
@@ -34,9 +55,19 @@ pub struct Win32PlatformHost {
     #[cfg(windows)]
     waker: bootstrap::wake::WakeProtocol,
     #[cfg(windows)]
+    pub(crate) popup_host: Result<popup_host::WindowsPopupHost, PlatformError>,
+    #[cfg(windows)]
+    surface_path: titlebar::SurfacePath,
+    #[cfg(windows)]
+    frame_latency_handle: Option<isize>,
+    #[cfg(windows)]
+    device_recovery: timers::DeviceRecoveryBackoff,
+    #[cfg(windows)]
     _ui_thread_affinity: PhantomData<MutexGuard<'static, ()>>,
     #[cfg(not(windows))]
     headless: MockPlatformHost,
+    #[cfg(not(windows))]
+    pub(crate) popup_host: popup_host::HeadlessPopupHost,
 }
 
 #[cfg(windows)]
@@ -46,14 +77,33 @@ const _: fn() = || {
 };
 
 impl Win32PlatformHost {
-    /// Creates a host and attempts to initialize its UI-thread native resources.
+    /// Creates a CPU-DIB host and attempts to initialize its UI-thread native resources.
     #[cfg(windows)]
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_surface_path(titlebar::SurfacePath::CpuDib)
+    }
+
+    /// Creates a host with a renderer-specific window style and frame wait policy.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn new_with_surface_path(surface_path: WindowSurfacePath) -> Self {
+        let context = wnd_proc::WndProcContext::new();
+        let native = bootstrap::NativeBootstrap::new();
+        let popup_host = match native.as_ref() {
+            Ok(native) => {
+                popup_host::WindowsPopupHost::new(context.clone(), native.module_handle())
+            }
+            Err(error) => Err(*error),
+        };
         Self {
-            context: wnd_proc::WndProcContext::new(),
-            native: bootstrap::NativeBootstrap::new(),
+            context,
+            native,
             waker: bootstrap::wake::WakeProtocol::default(),
+            popup_host,
+            surface_path,
+            frame_latency_handle: None,
+            device_recovery: timers::DeviceRecoveryBackoff::default(),
             _ui_thread_affinity: PhantomData,
         }
     }
@@ -64,7 +114,69 @@ impl Win32PlatformHost {
     pub fn new() -> Self {
         Self {
             headless: MockPlatformHost::new(),
+            popup_host: popup_host::HeadlessPopupHost::default(),
         }
+    }
+
+    /// Sets the non-owning DXGI frame-latency wait handle used only while a frame is pending.
+    #[cfg(windows)]
+    pub fn set_frame_latency_handle(&mut self, handle: Option<isize>) {
+        self.frame_latency_handle = handle.filter(|value| *value != 0);
+    }
+
+    /// Binds work-area queries to a generation-checked window before the first popup is shown.
+    #[cfg(windows)]
+    pub fn set_popup_parent_window(&mut self, window: WindowId) -> Result<(), PlatformError> {
+        self.native_handle(window)?;
+        self.popup_host
+            .as_mut()
+            .map_err(|error| *error)?
+            .bind_parent(window);
+        Ok(())
+    }
+
+    /// Schedules a non-blocking 350/700/1400ms device recovery retry and returns its delay.
+    #[cfg(windows)]
+    pub fn schedule_device_recovery_retry(
+        &mut self,
+        window: WindowId,
+    ) -> Result<u32, PlatformError> {
+        let hwnd = self.native_handle(window)? as windows_sys::Win32::Foundation::HWND;
+        let mut next = self.device_recovery;
+        let delay = next.schedule_next().ok_or(PlatformError::BackendFailure(
+            "device recovery retry budget exhausted",
+        ))?;
+        if !timers::set_one_shot(hwnd, timers::TIMER_DEVICE_RECOVER, delay, 50) {
+            return Err(PlatformError::BackendFailure("SetCoalescableTimer failed"));
+        }
+        self.device_recovery = next;
+        Ok(delay)
+    }
+
+    /// Clears the device recovery retry sequence after a successful surface rebuild.
+    #[cfg(windows)]
+    pub fn reset_device_recovery(&mut self) {
+        self.device_recovery.reset();
+    }
+
+    /// Marks whether the outer runtime phase is idle for modal presentation-only reflow.
+    #[cfg(windows)]
+    pub fn set_runtime_idle(&self, idle: bool) {
+        self.context.set_outer_phase(if idle {
+            modal_pump::OuterPhase::Idle
+        } else {
+            modal_pump::OuterPhase::Active
+        });
+    }
+
+    /// Publishes the immutable layout snapshot consumed by synchronous `WM_NCHITTEST`.
+    #[cfg(windows)]
+    pub fn publish_hit_test_snapshot(
+        &self,
+        window: WindowId,
+        snapshot: CommittedHitTestSnapshot,
+    ) -> Result<(), PlatformError> {
+        self.context.publish_hit_test_snapshot(window, snapshot)
     }
 
     /// Strictly validates finite dimensions, the minimized `0x0` state, and the texture limit.
@@ -83,6 +195,7 @@ impl Win32PlatformHost {
     #[cfg(windows)]
     fn pop_deferred_event(&self) -> Option<PlatformEvent> {
         self.waker.begin_drain();
+        self.context.set_wake_armed(false);
         let event = self.context.pop_event();
         if self.context.has_events()
             && let Ok(native) = self.native()
@@ -97,6 +210,7 @@ impl Win32PlatformHost {
                 },
             );
         }
+        self.context.set_wake_armed(self.waker.is_armed());
         event
     }
 
@@ -140,7 +254,7 @@ impl PlatformHost for Win32PlatformHost {
         };
         let creation = {
             let _callback_context = self.context.install();
-            native.create_window(id, &config)
+            native.create_window_with_path(id, &config, self.surface_path)
         };
         match creation {
             Ok(_) => {
@@ -152,6 +266,9 @@ impl PlatformHost for Win32PlatformHost {
                     .map_err(|_| {
                         PlatformError::BackendFailure("window lifecycle rejected attach")
                     })?;
+                if let Ok(popup_host) = self.popup_host.as_mut() {
+                    popup_host.bind_parent(id);
+                }
                 Ok(id)
             }
             Err(error) => {
@@ -180,8 +297,9 @@ impl PlatformHost for Win32PlatformHost {
                 ));
         }
         let native = self.native()?;
-        let wait_result = native.wait(deadline, None)?;
+        let wait_result = native.wait(deadline, self.frame_latency_handle)?;
         self.waker.begin_drain();
+        self.context.set_wake_armed(false);
         let quit = {
             let _callback_context = self.context.install();
             native.pump_messages()?
@@ -201,8 +319,10 @@ impl PlatformHost for Win32PlatformHost {
                     },
                 );
             }
+            self.context.set_wake_armed(self.waker.is_armed());
             return Ok(event);
         }
+        self.context.set_wake_armed(self.waker.is_armed());
         match wait_result {
             bootstrap::WaitResult::Timeout => Ok(PlatformEvent::IdleTimeout),
             bootstrap::WaitResult::Wake | bootstrap::WaitResult::FrameLatency => {
@@ -235,8 +355,10 @@ impl PlatformHost for Win32PlatformHost {
         );
         if let Some(error) = signal_error.get() {
             self.waker.begin_drain();
+            self.context.set_wake_armed(false);
             Err(error)
         } else {
+            self.context.set_wake_armed(self.waker.is_armed());
             Ok(())
         }
     }
@@ -282,6 +404,10 @@ impl PlatformHost for Win32PlatformHost {
     /// Destroys a native window and reclaims its detached arena slot after callbacks return.
     #[cfg(windows)]
     fn close_window(&mut self, window: WindowId) -> Result<(), PlatformError> {
+        self.popup_host
+            .as_mut()
+            .map_err(|error| *error)?
+            .hide_all_for_parent(window)?;
         let native = self.native()?;
         let hwnd = {
             let mut arena = self
@@ -330,6 +456,7 @@ impl PlatformHost for Win32PlatformHost {
     /// Closes a deterministic logical window on non-Windows targets.
     #[cfg(not(windows))]
     fn close_window(&mut self, window: WindowId) -> Result<(), PlatformError> {
+        self.popup_host.hide_all_for_parent(window);
         self.headless.close_window(window)
     }
 }
