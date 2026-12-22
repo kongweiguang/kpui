@@ -2,6 +2,7 @@
 
 //! Linear slot emission, bounded payload staging, and registry-checked action lowering.
 
+use crate::driver::{ComponentDriver, ComponentId, ComponentProps};
 use crate::payload::{EmitError, MAX_TREE_DEPTH, MountDescriptor, ScopePayloadBank};
 use crate::reconcile::sibling_map::{SiblingEntry, SiblingHashTable, check_and_push_sibling};
 use crate::slot::{
@@ -29,6 +30,7 @@ pub struct SlotWriter {
     slots: Vec<Slot>,
     sites: Vec<SourceSite>,
     payloads: ScopePayloadBank,
+    component_props: Vec<ComponentProps>,
     registry_id: Option<RegistryId>,
     open_stack: Vec<OpenContainer>,
     sibling_key_scratch: Vec<SiblingEntry>,
@@ -82,6 +84,7 @@ impl SlotWriter {
         self.slots.clear();
         self.sites.clear();
         self.payloads.clear_keep_capacity();
+        self.component_props.clear();
         while let Some(mut open) = self.open_stack.pop() {
             if let Some(mut table) = open.sibling_hash.take() {
                 table.clear_keep_capacity();
@@ -163,16 +166,41 @@ impl SlotWriter {
         );
     }
 
-    /// Emits a component mount slot identified by its registered component index.
+    /// Emits a typed stateful component mount and owns its props until candidate commit.
     #[track_caller]
-    pub fn component(&mut self, key: NodeKey, component_id: u32, child_scope: ScopeId) {
-        self.emit_mount(
-            key,
-            StyleId::DEFAULT,
-            SlotKind::Component,
-            child_scope,
-            Some(component_id),
-        );
+    pub fn component<D: ComponentDriver>(
+        &mut self,
+        key: NodeKey,
+        driver: ComponentId<D>,
+        props: D::Props,
+    ) {
+        let site = SourceSite::capture();
+        if self.sticky_error.is_some() {
+            return;
+        }
+        if self.registry_id != Some(driver.registry_id()) {
+            self.sticky_error = Some(EmitError::ForeignRegistryComponent {
+                expected: self.registry_id,
+                actual: driver.registry_id(),
+                site,
+            });
+            return;
+        }
+        let slot = Slot::new(key, SlotKind::Component, StyleId::DEFAULT);
+        let Some(index) = self.push_slot_checked(slot, site) else {
+            return;
+        };
+        self.payloads.push_mount(MountDescriptor::new(
+            index,
+            ScopeId::INVALID,
+            Some(driver.raw()),
+        ));
+        self.component_props.push(ComponentProps::new::<D>(
+            index,
+            driver.raw(),
+            driver.registry_id(),
+            props,
+        ));
     }
 
     /// Lowers an action only after checking its owning registry and appends it to the current slot range.
@@ -264,6 +292,7 @@ impl SlotWriter {
             slots: self.slots,
             sites: self.sites,
             payloads: self.payloads,
+            component_props: self.component_props,
             registry_id: self.registry_id,
         })
     }
@@ -274,6 +303,7 @@ impl SlotWriter {
         core::mem::swap(&mut self.slots, &mut out.slots);
         core::mem::swap(&mut self.sites, &mut out.sites);
         core::mem::swap(&mut self.payloads, &mut out.payloads);
+        core::mem::swap(&mut self.component_props, &mut out.component_props);
         out.registry_id = self.registry_id;
         self.clear_keep_capacity();
         Ok(())

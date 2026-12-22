@@ -1,100 +1,176 @@
 // @author kongweiguang
 
-//! One-way reentrancy-safe phase state machine (7 active phases + `Idle`) and callback-depth guard.
+//! Checked one-way execution phases, post-commit scheduling, and callback-depth reentry protection.
 
 use core::fmt;
+use kpui_types::DirtyFlags;
 
-/// Runtime execution phase enum (7 active phases + `Idle`).
-///
-/// Constraint: state mutation is legal only in `Reduce`, slot emission only in `Emit`, and effects/syscalls only in
-/// `Effects`. Transition authority is private to the kernel scheduler (`pub(crate)`); any out-of-order jump or transition
-/// while inside a callback returns `PhaseError` (`KUI018`).
+/// Runtime execution phase enum with seven active phases and the idle state.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Phase {
-    /// Idle wait state (the only state allowed to drain external events synchronously without deferring platform callbacks).
+    /// Wait state where external events may start synchronously.
     #[default]
     Idle,
-    /// Input normalization and action route lookup phase.
+    /// Input normalization and action route lookup.
     Dispatch,
-    /// Pure synchronous transaction reduction phase (the only phase allowed to mutate domain and component state).
+    /// Synchronous transaction reduction.
     Reduce,
-    /// Atomic snapshot publication and topic dirty-range marking phase.
+    /// Atomic state snapshot publication and invalidation.
     Commit,
-    /// Monomorphized `SlotWriter` emit and sibling reconciliation phase for dirty scopes.
+    /// Component emission and sibling reconciliation.
     Emit,
-    /// Constraint layout solving and viewport virtual-row measurement phase.
+    /// Constraint solving and placement.
     Layout,
-    /// Retained scene update, accessibility semantics export, and frame paint/submit phase.
+    /// Retained scene, accessibility, and frame paint work.
     PaintAndSemantics,
-    /// Post-commit side-effect execution phase (async task dispatch and window commands).
+    /// Post-commit effects and platform commands.
     Effects,
 }
 
 impl Phase {
-    /// Reports whether advancing to `next` conforms to the authoritative one-way phase graph (spec `01` §6.3).
-    ///
-    /// Legal transitions (main pipeline plus controlled shortcuts and bounded cascades):
-    /// - `Idle -> Dispatch`
-    /// - `Dispatch -> Reduce | Idle`
-    /// - `Reduce -> Commit | Idle`
-    /// - `Commit -> Reduce` (bounded synchronous in-tx cascade, `<= 4` rounds)
-    /// - `Commit -> Emit` (when `DirtyFlags::EMIT` scopes exist)
-    /// - `Commit -> Layout` (no dirty `Emit` scopes, only `MEASURE | PLACE` geometry invalidation)
-    /// - `Commit -> PaintAndSemantics` (fast path for high-frequency `PropBinding` paint/composite animations)
-    /// - `Commit -> Effects | Idle`
-    /// - `Emit -> Layout | PaintAndSemantics`
-    /// - `Layout -> PaintAndSemantics`
-    /// - `PaintAndSemantics -> Effects`
-    /// - `Effects -> Dispatch` (drain deferred platform queue), `Effects -> Reduce` (immediate sync effect reply, sharing the `4`-round cap), or `Effects -> Idle`.
-    #[inline]
+    /// Reports whether the authoritative transition table permits the requested edge.
     #[must_use]
     pub const fn can_advance_to(self, next: Self) -> bool {
         is_legal_transition(self, next)
     }
 }
 
-/// Authoritative phase transition table (single source of truth shared by scheduler and conformance tests).
-#[inline]
+/// Returns whether `(from, to)` is one of the twenty legal scheduler edges.
 #[must_use]
 pub const fn is_legal_transition(from: Phase, to: Phase) -> bool {
     matches!(
         (from, to),
         (Phase::Idle, Phase::Dispatch)
-            | (Phase::Dispatch, Phase::Reduce | Phase::Idle)
-            | (Phase::Reduce, Phase::Commit | Phase::Idle)
+            | (
+                Phase::Dispatch,
+                Phase::Idle
+                    | Phase::Reduce
+                    | Phase::Emit
+                    | Phase::Layout
+                    | Phase::PaintAndSemantics
+            )
+            | (Phase::Reduce, Phase::Commit)
             | (
                 Phase::Commit,
-                Phase::Reduce
+                Phase::Idle
+                    | Phase::Reduce
                     | Phase::Emit
                     | Phase::Layout
                     | Phase::PaintAndSemantics
                     | Phase::Effects
-                    | Phase::Idle
             )
-            | (Phase::Emit, Phase::Layout | Phase::PaintAndSemantics)
+            | (
+                Phase::Emit,
+                Phase::Layout | Phase::PaintAndSemantics | Phase::Effects
+            )
             | (Phase::Layout, Phase::PaintAndSemantics)
             | (Phase::PaintAndSemantics, Phase::Effects)
-            | (
-                Phase::Effects,
-                Phase::Dispatch | Phase::Reduce | Phase::Idle
-            )
+            | (Phase::Effects, Phase::Idle | Phase::Reduce)
     )
 }
 
-/// Phase lock validation and transition error (maps to diagnostic `KUI018`).
+/// Inputs used to choose the next phase after commit.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostCommitInput {
+    immediate_cascade_within_budget: bool,
+    dirty_emit_scopes: bool,
+    dirty_flags: DirtyFlags,
+    queued_effects: bool,
+}
+
+impl PostCommitInput {
+    /// Creates a post-commit input with no pending work.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            immediate_cascade_within_budget: false,
+            dirty_emit_scopes: false,
+            dirty_flags: DirtyFlags::NONE,
+            queued_effects: false,
+        }
+    }
+
+    /// Sets whether an immediate cascade remains inside the four-round budget.
+    #[must_use]
+    pub const fn with_immediate_cascade(mut self, enabled: bool) -> Self {
+        self.immediate_cascade_within_budget = enabled;
+        self
+    }
+
+    /// Sets whether any component emission scopes are dirty.
+    #[must_use]
+    pub const fn with_dirty_emit_scopes(mut self, enabled: bool) -> Self {
+        self.dirty_emit_scopes = enabled;
+        self
+    }
+
+    /// Sets accumulated downstream invalidation flags.
+    #[must_use]
+    pub const fn with_dirty_flags(mut self, flags: DirtyFlags) -> Self {
+        self.dirty_flags = flags;
+        self
+    }
+
+    /// Sets whether committed effects are queued.
+    #[must_use]
+    pub const fn with_queued_effects(mut self, enabled: bool) -> Self {
+        self.queued_effects = enabled;
+        self
+    }
+}
+
+/// Selects the single deterministic successor after a successful commit.
+#[must_use]
+pub const fn select_post_commit_phase(input: PostCommitInput) -> Phase {
+    if input.immediate_cascade_within_budget {
+        Phase::Reduce
+    } else if input.dirty_emit_scopes {
+        Phase::Emit
+    } else if has_any(
+        input.dirty_flags,
+        DirtyFlags::MEASURE.union(DirtyFlags::PLACE),
+    ) {
+        Phase::Layout
+    } else if has_any(
+        input.dirty_flags,
+        DirtyFlags::PAINT
+            .union(DirtyFlags::COMPOSITE)
+            .union(DirtyFlags::DAMAGE)
+            .union(DirtyFlags::SEMANTICS)
+            .union(DirtyFlags::SPATIAL)
+            .union(DirtyFlags::RESOURCE),
+    ) {
+        Phase::PaintAndSemantics
+    } else if input.queued_effects {
+        Phase::Effects
+    } else {
+        Phase::Idle
+    }
+}
+
+const fn has_any(flags: DirtyFlags, mask: DirtyFlags) -> bool {
+    (flags.0 & mask.0) != 0
+}
+
+/// Structured phase lock failure, including `KUI018` prohibited callback reentry.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhaseError {
-    /// Current active phase does not match the phase required by the operation.
+    /// Operation requires a different active phase.
     UnexpectedPhase { current: Phase, required: Phase },
-    /// Attempted an illegal jump violating the one-way execution graph.
+    /// Requested edge is absent from the transition table.
     IllegalTransition { from: Phase, to: Phase },
-    /// Attempted a synchronous phase advance while inside a native callback or user hook (`callback_depth > 0`).
-    ProhibitedReentry,
-    /// Callback nesting depth was already `0` on leave.
+    /// Synchronous phase advancement was requested inside a callback.
+    ProhibitedReentry {
+        current: Phase,
+        requested: Phase,
+        callback_depth: u32,
+    },
+    /// Callback depth was already zero when leaving.
     CallbackDepthUnderflow,
-    /// Synchronous nested callback depth exceeded `u32::MAX`.
+    /// Callback nesting exceeded the representable depth.
     CallbackDepthOverflow,
 }
 
@@ -110,9 +186,14 @@ impl fmt::Display for PhaseError {
             Self::IllegalTransition { from, to } => {
                 write!(f, "illegal phase transition from {from:?} to {to:?}")
             }
-            Self::ProhibitedReentry => {
-                write!(f, "phase transition prohibited while callback_depth > 0")
-            }
+            Self::ProhibitedReentry {
+                current,
+                requested,
+                callback_depth,
+            } => write!(
+                f,
+                "phase transition from {current:?} to {requested:?} prohibited at callback depth {callback_depth}"
+            ),
             Self::CallbackDepthUnderflow => write!(f, "callback depth underflow on leave_callback"),
             Self::CallbackDepthOverflow => write!(f, "callback depth overflow on enter_callback"),
         }
@@ -121,26 +202,15 @@ impl fmt::Display for PhaseError {
 
 impl core::error::Error for PhaseError {}
 
-/// Runtime one-way phase lock and native callback reentrancy depth guard.
-///
-/// Rationale: on Win32, calling `CreateWindowExW` or `SetWindowPos` during `Effects` synchronously re-enters `WndProc` on
-/// the same thread stack. Whenever `current != Phase::Idle` **or** `callback_depth > 0`, external callbacks must be queued
-/// for deferred drain, and all synchronous phase transitions are forbidden while `callback_depth > 0`.
-#[derive(Debug)]
+/// Runtime phase lock and callback nesting counter.
+#[derive(Debug, Default)]
 pub struct PhaseGuard {
     current: Phase,
     callback_depth: u32,
 }
 
-impl Default for PhaseGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl PhaseGuard {
-    /// Creates a phase guard starting in `Phase::Idle` with callback depth `0`.
-    #[inline]
+    /// Creates a guard in `Idle` with no active callback.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -149,29 +219,25 @@ impl PhaseGuard {
         }
     }
 
-    /// Returns the current execution phase.
-    #[inline]
+    /// Returns the active execution phase.
     #[must_use]
     pub const fn current(&self) -> Phase {
         self.current
     }
 
-    /// Returns the current nesting depth of synchronous native callbacks.
-    #[inline]
+    /// Returns the number of nested callbacks.
     #[must_use]
     pub const fn callback_depth(&self) -> u32 {
         self.callback_depth
     }
 
-    /// Reports whether an incoming synchronous platform event must be deferred instead of starting a new frame immediately.
-    #[inline]
+    /// Reports whether a platform callback must be deferred.
     #[must_use]
     pub const fn must_defer_platform_callback(&self) -> bool {
         !matches!(self.current, Phase::Idle) || self.callback_depth > 0
     }
 
     /// Asserts that the current phase equals `expected`.
-    #[inline]
     pub fn require(&self, expected: Phase) -> Result<(), PhaseError> {
         if self.current == expected {
             Ok(())
@@ -183,32 +249,33 @@ impl PhaseGuard {
         }
     }
 
-    /// Starts a new event dispatch round from `Phase::Idle` (rejects reentrancy when non-`Idle` or `callback_depth > 0`).
-    #[inline]
+    /// Starts a dispatch round from `Idle`.
     pub fn begin_dispatch(&mut self) -> Result<(), PhaseError> {
         self.require(Phase::Idle)?;
         self.advance_to(Phase::Dispatch)
     }
 
-    /// Kernel-private: advances one-way along the checked graph; rejects synchronous reentrancy when `callback_depth > 0`.
-    #[inline]
-    pub(crate) fn advance_to(&mut self, next: Phase) -> Result<(), PhaseError> {
+    /// Advances the checked graph, rejecting reentry while callback depth is nonzero.
+    pub(crate) fn advance_to(&mut self, requested: Phase) -> Result<(), PhaseError> {
         if self.callback_depth > 0 {
-            return Err(PhaseError::ProhibitedReentry);
+            return Err(PhaseError::ProhibitedReentry {
+                current: self.current,
+                requested,
+                callback_depth: self.callback_depth,
+            });
         }
-        if self.current.can_advance_to(next) {
-            self.current = next;
+        if self.current.can_advance_to(requested) {
+            self.current = requested;
             Ok(())
         } else {
             Err(PhaseError::IllegalTransition {
                 from: self.current,
-                to: next,
+                to: requested,
             })
         }
     }
 
-    /// Marks entry into a native callback or user hook, blocking reentrant phase transitions.
-    #[inline]
+    /// Manually increments callback depth for legacy callback boundaries.
     pub fn enter_callback(&mut self) -> Result<(), PhaseError> {
         self.callback_depth = self
             .callback_depth
@@ -217,8 +284,7 @@ impl PhaseGuard {
         Ok(())
     }
 
-    /// Marks exit from a native callback or user hook.
-    #[inline]
+    /// Manually decrements callback depth for legacy callback boundaries.
     pub fn leave_callback(&mut self) -> Result<(), PhaseError> {
         self.callback_depth = self
             .callback_depth
@@ -226,67 +292,171 @@ impl PhaseGuard {
             .ok_or(PhaseError::CallbackDepthUnderflow)?;
         Ok(())
     }
+
+    /// Enters a callback whose nesting depth is restored automatically on drop.
+    pub fn callback_guard(&mut self) -> Result<CallbackDepthGuard<'_>, PhaseError> {
+        self.enter_callback()?;
+        Ok(CallbackDepthGuard { guard: self })
+    }
+}
+
+/// RAII callback scope that always restores the phase guard's nesting depth.
+#[derive(Debug)]
+pub struct CallbackDepthGuard<'a> {
+    guard: &'a mut PhaseGuard,
+}
+
+impl CallbackDepthGuard<'_> {
+    /// Reports the phase held while the callback is active.
+    #[must_use]
+    pub const fn current(&self) -> Phase {
+        self.guard.current
+    }
+
+    /// Attempts a transition through the active callback guard for structured reentry reporting.
+    #[cfg(test)]
+    pub(crate) fn advance_to(&mut self, requested: Phase) -> Result<(), PhaseError> {
+        self.guard.advance_to(requested)
+    }
+}
+
+impl Drop for CallbackDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.callback_depth = self.guard.callback_depth.saturating_sub(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn phase_guard_rejects_illegal_jumps_and_blocks_transitions_while_callback_active() {
-        let mut guard = PhaseGuard::new();
-        assert_eq!(
-            guard.advance_to(Phase::Emit),
-            Err(PhaseError::IllegalTransition {
-                from: Phase::Idle,
-                to: Phase::Emit,
-            })
-        );
-        assert_eq!(guard.current(), Phase::Idle);
+    const PHASES: [Phase; 8] = [
+        Phase::Idle,
+        Phase::Dispatch,
+        Phase::Reduce,
+        Phase::Commit,
+        Phase::Emit,
+        Phase::Layout,
+        Phase::PaintAndSemantics,
+        Phase::Effects,
+    ];
 
-        // Even a legal Idle -> Dispatch edge is rejected while inside an OS callback frame.
-        guard.enter_callback().unwrap();
-        assert_eq!(
-            guard.advance_to(Phase::Dispatch),
-            Err(PhaseError::ProhibitedReentry)
-        );
-        assert_eq!(guard.current(), Phase::Idle);
-        guard.leave_callback().unwrap();
+    #[test]
+    fn exhaustive_phase_matrix_has_exactly_twenty_legal_edges() {
+        let expected = [
+            (Phase::Idle, Phase::Dispatch),
+            (Phase::Dispatch, Phase::Idle),
+            (Phase::Dispatch, Phase::Reduce),
+            (Phase::Dispatch, Phase::Emit),
+            (Phase::Dispatch, Phase::Layout),
+            (Phase::Dispatch, Phase::PaintAndSemantics),
+            (Phase::Reduce, Phase::Commit),
+            (Phase::Commit, Phase::Idle),
+            (Phase::Commit, Phase::Reduce),
+            (Phase::Commit, Phase::Emit),
+            (Phase::Commit, Phase::Layout),
+            (Phase::Commit, Phase::PaintAndSemantics),
+            (Phase::Commit, Phase::Effects),
+            (Phase::Emit, Phase::Layout),
+            (Phase::Emit, Phase::PaintAndSemantics),
+            (Phase::Emit, Phase::Effects),
+            (Phase::Layout, Phase::PaintAndSemantics),
+            (Phase::PaintAndSemantics, Phase::Effects),
+            (Phase::Effects, Phase::Idle),
+            (Phase::Effects, Phase::Reduce),
+        ];
+        let mut legal_count = 0;
+        for from in PHASES {
+            for to in PHASES {
+                let actual = is_legal_transition(from, to);
+                let expected_edge = expected.contains(&(from, to));
+                assert_eq!(actual, expected_edge, "{from:?} -> {to:?}");
+                legal_count += usize::from(actual);
+            }
+        }
+        assert_eq!(legal_count, 20);
+        assert!(!is_legal_transition(Phase::Reduce, Phase::Idle));
     }
 
     #[test]
-    fn phase_guard_supports_full_frame_and_authoritative_cascade_and_layout_shortcuts() {
-        let mut guard = PhaseGuard::new();
-        assert!(!guard.must_defer_platform_callback());
-
-        // 1. Commit -> Reduce bounded cascade, then Commit -> Layout shortcut (no dirty Emit scopes).
-        guard.advance_to(Phase::Dispatch).unwrap();
-        guard.advance_to(Phase::Reduce).unwrap();
-        guard.advance_to(Phase::Commit).unwrap();
-        guard.advance_to(Phase::Reduce).unwrap();
-        guard.advance_to(Phase::Commit).unwrap();
-        guard.advance_to(Phase::Layout).unwrap();
-        guard.advance_to(Phase::PaintAndSemantics).unwrap();
-        guard.advance_to(Phase::Effects).unwrap();
-
-        // 2. Effects -> Reduce immediate sync completion edge, then Commit -> Emit -> Layout -> Paint -> Effects -> Idle.
-        guard.advance_to(Phase::Reduce).unwrap();
-        guard.advance_to(Phase::Commit).unwrap();
-        guard.advance_to(Phase::Emit).unwrap();
-        guard.advance_to(Phase::Layout).unwrap();
-        guard.advance_to(Phase::PaintAndSemantics).unwrap();
-        guard.advance_to(Phase::Effects).unwrap();
-        assert!(guard.must_defer_platform_callback());
-
+    fn post_commit_selection_obeys_six_priority_levels_and_normalizes_spatial_resource() {
         assert_eq!(
-            guard.require(Phase::Reduce),
-            Err(PhaseError::UnexpectedPhase {
-                current: Phase::Effects,
-                required: Phase::Reduce,
-            })
+            select_post_commit_phase(
+                PostCommitInput::new()
+                    .with_immediate_cascade(true)
+                    .with_dirty_emit_scopes(true)
+                    .with_dirty_flags(DirtyFlags::MEASURE)
+                    .with_queued_effects(true),
+            ),
+            Phase::Reduce
         );
+        assert_eq!(
+            select_post_commit_phase(
+                PostCommitInput::new()
+                    .with_dirty_emit_scopes(true)
+                    .with_dirty_flags(DirtyFlags::MEASURE)
+                    .with_queued_effects(true),
+            ),
+            Phase::Emit
+        );
+        assert_eq!(
+            select_post_commit_phase(
+                PostCommitInput::new()
+                    .with_dirty_flags(DirtyFlags::MEASURE)
+                    .with_queued_effects(true),
+            ),
+            Phase::Layout
+        );
+        assert_eq!(
+            select_post_commit_phase(
+                PostCommitInput::new()
+                    .with_dirty_flags(DirtyFlags::PAINT)
+                    .with_queued_effects(true),
+            ),
+            Phase::PaintAndSemantics
+        );
+        assert_eq!(
+            select_post_commit_phase(
+                PostCommitInput::new()
+                    .with_dirty_flags(DirtyFlags::SPATIAL)
+                    .with_queued_effects(true),
+            ),
+            Phase::PaintAndSemantics
+        );
+        assert_eq!(
+            select_post_commit_phase(
+                PostCommitInput::new()
+                    .with_dirty_flags(DirtyFlags::RESOURCE)
+                    .with_queued_effects(true),
+            ),
+            Phase::PaintAndSemantics
+        );
+        assert_eq!(
+            select_post_commit_phase(PostCommitInput::new().with_queued_effects(true)),
+            Phase::Effects
+        );
+        assert_eq!(
+            select_post_commit_phase(PostCommitInput::new()),
+            Phase::Idle
+        );
+    }
 
-        guard.advance_to(Phase::Idle).unwrap();
-        assert!(!guard.must_defer_platform_callback());
+    #[test]
+    fn callback_guard_reports_structured_reentry_and_restores_depth() {
+        let mut guard = PhaseGuard::new();
+        {
+            let mut callback = guard.callback_guard().unwrap();
+            assert_eq!(callback.current(), Phase::Idle);
+            assert_eq!(
+                callback.advance_to(Phase::Dispatch),
+                Err(PhaseError::ProhibitedReentry {
+                    current: Phase::Idle,
+                    requested: Phase::Dispatch,
+                    callback_depth: 1,
+                })
+            );
+        }
+        assert_eq!(guard.callback_depth(), 0);
+        assert_eq!(guard.advance_to(Phase::Dispatch), Ok(()));
     }
 }

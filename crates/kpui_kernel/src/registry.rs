@@ -1,31 +1,49 @@
 // @author kongweiguang
 
-//! Kernel `Registry` with unique `registry_id`, independent generational `RouteArena`, and multi-domain checkpoint/rollback transactions.
+//! Registry-owned domains, routes, component drivers, and subscription indexes.
 
-use crate::context::{
-    ActionPayload, CommittedDomainSnapshot, Effect, ReduceError, RegisterError, StoreState, Tx,
+mod components;
+mod transaction;
+
+pub use components::ComponentCommit;
+pub use transaction::{TransactionOutcome, TxBatch};
+
+use crate::context::ReduceError;
+use crate::driver::{
+    ComponentDriver, ComponentId, ComponentVtable, DomainHandle, Mailbox, Reducer, Route,
 };
-use crate::driver::{ComponentDriver, ComponentId, DomainHandle, Mailbox, Reducer, Route};
+use crate::route::{RouteArena, SignalArena};
+use crate::store::StoreState;
+use crate::subscription::SubscriptionGraph;
 use core::any::{Any, TypeId};
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicU64, Ordering};
-use kpui_types::{Revision, RouteId, TopicId, next_generation};
+use kpui_types::{Revision, RouteId, SignalId};
 use std::sync::Arc;
 
 static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_registry_id() -> NonZeroU64 {
-    NonZeroU64::new(NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed)).unwrap_or(NonZeroU64::MIN)
+    let value = NEXT_REGISTRY_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .unwrap_or(u64::MAX);
+    NonZeroU64::new(value).unwrap_or(NonZeroU64::MAX)
 }
 
 trait ErasedDomain: fmt::Debug {
     fn state_any(&self) -> &dyn Any;
     fn take_checkpoint(&self) -> Box<dyn Any>;
-    fn take_committed_projection(&self) -> Option<Arc<dyn Any>>;
+    fn committed_snapshot(&self) -> Arc<dyn Any>;
     fn rollback_boxed(&mut self, checkpoint: Box<dyn Any>);
-    fn reduce_boxed(&mut self, msg: Box<dyn Any>, tx: &mut Tx) -> Result<(), ReduceError>;
+    fn reduce_boxed(
+        &mut self,
+        msg: Box<dyn Any>,
+        tx: &mut crate::tx::Tx,
+    ) -> Result<(), ReduceError>;
     fn bump_revision(&mut self) -> Revision;
 }
 
@@ -52,19 +70,22 @@ impl<S: StoreState, M: 'static> ErasedDomain for DomainModel<S, M> {
         Box::new(self.state.checkpoint())
     }
 
-    fn take_committed_projection(&self) -> Option<Arc<dyn Any>> {
-        self.state
-            .committed_projection()
-            .map(|proj| Arc::new(proj) as Arc<dyn Any>)
+    fn committed_snapshot(&self) -> Arc<dyn Any> {
+        let checkpoint = self.state.checkpoint();
+        Arc::new(S::reconstruct(&checkpoint))
     }
 
     fn rollback_boxed(&mut self, checkpoint: Box<dyn Any>) {
-        if let Ok(cp) = checkpoint.downcast::<S::Checkpoint>() {
-            self.state.rollback(*cp);
+        if let Ok(checkpoint) = checkpoint.downcast::<S::Checkpoint>() {
+            self.state.rollback(*checkpoint);
         }
     }
 
-    fn reduce_boxed(&mut self, msg: Box<dyn Any>, tx: &mut Tx) -> Result<(), ReduceError> {
+    fn reduce_boxed(
+        &mut self,
+        msg: Box<dyn Any>,
+        tx: &mut crate::tx::Tx,
+    ) -> Result<(), ReduceError> {
         let typed_msg = msg.downcast::<M>().map_err(|_| ReduceError::TypeMismatch)?;
         (self.reducer)(&mut self.state, *typed_msg, tx)
     }
@@ -79,7 +100,7 @@ impl<S: StoreState, M: 'static> ErasedDomain for DomainModel<S, M> {
 struct DomainEntry {
     generation: NonZeroU32,
     msg_type: TypeId,
-    committed_arc: Option<Arc<dyn Any>>,
+    committed_arc: Arc<dyn Any>,
     model: Option<Box<dyn ErasedDomain>>,
 }
 
@@ -89,89 +110,16 @@ struct ActiveRoute {
     _decode_fn: Box<dyn Any>,
 }
 
-#[derive(Debug)]
-struct RouteSlot {
-    generation: u32,
-    permanently_retired: bool,
-    active: Option<ActiveRoute>,
-}
-
-#[derive(Debug)]
-struct StagedCommand {
-    registry_id: NonZeroU64,
-    domain_index: u32,
-    domain_generation: NonZeroU32,
-    msg: Box<dyn Any>,
-}
-
-/// Multi-domain command batch executed atomically by `Registry::execute_transaction`.
-#[derive(Debug, Default)]
-pub struct TxBatch {
-    commands: Vec<StagedCommand>,
-}
-
-impl TxBatch {
-    /// Creates an empty transaction batch.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            commands: Vec::new(),
-        }
-    }
-
-    /// Appends a strongly typed reducer message targeting `domain`.
-    pub fn push<S: StoreState, M: 'static>(&mut self, domain: DomainHandle<S, M>, msg: M) {
-        self.commands.push(StagedCommand {
-            registry_id: domain.registry_id,
-            domain_index: domain.index,
-            domain_generation: domain.generation,
-            msg: Box::new(msg),
-        });
-    }
-
-    /// Returns the number of commands in the batch.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.commands.len()
-    }
-
-    /// Reports whether the batch contains no commands.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
-    }
-}
-
-/// Change summary and released effects queue from a committed multi-domain transaction (private fields).
-#[derive(Debug)]
-pub struct TransactionOutcome {
-    tx: Tx,
-    effects: Vec<Effect>,
-}
-
-impl TransactionOutcome {
-    /// Returns the FIFO slice of committed effects queued for `Phase::Effects`.
-    #[must_use]
-    pub fn effects(&self) -> &[Effect] {
-        &self.effects
-    }
-
-    /// Reports whether this transaction invalidates subscribers of `(domain_index, sub_topic)`.
-    #[must_use]
-    pub fn invalidates_subscription(&self, domain_index: u32, sub_topic: TopicId) -> bool {
-        self.tx.invalidates_subscription(domain_index, sub_topic)
-    }
-}
-
-/// Unified kernel registry for domains, independently generational action routes, and `ComponentDriver` types.
+/// Unified owner for domain state, independent routes, component drivers, and subscriptions.
 #[derive(Debug)]
 pub struct Registry {
     registry_id: NonZeroU64,
     domains: Vec<DomainEntry>,
-    routes: Vec<RouteSlot>,
-    free_route_slots: Vec<u32>,
-    live_route_count: usize,
-    components: Vec<TypeId>,
+    routes: RouteArena<ActiveRoute>,
+    signals: SignalArena,
+    components: Vec<ComponentVtable>,
+    component_arena: components::ComponentArena,
+    subscriptions: SubscriptionGraph,
 }
 
 impl Default for Registry {
@@ -181,42 +129,43 @@ impl Default for Registry {
 }
 
 impl Registry {
-    /// Creates an empty registry with a globally unique `registry_id`.
+    /// Creates an empty registry with a saturating process-wide identity allocator.
     #[must_use]
     pub fn new() -> Self {
         Self {
             registry_id: alloc_registry_id(),
             domains: Vec::new(),
-            routes: Vec::new(),
-            free_route_slots: Vec::new(),
-            live_route_count: 0,
+            routes: RouteArena::default(),
+            signals: SignalArena::default(),
             components: Vec::new(),
+            component_arena: components::ComponentArena::default(),
+            subscriptions: SubscriptionGraph::default(),
         }
     }
 
-    #[doc = "Returns the unique instance identifier of this registry."]
+    /// Returns the unique instance identifier of this registry.
     #[must_use]
     pub const fn id(&self) -> NonZeroU64 {
         self.registry_id
     }
 
-    #[doc = "Returns the registry identity used by routes and scope writers."]
+    /// Returns the registry identity used by routes, components, and scope writers.
     #[must_use]
     pub const fn registry_id(&self) -> NonZeroU64 {
         self.registry_id
     }
 
-    /// Registers a domain with initial `StoreState` and synchronous `Reducer`.
+    /// Registers a domain and its synchronous reducer.
     pub fn domain<S: StoreState, M: 'static>(
         &mut self,
         initial: S,
         reducer: Reducer<S, M>,
-    ) -> Result<DomainHandle<S, M>, RegisterError> {
-        let index = u32::try_from(self.domains.len()).map_err(|_| RegisterError::RegistryFull)?;
+    ) -> Result<DomainHandle<S, M>, crate::context::RegisterError> {
+        let index = u32::try_from(self.domains.len())
+            .map_err(|_| crate::context::RegisterError::RegistryFull)?;
         let generation = NonZeroU32::MIN;
-        let committed_arc = initial
-            .committed_projection()
-            .map(|proj| Arc::new(proj) as Arc<dyn Any>);
+        let checkpoint = initial.checkpoint();
+        let committed_arc = Arc::new(S::reconstruct(&checkpoint)) as Arc<dyn Any>;
         let model = DomainModel {
             state: initial,
             reducer,
@@ -251,51 +200,38 @@ impl Registry {
         if entry.generation != domain.generation || entry.msg_type != TypeId::of::<M>() {
             return Err(ReduceError::StaleDomain);
         }
-        let model = entry.model.as_deref().ok_or(ReduceError::StaleDomain)?;
-        model
+        entry
+            .model
+            .as_deref()
+            .ok_or(ReduceError::StaleDomain)?
             .state_any()
             .downcast_ref::<S>()
             .ok_or(ReduceError::TypeMismatch)
     }
 
-    /// Allocates a `Route<P>` with its own route-slot generation for `target` (rejects foreign `Registry` mailboxes).
-    pub fn route<P: ActionPayload, M: 'static>(
+    /// Allocates a route with independent slot generation and validates mailbox ownership.
+    pub fn route<P: crate::context::ActionPayload, M: 'static>(
         &mut self,
         target: Mailbox<M>,
         decode: fn(P) -> M,
-    ) -> Result<Route<P>, RegisterError> {
+    ) -> Result<Route<P>, crate::context::RegisterError> {
         if target.registry_id != self.registry_id {
-            return Err(RegisterError::ForeignRegistry);
+            return Err(crate::context::RegisterError::ForeignRegistry);
         }
         let Some(domain) = self.domains.get(target.domain_index as usize) else {
-            return Err(RegisterError::StaleTarget);
+            return Err(crate::context::RegisterError::StaleTarget);
         };
         if domain.generation != target.generation || domain.msg_type != TypeId::of::<M>() {
-            return Err(RegisterError::StaleTarget);
+            return Err(crate::context::RegisterError::StaleTarget);
         }
         let active = ActiveRoute {
             _target_domain: target.domain_index,
             _decode_fn: Box::new(decode),
         };
-        let id = if let Some(reuse_idx) = self.free_route_slots.pop() {
-            let slot = self
-                .routes
-                .get_mut(reuse_idx as usize)
-                .ok_or(RegisterError::RegistryFull)?;
-            let generation = NonZeroU32::new(slot.generation).ok_or(RegisterError::RegistryFull)?;
-            slot.active = Some(active);
-            RouteId::new(reuse_idx, generation)
-        } else {
-            let idx = u32::try_from(self.routes.len()).map_err(|_| RegisterError::RegistryFull)?;
-            let generation = NonZeroU32::MIN;
-            self.routes.push(RouteSlot {
-                generation: generation.get(),
-                permanently_retired: false,
-                active: Some(active),
-            });
-            RouteId::new(idx, generation)
-        };
-        self.live_route_count += 1;
+        let id = self
+            .routes
+            .insert(active)
+            .map_err(|_| crate::context::RegisterError::RegistryFull)?;
         Ok(Route {
             id,
             registry_id: self.registry_id,
@@ -303,124 +239,54 @@ impl Registry {
         })
     }
 
-    /// Retires a live `RouteId`, bumping its slot generation for reuse; retires permanently at `u32::MAX` to prevent ABA wrap.
-    pub fn retire_route(&mut self, route_id: RouteId) -> bool {
-        if !self.is_route_alive(route_id) {
-            return false;
+    /// Retires an owned route token and rejects tokens from other registries.
+    pub fn retire_route<P: crate::context::ActionPayload>(
+        &mut self,
+        route: Route<P>,
+    ) -> Result<(), crate::context::RegisterError> {
+        if route.registry_id != self.registry_id {
+            return Err(crate::context::RegisterError::ForeignRegistry);
         }
-        let Some(slot) = self.routes.get_mut(route_id.index() as usize) else {
-            return false;
-        };
-        slot.active = None;
-        self.live_route_count = self.live_route_count.saturating_sub(1);
-        if let Some(next_gen) = next_generation(slot.generation) {
-            slot.generation = next_gen;
-            self.free_route_slots.push(route_id.index());
-        } else {
-            slot.permanently_retired = true;
-        }
-        true
+        self.routes
+            .retire(route.id)
+            .map(|_| ())
+            .ok_or(crate::context::RegisterError::StaleTarget)
     }
 
-    /// Atomically executes a single domain command (rolls back via checkpoint and discards effects on error).
-    pub fn dispatch<S: StoreState, M: 'static>(
-        &mut self,
-        domain: DomainHandle<S, M>,
-        msg: M,
-    ) -> Result<TransactionOutcome, ReduceError> {
-        let mut batch = TxBatch::new();
-        batch.push(domain, msg);
-        self.execute_transaction(batch)
+    /// Allocates an independently generational presentation signal.
+    pub fn signal(&mut self) -> Result<SignalId, crate::context::RegisterError> {
+        self.signals
+            .insert()
+            .map_err(|_| crate::context::RegisterError::RegistryFull)
     }
 
-    /// Atomically executes a cross-domain transaction, rolling back all touched state and effects on any reducer error.
-    pub fn execute_transaction(
-        &mut self,
-        batch: TxBatch,
-    ) -> Result<TransactionOutcome, ReduceError> {
-        for cmd in &batch.commands {
-            if cmd.registry_id != self.registry_id {
-                return Err(ReduceError::ForeignRegistry);
-            }
-            let entry = self
-                .domains
-                .get(cmd.domain_index as usize)
-                .ok_or(ReduceError::StaleDomain)?;
-            if entry.generation != cmd.domain_generation {
-                return Err(ReduceError::StaleDomain);
-            }
-        }
+    /// Retires a presentation signal if its exact generation is live.
+    pub fn retire_signal(&mut self, signal: SignalId) -> bool {
+        self.signals.retire(signal)
+    }
 
-        let pre_tx_snapshots: Vec<CommittedDomainSnapshot> = self
-            .domains
+    /// Registers or reuses one typed component driver slot.
+    pub fn component<D: ComponentDriver>(
+        &mut self,
+    ) -> Result<ComponentId<D>, crate::context::RegisterError> {
+        let vtable = ComponentVtable::for_driver::<D>();
+        if let Some(existing) = self
+            .components
             .iter()
-            .map(|d| CommittedDomainSnapshot {
-                generation: d.generation,
-                msg_type: d.msg_type,
-                snapshot: d.committed_arc.clone(),
-            })
-            .collect();
-
-        let mut tx = Tx::with_committed_snapshots(self.registry_id, pre_tx_snapshots);
-        let mut checkpoints: Vec<(usize, Box<dyn Any>)> = Vec::new();
-
-        for cmd in batch.commands {
-            let idx = cmd.domain_index as usize;
-            if !checkpoints.iter().any(|(saved, _)| *saved == idx) {
-                let cp = self.domains[idx]
-                    .model
-                    .as_deref()
-                    .ok_or(ReduceError::StaleDomain)?
-                    .take_checkpoint();
-                checkpoints.push((idx, cp));
-            }
-
-            let mut model = self.domains[idx]
-                .model
-                .take()
-                .ok_or(ReduceError::StaleDomain)?;
-            tx.enter_domain_mutable(cmd.domain_index);
-            let res = model.reduce_boxed(cmd.msg, &mut tx);
-            self.domains[idx].model = Some(model);
-
-            if let Err(err) = res {
-                self.rollback_checkpoints(checkpoints);
-                return Err(err);
-            }
-        }
-
-        for &(idx, _) in &checkpoints {
-            if let Some(ref mut model) = self.domains[idx].model {
-                let _ = model.bump_revision();
-                self.domains[idx].committed_arc = model.take_committed_projection();
-            }
-        }
-
-        let effects = tx.take_effects();
-        Ok(TransactionOutcome { tx, effects })
-    }
-
-    fn rollback_checkpoints(&mut self, mut checkpoints: Vec<(usize, Box<dyn Any>)>) {
-        while let Some((idx, cp)) = checkpoints.pop() {
-            if let Some(ref mut model) = self.domains[idx].model {
-                model.rollback_boxed(cp);
-            }
-        }
-    }
-
-    /// Registers a `ComponentDriver` (idempotently reusing the slot if already registered).
-    pub fn component<D: ComponentDriver>(&mut self) -> Result<ComponentId<D>, RegisterError> {
-        let tid = TypeId::of::<D>();
-        if let Some(existing) = self.components.iter().position(|t| *t == tid) {
+            .position(|entry| entry.driver_type == vtable.driver_type)
+        {
             return Ok(ComponentId {
                 raw: existing as u32,
+                registry_id: self.registry_id,
                 marker: PhantomData,
             });
         }
-        let raw = u32::try_from(self.components.len()).map_err(|_| RegisterError::RegistryFull)?;
-        self.components.push(tid);
+        let raw = u32::try_from(self.components.len())
+            .map_err(|_| crate::context::RegisterError::RegistryFull)?;
+        self.components.push(vtable);
         Ok(ComponentId {
             raw,
+            registry_id: self.registry_id,
             marker: PhantomData,
         })
     }
@@ -431,28 +297,53 @@ impl Registry {
         self.domains.len()
     }
 
-    /// Returns the number of currently live registered routes.
+    /// Returns the number of live action routes.
     #[must_use]
     pub fn route_count(&self) -> usize {
-        self.live_route_count
+        self.routes.len()
     }
 
-    /// Reports whether the generational `RouteId` is still live in this registry.
+    /// Reports whether an exact route generation is live.
     #[must_use]
-    pub fn is_route_alive(&self, route_id: RouteId) -> bool {
-        self.routes
-            .get(route_id.index() as usize)
-            .is_some_and(|slot| {
-                route_id.is_defined()
-                    && !slot.permanently_retired
-                    && slot.active.is_some()
-                    && slot.generation == route_id.generation()
-            })
+    pub fn is_route_alive(&self, route: RouteId) -> bool {
+        self.routes.is_alive(route)
+    }
+
+    /// Reports whether an exact signal generation is live.
+    #[must_use]
+    pub fn is_signal_alive(&self, signal: SignalId) -> bool {
+        self.signals.is_alive(signal)
     }
 
     /// Returns the number of registered component drivers.
+    #[must_use]
     pub fn component_count(&self) -> usize {
         self.components.len()
+    }
+
+    /// Replaces one scope's topic edges from the latest successful emit.
+    pub fn replace_scope_subscriptions(
+        &mut self,
+        scope: kpui_types::ScopeId,
+        keys: &[crate::subscription::SubscriptionKey],
+    ) {
+        self.subscriptions.replace_scope(scope, keys);
+    }
+
+    /// Removes every reverse-indexed topic edge for a scope.
+    pub fn unsubscribe_scope(&mut self, scope: kpui_types::ScopeId) -> usize {
+        self.subscriptions.unsubscribe_scope(scope)
+    }
+
+    /// Returns scopes dirtied by the last transaction's changed topics.
+    #[must_use]
+    pub fn dirty_scopes(&self) -> &[kpui_types::ScopeId] {
+        self.subscriptions.dirty_scopes()
+    }
+
+    /// Clears the dirty-scope queue and advances its deduplication epoch.
+    pub fn clear_dirty_scopes(&mut self) {
+        self.subscriptions.clear_dirty();
     }
 }
 

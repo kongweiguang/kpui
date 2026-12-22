@@ -11,7 +11,11 @@ pub mod payload;
 pub mod phase;
 pub mod reconcile;
 pub mod registry;
+pub mod route;
 pub mod slot;
+pub mod store;
+pub mod subscription;
+pub mod tx;
 pub mod writer;
 
 pub use context::{
@@ -20,18 +24,24 @@ pub use context::{
 };
 pub use diff::{ChunkDiff, CommitDelta};
 pub use driver::{
-    ComponentDriver, ComponentId, ComponentPaintCtx, ComponentSceneCtx, DomainHandle,
-    ImeCursorArea, ImeQueryCtx, Mailbox, PropsChangeOutcome, Reducer, Route,
+    ComponentDriver, ComponentId, ComponentPaintCtx, ComponentProps, ComponentSceneCtx,
+    DomainHandle, ImeCursorArea, ImeQueryCtx, Mailbox, PropsChangeOutcome, Reducer, Route,
 };
 pub use node_arena::{ArenaExhausted, NodeArena, NodeMeta, ScopeArena, ScopeRecord};
 pub use payload::{
     CommittedChunk, EmitError, MAX_CONTAINER_DEPTH, MAX_SCOPE_PAYLOAD_BYTES, MAX_TREE_DEPTH,
     MountDescriptor, ReconcileKey, ScopePayloadBank,
 };
-pub use phase::{Phase, PhaseError, PhaseGuard, is_legal_transition};
+pub use phase::{
+    CallbackDepthGuard, Phase, PhaseError, PhaseGuard, PostCommitInput, is_legal_transition,
+    select_post_commit_phase,
+};
 pub use reconcile::{Kernel, ReconcileError, ReconcileHooks, SlotWriter, StagedChunk};
-pub use registry::{Registry, TransactionOutcome, TxBatch};
+pub use registry::{ComponentCommit, Registry, TransactionOutcome, TxBatch};
+pub use route::{RouteArena, SignalArena};
 pub use slot::{
     ACTION_BINDING_BYTES, BoundAction, MAX_SLOTS_PER_SCOPE, PropBinding, REGULAR_PAGE_SLOTS,
     RegistryId, Slot, SlotFlags, SlotKind,
 };
+pub use store::ValueState;
+pub use subscription::{DomainId, SubscriptionGraph};

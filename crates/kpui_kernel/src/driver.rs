@@ -12,6 +12,10 @@ use core::marker::PhantomData;
 use core::num::{NonZeroU32, NonZeroU64};
 use kpui_types::{Color, Px, Rect, Revision, RouteId, ScopeId};
 
+mod vtable;
+pub use vtable::ComponentProps;
+pub(crate) use vtable::ComponentVtable;
+
 /// Decision returned by a component driver when a parent re-emits changed `Props` (spec `01` §6.5).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +204,7 @@ pub trait ComponentDriver: 'static {
 /// Strongly typed zero-cost identifier for a registered `ComponentDriver`.
 pub struct ComponentId<D: ComponentDriver> {
     pub(crate) raw: u32,
+    pub(crate) registry_id: RegistryId,
     pub(crate) marker: PhantomData<fn() -> D>,
 }
 
@@ -221,7 +226,7 @@ impl<D: ComponentDriver> fmt::Debug for ComponentId<D> {
 
 impl<D: ComponentDriver> PartialEq for ComponentId<D> {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.raw == other.raw && self.registry_id == other.registry_id
     }
 }
 
@@ -233,6 +238,13 @@ impl<D: ComponentDriver> ComponentId<D> {
     #[must_use]
     pub const fn raw(self) -> u32 {
         self.raw
+    }
+
+    /// Returns the owning registry identity.
+    #[inline]
+    #[must_use]
+    pub const fn registry_id(self) -> RegistryId {
+        self.registry_id
     }
 }
 

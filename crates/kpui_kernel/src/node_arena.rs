@@ -196,7 +196,7 @@ impl NodeMap {
 }
 
 /// Persistent metadata for one mounted scope.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ScopeRecord {
     pub(crate) scope_root: NodeId,
     pub(crate) parent_mount: NodeId,

@@ -2,16 +2,18 @@
 
 //! Validated candidate chunks transferred into the reconciliation transaction.
 
+use crate::driver::ComponentProps;
 use crate::payload::ScopePayloadBank;
 use crate::slot::{ActionBinding, PropBinding, RegistryId, Slot};
 use kpui_types::SourceSite;
 
 /// A complete validated candidate chunk ready for transactional reconciliation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct StagedChunk {
     pub(super) slots: Vec<Slot>,
     pub(super) sites: Vec<SourceSite>,
     pub(super) payloads: ScopePayloadBank,
+    pub(super) component_props: Vec<ComponentProps>,
     pub(super) registry_id: Option<RegistryId>,
 }
 
@@ -23,6 +25,7 @@ impl StagedChunk {
             slots: Vec::with_capacity(slot_cap.min(crate::slot::MAX_SLOTS_PER_SCOPE)),
             sites: Vec::with_capacity(slot_cap.min(crate::slot::MAX_SLOTS_PER_SCOPE)),
             payloads: ScopePayloadBank::with_capacity(payload_bytes_cap, slot_cap),
+            component_props: Vec::with_capacity(slot_cap),
             registry_id: None,
         }
     }
@@ -58,6 +61,7 @@ impl StagedChunk {
         self.slots.clear();
         self.sites.clear();
         self.payloads.clear_keep_capacity();
+        self.component_props.clear();
         self.registry_id = None;
     }
 
@@ -95,13 +99,18 @@ impl StagedChunk {
         self.slots.len() > crate::slot::REGULAR_PAGE_SLOTS
     }
 
-    /// Compares slot records and every content-bearing payload category.
+    pub(crate) fn component_props(&self) -> &[ComponentProps] {
+        &self.component_props
+    }
+
+    /// Compares slot records, payload bytes, provenance, and actual typed component props.
     #[must_use]
     pub fn is_identical_to(&self, previous: &Self) -> bool {
         self.slots == previous.slots
             && self.registry_id == previous.registry_id
             && self.actions() == previous.actions()
             && self.payloads.content_eq(&previous.payloads)
+            && component_props_equal(&self.component_props, &previous.component_props)
     }
 
     /// Returns the registry provenance carried by lowered actions.
@@ -118,12 +127,14 @@ impl StagedChunk {
         Vec<Slot>,
         Vec<SourceSite>,
         ScopePayloadBank,
+        Vec<ComponentProps>,
         Option<RegistryId>,
     ) {
         (
             core::mem::take(&mut self.slots),
             core::mem::take(&mut self.sites),
             core::mem::take(&mut self.payloads),
+            core::mem::take(&mut self.component_props),
             self.registry_id.take(),
         )
     }
@@ -134,11 +145,13 @@ impl StagedChunk {
         slots: Vec<Slot>,
         sites: Vec<SourceSite>,
         payloads: ScopePayloadBank,
+        component_props: Vec<ComponentProps>,
         registry_id: Option<RegistryId>,
     ) {
         self.slots = slots;
         self.sites = sites;
         self.payloads = payloads;
+        self.component_props = component_props;
         self.registry_id = registry_id;
     }
 
@@ -154,7 +167,16 @@ impl StagedChunk {
             slots,
             sites,
             payloads,
+            component_props: Vec::new(),
             registry_id,
         }
     }
+}
+
+pub(crate) fn component_props_equal(left: &[ComponentProps], right: &[ComponentProps]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.slot_index == right.slot_index && left.equal_value(right))
 }
