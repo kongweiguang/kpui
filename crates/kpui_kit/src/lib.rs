@@ -1,19 +1,27 @@
 // @author kongweiguang
 
-//! 享元样式驻留表（`StyleTable`）、语义化设计令牌（`ThemeTokens`）与标准桌面视觉套件。
+//! Semantic design tokens (`ThemeTokens`), palette mapping, and standard desktop visual kit (reusing Tier-1 `kpui_style`).
 
-use kpui_types::{Color, Px, StyleId};
+use kpui_types::{Color, Px};
 
-/// 语义化主题色彩与尺度令牌（标 `#[non_exhaustive]` 确保后续扩展新令牌时不破坏下游自定义主题）。
+pub use kpui_style::{
+    ColorVal, DisplayMode, LayoutAlgoId, LayoutStyle, PaintOverride, PaintStyle, Palette,
+    ResolvedStyle, ScrollGutterPolicy, Sizing, StyleEntry, StyleError, StyleTable, ThemeTokenId,
+    VariantSet,
+};
+
+/// Semantic theme colors and corner-radius tokens (Seam Builder + `#[non_exhaustive]`: private fields, `with_*` builders, read-only getters).
+///
+/// Rationale: encapsulating fields lets `kpui_kit` add tokens such as `warning`, `selection_bg`, or spacing scales in minor versions without breaking downstream struct literals.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeTokens {
-    pub background: Color,
-    pub surface: Color,
-    pub foreground: Color,
-    pub primary: Color,
-    pub border: Color,
-    pub radius_md: Px,
+    background: Color,
+    surface: Color,
+    foreground: Color,
+    primary: Color,
+    border: Color,
+    radius_md: Px,
 }
 
 impl Default for ThemeTokens {
@@ -23,7 +31,7 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// 构建高对比暗色生产力默认主题。
+    /// Builds the high-contrast dark productivity default theme (aligned with `ja-docs` / `kode`).
     #[must_use]
     pub const fn dark() -> Self {
         Self {
@@ -35,69 +43,128 @@ impl ThemeTokens {
             radius_md: Px(6.0),
         }
     }
-}
 
-/// 不可变视觉样式描述符（驻留于 `StyleTable`，由 4 字节 `StyleId` 享元共享）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct VisualStyle {
-    pub background: Color,
-    pub border_color: Color,
-    pub corner_radius: Px,
-    pub border_width: Px,
-}
-
-/// 享元样式表（Flyweight Pattern）：10,000 个 UI 节点共享数十条去重后的不可变样式记录。
-#[derive(Debug, Default)]
-pub struct StyleTable {
-    entries: Vec<VisualStyle>,
-}
-
-impl StyleTable {
+    /// Builds the clean, high-legibility light theme.
     #[must_use]
-    pub fn new() -> Self {
-        let mut table = Self {
-            entries: Vec::with_capacity(64),
-        };
-        let _ = table.intern(VisualStyle {
-            background: Color::TRANSPARENT,
-            border_color: Color::TRANSPARENT,
-            corner_radius: Px(0.0),
-            border_width: Px(0.0),
-        });
-        table
-    }
-
-    /// 驻留一条视觉样式并返回紧凑 `StyleId`；已存在相同样式时直接复用现有槽位。
-    pub fn intern(&mut self, style: VisualStyle) -> StyleId {
-        if let Some(pos) = self.entries.iter().position(|s| *s == style) {
-            return StyleId(pos as u32);
+    pub const fn light() -> Self {
+        Self {
+            background: Color::from_rgba8_unpremultiplied(248, 250, 252, 255),
+            surface: Color::from_rgba8_unpremultiplied(255, 255, 255, 255),
+            foreground: Color::from_rgba8_unpremultiplied(15, 23, 42, 255),
+            primary: Color::from_rgba8_unpremultiplied(79, 70, 229, 255),
+            border: Color::from_rgba8_unpremultiplied(226, 232, 240, 255),
+            radius_md: Px(6.0),
         }
-        let id = StyleId(self.entries.len() as u32);
-        self.entries.push(style);
-        id
     }
 
+    /// Overrides the primary window background color.
     #[must_use]
-    pub fn resolve(&self, id: StyleId) -> Option<&VisualStyle> {
-        self.entries.get(id.0 as usize)
+    pub const fn with_background(mut self, background: Color) -> Self {
+        self.background = background;
+        self
+    }
+
+    /// Overrides the card and sidebar surface color.
+    #[must_use]
+    pub const fn with_surface(mut self, surface: Color) -> Self {
+        self.surface = surface;
+        self
+    }
+
+    /// Overrides the primary foreground color.
+    #[must_use]
+    pub const fn with_foreground(mut self, foreground: Color) -> Self {
+        self.foreground = foreground;
+        self
+    }
+
+    /// Overrides the primary brand accent color.
+    #[must_use]
+    pub const fn with_primary(mut self, primary: Color) -> Self {
+        self.primary = primary;
+        self
+    }
+
+    /// Overrides the default border color.
+    #[must_use]
+    pub const fn with_border(mut self, border: Color) -> Self {
+        self.border = border;
+        self
+    }
+
+    /// Overrides the medium control corner radius.
+    #[must_use]
+    pub const fn with_radius_md(mut self, radius_md: Px) -> Self {
+        self.radius_md = radius_md;
+        self
+    }
+
+    /// Returns the primary window background color.
+    #[must_use]
+    pub const fn background(&self) -> Color {
+        self.background
+    }
+
+    /// Returns the surface fill color.
+    #[must_use]
+    pub const fn surface(&self) -> Color {
+        self.surface
+    }
+
+    /// Returns the primary foreground color.
+    #[must_use]
+    pub const fn foreground(&self) -> Color {
+        self.foreground
+    }
+
+    /// Returns the primary brand accent color.
+    #[must_use]
+    pub const fn primary(&self) -> Color {
+        self.primary
+    }
+
+    /// Returns the default border color.
+    #[must_use]
+    pub const fn border(&self) -> Color {
+        self.border
+    }
+
+    /// Returns the medium corner radius in logical pixels.
+    #[must_use]
+    pub const fn radius_md(&self) -> Px {
+        self.radius_md
+    }
+
+    /// Exports these semantic theme tokens as a `Palette` for `kpui_style::StyleTable::resolve`.
+    #[must_use]
+    pub fn to_palette(&self) -> Palette {
+        let mut palette = Palette::dark_default();
+        let _ = palette.set(ThemeTokenId::BACKGROUND, self.background);
+        let _ = palette.set(ThemeTokenId::SURFACE, self.surface);
+        let _ = palette.set(ThemeTokenId::FOREGROUND, self.foreground);
+        let _ = palette.set(ThemeTokenId::PRIMARY, self.primary);
+        let _ = palette.set(ThemeTokenId::BORDER, self.border);
+        palette
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kpui_types::{StateMask, StyleId};
 
     #[test]
-    fn style_table_deduplicates_identical_flyweights() {
+    fn theme_tokens_bridge_cleanly_into_shared_kpui_style_table() {
+        let custom = ThemeTokens::light().with_radius_md(Px(8.0));
+        assert_eq!(custom.radius_md(), Px(8.0));
+        let palette = custom.to_palette();
+
         let mut table = StyleTable::new();
-        let card = VisualStyle {
-            background: Color::BLACK,
-            border_color: Color::WHITE,
-            corner_radius: Px(8.0),
-            border_width: Px(1.0),
-        };
-        let a = table.intern(card);
-        let b = table.intern(card);
-        assert_eq!(a, b);
+        let card = StyleEntry::new()
+            .with_paint(PaintStyle::new().with_background(ColorVal::token(ThemeTokenId::SURFACE)));
+        let id = table.intern(card).unwrap();
+        assert_ne!(id, StyleId::DEFAULT);
+        let resolved = table.resolve(id, StateMask::NONE, &palette).unwrap();
+        assert_eq!(resolved.background(), custom.surface());
     }
 }

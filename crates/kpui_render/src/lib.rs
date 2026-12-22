@@ -1,135 +1,201 @@
 // @author kongweiguang
 
-//! 渲染抽象契约、显存精确记账账本 `GpuResourceLedger` 与三级开闭扩展逃生舱。
+//! Render backend execution contract `RenderBackend`, generational VRAM ledger `GpuResourceLedger`, and three-tier open/closed extension seams.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-use kpui_types::{Color, Rect};
-
-/// 显存与图形资源实时账本。
-/// 设计约束：即使框架 CPU 堆压在 3 MB 以内，失控的图集或瓦片纹理仍可能偷吃数百 MB 显存；
-/// 所有 GPU 缓冲与纹理分配必须先经本账本登记，供 `TestHost` 与 `kpui_mcp` 做硬上限门禁断言。
-#[derive(Debug, Default)]
-pub struct GpuResourceLedger {
-    live_bytes: AtomicU64,
-    peak_bytes: AtomicU64,
-    device_generation: AtomicU64,
-}
-
-impl GpuResourceLedger {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            live_bytes: AtomicU64::new(0),
-            peak_bytes: AtomicU64::new(0),
-            device_generation: AtomicU64::new(1),
-        }
-    }
-
-    pub fn record_alloc(&self, bytes: u64) {
-        let current = self.live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        self.peak_bytes.fetch_max(current, Ordering::Relaxed);
-    }
-
-    pub fn record_free(&self, bytes: u64) {
-        self.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
-    /// 显卡驱动重置（Device Lost）时递增设备代际，使所有旧代际图集驻留句柄自动失效重填。
-    pub fn bump_device_generation(&self) -> u64 {
-        self.device_generation.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    #[must_use]
-    pub fn live_bytes(&self) -> u64 {
-        self.live_bytes.load(Ordering::Relaxed)
-    }
-
-    #[must_use]
-    pub fn peak_bytes(&self) -> u64 {
-        self.peak_bytes.load(Ordering::Relaxed)
-    }
-
-    #[must_use]
-    pub fn device_generation(&self) -> u64 {
-        self.device_generation.load(Ordering::Acquire)
-    }
-}
-
-/// 自定义 GPU Pass 需求声明（Seam Builder 模式封装）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PassRequirements {
-    damage_padding_px: u16,
-    cacheable: bool,
-}
-
-impl Default for PassRequirements {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PassRequirements {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            damage_padding_px: 0,
-            cacheable: true,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_damage_padding_px(mut self, padding: u16) -> Self {
-        self.damage_padding_px = padding;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_cacheable(mut self, cacheable: bool) -> Self {
-        self.cacheable = cacheable;
-        self
-    }
-
-    #[must_use]
-    pub const fn damage_padding_px(&self) -> u16 {
-        self.damage_padding_px
-    }
-
-    #[must_use]
-    pub const fn is_cacheable(&self) -> bool {
-        self.cacheable
-    }
-}
-
-/// Level-1 开放扩展点：后端无关的 2D 保留几何画布绘制器契约。
-pub trait CanvasPainter: core::fmt::Debug {
-    fn paint_bounds(&self) -> Rect;
-    fn clear_color(&self) -> Color;
-}
-
-/// Level-2 开放扩展点：绑定构建期 AOT 预编译着色器的自定义 GPU 渲染管线契约。
-pub trait RenderPass: core::fmt::Debug {
-    fn requirements(&self) -> PassRequirements;
-    fn on_device_lost(&mut self);
-}
-
-/// Level-3 开放扩展点：外部原生纹理/视频帧/WebView 图层合成契约。
-pub trait ExternalSurface: core::fmt::Debug {
-    fn content_version(&self) -> u64;
-    fn is_opaque(&self) -> bool;
-}
-
+pub mod ledger;
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod ledger_tests;
+pub mod seams;
 
-    #[test]
-    fn gpu_ledger_tracks_peak_and_clean_release() {
-        let ledger = GpuResourceLedger::new();
-        ledger.record_alloc(256 * 1024);
-        ledger.record_alloc(1024 * 1024);
-        assert_eq!(ledger.peak_bytes(), 1280 * 1024);
-        ledger.record_free(1280 * 1024);
-        assert_eq!(ledger.live_bytes(), 0);
-        assert_eq!(ledger.bump_device_generation(), 2);
+use core::fmt;
+use kpui_scene::SurfaceId;
+use kpui_types::Revision;
+
+pub use kpui_scene::FramePlan;
+pub use ledger::{
+    DeviceGeneration, GpuResourceLedger, LeaseState, PinnedResourceGuard, RenderError, ResourceId,
+    ResourceLease, SubmissionId, SubmissionLease,
+};
+pub use seams::{
+    CanvasCtx, CanvasError, CanvasPainter, ExternalSurface, ImportCtx, PassEncoder,
+    PassRequirements, PrepareCtx, RenderPass, SurfaceError, SurfaceLease,
+};
+
+/// Render backend hardware/software capabilities snapshot (private fields following the Seam Builder pattern).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderCapabilities {
+    max_texture_dim_px: u32,
+    supports_partial_present: bool,
+    software_adapter: bool,
+}
+
+impl Default for RenderCapabilities {
+    fn default() -> Self {
+        Self::new(16_384)
     }
+}
+
+impl RenderCapabilities {
+    /// Constructs a hardware capability snapshot supporting incremental dirty-rect present by default.
+    #[must_use]
+    pub const fn new(max_texture_dim_px: u32) -> Self {
+        Self {
+            max_texture_dim_px,
+            supports_partial_present: true,
+            software_adapter: false,
+        }
+    }
+
+    /// Sets whether the backend supports partial dirty-rect swapchain presentation.
+    #[must_use]
+    pub const fn with_supports_partial_present(mut self, supported: bool) -> Self {
+        self.supports_partial_present = supported;
+        self
+    }
+
+    /// Marks whether the backend is a `WARP` or `SIMD CPU` software raster device.
+    #[must_use]
+    pub const fn with_software_adapter(mut self, software: bool) -> Self {
+        self.software_adapter = software;
+        self
+    }
+
+    /// Maximum physical pixel edge length allowed for a single texture.
+    #[must_use]
+    pub const fn max_texture_dim_px(&self) -> u32 {
+        self.max_texture_dim_px
+    }
+
+    /// Returns whether partial dirty-rect presentation is supported.
+    #[must_use]
+    pub const fn supports_partial_present(&self) -> bool {
+        self.supports_partial_present
+    }
+
+    /// Returns whether rendering runs on a software rasterizer.
+    #[must_use]
+    pub const fn is_software_adapter(&self) -> bool {
+        self.software_adapter
+    }
+}
+
+/// RAII resource context for checked pinning of atlas pages and buffer leases during frame preparation (dropping on prepare failure automatically unpins all acquired guards).
+#[derive(Debug)]
+pub struct FrameResources<'a> {
+    ledger: &'a GpuResourceLedger,
+    pinned_guards: Vec<PinnedResourceGuard>,
+}
+
+impl<'a> FrameResources<'a> {
+    /// Creates a frame resource pin context bound to `GpuResourceLedger`.
+    #[must_use]
+    pub const fn new(ledger: &'a GpuResourceLedger) -> Self {
+        Self {
+            ledger,
+            pinned_guards: Vec::new(),
+        }
+    }
+
+    /// Returns the associated VRAM ledger.
+    #[must_use]
+    pub const fn ledger(&self) -> &'a GpuResourceLedger {
+        self.ledger
+    }
+
+    /// Pins a resource lease referenced by this frame (validates ledger ownership, active device generation, and `LeaseState::Live`) to prevent reclamation before the GPU completes the frame.
+    pub fn pin_lease(&mut self, lease: &ResourceLease) -> Result<(), RenderError> {
+        let guard = self.ledger.pin(lease)?;
+        self.pinned_guards.push(guard);
+        Ok(())
+    }
+
+    /// Number of resources pinned for this frame.
+    #[must_use]
+    pub fn pinned_count(&self) -> usize {
+        self.pinned_guards.len()
+    }
+
+    /// Transfers ownership of all acquired `PinnedResourceGuard`s into a submittable `PreparedFrame`.
+    #[must_use]
+    pub fn into_prepared_frame(self, revision: Revision, op_count: u32) -> PreparedFrame {
+        let pinned_resources = u32::try_from(self.pinned_guards.len()).unwrap_or(u32::MAX);
+        PreparedFrame {
+            revision,
+            op_count,
+            pinned_resources,
+            pinned_guards: self.pinned_guards,
+        }
+    }
+}
+
+/// Generation-verified submittable frame token owning actual `PinnedResourceGuard`s (private-field encapsulation).
+#[derive(Debug)]
+pub struct PreparedFrame {
+    revision: Revision,
+    op_count: u32,
+    pinned_resources: u32,
+    pinned_guards: Vec<PinnedResourceGuard>,
+}
+
+impl PreparedFrame {
+    /// Constructs a prepared frame token for simple backends with no external pinned resources.
+    #[must_use]
+    pub const fn new(revision: Revision, op_count: u32, pinned_resources: u32) -> Self {
+        Self {
+            revision,
+            op_count,
+            pinned_resources,
+            pinned_guards: Vec::new(),
+        }
+    }
+
+    /// Returns the corresponding scene revision.
+    #[must_use]
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// Returns the total encoded operation count.
+    #[must_use]
+    pub const fn op_count(&self) -> u32 {
+        self.op_count
+    }
+
+    /// Returns the number of resources pinned for this frame.
+    #[must_use]
+    pub const fn pinned_resources(&self) -> u32 {
+        self.pinned_resources
+    }
+
+    /// Moves all pin guards during `submit` into an in-flight submission lease bundle bound to `submission_id`.
+    #[must_use]
+    pub fn into_submission_lease(self, submission_id: SubmissionId) -> SubmissionLease {
+        SubmissionLease::new(submission_id, self.pinned_guards)
+    }
+}
+
+/// Unified graphics render backend contract (implemented by `kpui_hal_d3d11` and `kpui_renderer_cpu`).
+pub trait RenderBackend: fmt::Debug {
+    /// Queries backend texture limits, partial present, and software/hardware adapter capabilities.
+    fn capabilities(&self) -> RenderCapabilities;
+
+    /// Validates atlas residency generations, pins frame resources, and uploads instance buffers.
+    fn prepare(
+        &mut self,
+        plan: &FramePlan,
+        resources: &mut FrameResources<'_>,
+    ) -> Result<PreparedFrame, RenderError>;
+
+    /// Submits a prepared frame to the target surface and returns a `SubmissionId` for fence polling.
+    fn submit(
+        &mut self,
+        frame: PreparedFrame,
+        target: SurfaceId,
+    ) -> Result<SubmissionId, RenderError>;
+
+    /// Non-blockingly polls the most recently completed GPU submission ID for releasing unpinned resources.
+    fn poll_completed(&mut self) -> Result<SubmissionId, RenderError>;
+
+    /// Rebuilds the underlying graphics device and advances ledger `DeviceGeneration` after `RenderError::DeviceLost`.
+    fn recover(&mut self) -> Result<(), RenderError>;
 }

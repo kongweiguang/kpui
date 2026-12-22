@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "crates/kpui",
     "crates/kpui_types",
+    "crates/kpui_style",
     "crates/kpui_kernel",
     "crates/kpui_layout",
     "crates/kpui_text",
@@ -36,7 +37,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["kongweiguang"]
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 publish = false
 repository = "https://github.com/kongweiguang/kpui"
 homepage = "https://kongweiguang.github.io/kpui-docs/"
@@ -45,6 +46,7 @@ documentation = "https://kongweiguang.github.io/kpui-docs/"
 [workspace.dependencies]
 kpui = { path = "crates/kpui", version = "0.1.0", default-features = false }
 kpui_types = { path = "crates/kpui_types", version = "0.1.0" }
+kpui_style = { path = "crates/kpui_style", version = "0.1.0" }
 kpui_kernel = { path = "crates/kpui_kernel", version = "0.1.0" }
 kpui_layout = { path = "crates/kpui_layout", version = "0.1.0" }
 kpui_text = { path = "crates/kpui_text", version = "0.1.0" }
@@ -100,6 +102,11 @@ unimplemented = "deny"
 mem_forget = "deny"
 rc_mutex = "deny"
 unwrap_used = "warn"
+expect_used = "warn"
+fn_params_excessive_bools = "warn"
+too_many_lines = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
 doc_markdown = "warn"
 large_stack_arrays = "warn"
 redundant_clone = "warn"

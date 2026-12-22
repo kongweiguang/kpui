@@ -3,6 +3,7 @@
 name = "kpui_scene"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -10,6 +11,10 @@ description = "Retained RenderChunks, SoA BoundsTree batching, 3-tier scroll pla
 
 [dependencies]
 kpui_types.workspace = true
+kpui_style.workspace = true
+kpui_kernel.workspace = true
+kpui_layout.workspace = true
+kpui_text.workspace = true
 
 [lints]
 workspace = true

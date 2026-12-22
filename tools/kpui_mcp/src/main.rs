@@ -1,6 +1,8 @@
 // @author kongweiguang
 
-//! 独立外部进程 MCP (Model Context Protocol) 调试侧车（对生产二进制保持 0 字节耦合）。
+//! Standalone external-process MCP (Model Context Protocol) debug sidecar (zero-byte coupling to production binaries).
+
+#![allow(clippy::print_stdout, reason = "CLI / example entry point")]
 
 use kpui_inspect::INSPECT_WIRE_VERSION;
 

@@ -3,20 +3,20 @@
 name = "kpui_test"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Deterministic headless TestHost, manual clock, differential Incremental==FullRebuild verifier, and perf budgets"
 
 [dependencies]
+kpui = { workspace = true, default-features = false, features = ["cpu", "text-portable", "diagnostics"] }
 kpui_types.workspace = true
+kpui_style.workspace = true
 kpui_kernel.workspace = true
-kpui_layout.workspace = true
-kpui_text.workspace = true
-kpui_text_portable.workspace = true
-kpui_scene.workspace = true
-kpui_renderer_cpu.workspace = true
 kpui_diagnostics.workspace = true
+kpui_text_portable.workspace = true
+kpui_renderer_cpu.workspace = true
 
 [lints]
 workspace = true

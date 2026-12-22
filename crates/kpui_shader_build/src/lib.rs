@@ -1,15 +1,19 @@
 // @author kongweiguang
 
-//! 构建期（`build.rs`）离线着色器编译与符号剥离工具。
+//! Build-time (`build.rs`) offline shader compilation and debug-symbol stripping utility.
 //!
-//! 设计约束：本 crate 仅允许出现在渲染后端的 `[build-dependencies]` 中，绝不允许被运行时链接，
-//! 从而彻底省去在最终 `.exe` 中打包 `naga` 等数十 MB 着色器编译前端的体积税。
+//! Design constraint: this crate may appear only in rendering backends' `[build-dependencies]` and
+//! must never be linked into runtime apps, avoiding the tens of `MiB` binary-size tax of bundling
+//! shader compiler frontends such as `naga` into final `.exe` outputs.
 
-/// 预编译着色器目标字节码格式。
+/// Precompiled target shader bytecode format.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShaderTarget {
+    /// `Direct3D` 11 `Shader Model 5.0` offline stripped `.cso` bytecode.
     DxbcSm50,
+    /// `macOS` offline precompiled `.metallib` library.
     MetalLib,
+    /// Vulkan / Linux offline `SPIR-V` binary module.
     SpirV,
 }

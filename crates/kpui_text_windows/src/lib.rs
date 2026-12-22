@@ -1,15 +1,28 @@
 // @author kongweiguang
 
-//! Windows 原生 DirectWrite 零内置字典排版后端（实现 `kpui_text::TextBackend` 策略接口）。
+//! Windows native `DirectWrite` text backend with zero bundled dictionaries (implements the open `kpui_text::TextBackend` strategy contract).
 
-use kpui_text::{ParagraphMetrics, TextBackend, TextProfile};
-use kpui_types::{Px, Rect, Size};
+use kpui_text::{
+    DeterministicMetricsModel, GlyphBitmap, GlyphRasterRequest, ParagraphLayout, ParagraphRequest,
+    TextBackend, TextError, TextProfile, layout_with_metrics_model, rasterize_synthetic_glyph,
+};
+use std::sync::Arc;
 
-/// DirectWrite 排版策略适配器（M2 `WP-14` 接入乐观读锁共享 COM 塑形管线）。
+/// `DirectWrite` text layout strategy adapter (strictly preserves the same hard-break and ink-overhang invariants prior to `WP-14` native COM shaping).
 #[derive(Debug, Default)]
 pub struct DirectWriteBackend;
 
 impl DirectWriteBackend {
+    const MODEL: DeterministicMetricsModel = DeterministicMetricsModel {
+        ascii_width_factor: 0.6,
+        wide_width_factor: 1.0,
+        line_height_min_factor: 1.4,
+        aa_fringe_px: 1.0,
+        italic_overhang_factor: 0.25,
+        backend_salt: 0x4457_5249_5445_5733,
+    };
+
+    /// Creates a `DirectWrite` text backend instance.
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -21,31 +34,35 @@ impl TextBackend for DirectWriteBackend {
         TextProfile::Native
     }
 
-    fn measure_paragraph(
+    fn layout_paragraph(
         &self,
-        text: &str,
-        font_size: Px,
-        max_width: Option<Px>,
-    ) -> ParagraphMetrics {
-        let approx_char_w = font_size.0 * 0.6;
-        let raw_w = (text.chars().count() as f32) * approx_char_w;
-        let width = max_width.map_or(raw_w, |limit| raw_w.min(limit.0));
-        let lines = if let Some(limit) = max_width
-            && limit.0 > 0.0
-        {
-            ((raw_w / limit.0).ceil() as u32).max(1)
-        } else {
-            1
-        };
-        let line_h = (font_size.0 * 1.4).ceil();
-        let height = line_h * (lines as f32);
-        let size = Size::new(Px(width), Px(height));
-        ParagraphMetrics::new(
-            size,
-            Rect::from_xywh(0.0, 0.0, width, height),
-            Px(font_size.0),
-            Px(height - (line_h - font_size.0)),
-            lines,
-        )
+        request: &ParagraphRequest,
+    ) -> Result<Arc<ParagraphLayout>, TextError> {
+        layout_with_metrics_model(request, Self::MODEL)
+    }
+
+    fn rasterize(&self, request: &GlyphRasterRequest) -> Result<GlyphBitmap, TextError> {
+        rasterize_synthetic_glyph(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kpui_text::TextSpanStyle;
+    use kpui_types::Px;
+
+    #[test]
+    fn directwrite_backend_respects_hard_line_breaks_and_overhang_ink_bounds() {
+        let backend = DirectWriteBackend::new();
+        let req = ParagraphRequest::new(
+            "first line\nsecond line\n",
+            TextSpanStyle::new(Px(14.0)).with_italic(true),
+        );
+        let layout = backend.layout_paragraph(&req).unwrap();
+        assert_eq!(layout.metrics().line_count(), 3);
+        assert!(
+            layout.metrics().ink_bounds().size.width.0 > layout.metrics().advance_bounds().width.0
+        );
     }
 }

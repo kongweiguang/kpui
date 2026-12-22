@@ -29,6 +29,7 @@ dependencies = [
  "kpui_render",
  "kpui_renderer_cpu",
  "kpui_scene",
+ "kpui_style",
  "kpui_text",
  "kpui_text_portable",
  "kpui_text_windows",
@@ -40,6 +41,7 @@ name = "kpui_base"
 version = "0.1.0"
 dependencies = [
  "kpui_kernel",
+ "kpui_platform",
  "kpui_types",
 ]
 
@@ -47,9 +49,13 @@ dependencies = [
 name = "kpui_bench"
 version = "0.1.0"
 dependencies = [
+ "kpui_ext",
  "kpui_kernel",
  "kpui_layout",
+ "kpui_render",
+ "kpui_renderer_cpu",
  "kpui_scene",
+ "kpui_style",
  "kpui_types",
 ]
 
@@ -103,9 +109,12 @@ dependencies = [
 name = "kpui_hal_d3d11"
 version = "0.1.0"
 dependencies = [
+ "kpui_platform",
+ "kpui_platform_windows",
  "kpui_render",
  "kpui_scene",
  "kpui_shader_build",
+ "kpui_text",
  "kpui_types",
 ]
 
@@ -114,6 +123,7 @@ name = "kpui_inspect"
 version = "0.1.0"
 dependencies = [
  "kpui_diagnostics",
+ "kpui_kernel",
  "kpui_types",
 ]
 
@@ -131,6 +141,9 @@ dependencies = [
  "kpui_base",
  "kpui_kernel",
  "kpui_layout",
+ "kpui_platform",
+ "kpui_style",
+ "kpui_text",
  "kpui_types",
 ]
 
@@ -138,6 +151,9 @@ dependencies = [
 name = "kpui_layout"
 version = "0.1.0"
 dependencies = [
+ "kpui_kernel",
+ "kpui_style",
+ "kpui_text",
  "kpui_types",
 ]
 
@@ -169,6 +185,7 @@ name = "kpui_render"
 version = "0.1.0"
 dependencies = [
  "kpui_scene",
+ "kpui_text",
  "kpui_types",
 ]
 
@@ -178,6 +195,7 @@ version = "0.1.0"
 dependencies = [
  "kpui_render",
  "kpui_scene",
+ "kpui_text",
  "kpui_types",
 ]
 
@@ -185,6 +203,10 @@ dependencies = [
 name = "kpui_scene"
 version = "0.1.0"
 dependencies = [
+ "kpui_kernel",
+ "kpui_layout",
+ "kpui_style",
+ "kpui_text",
  "kpui_types",
 ]
 
@@ -193,15 +215,21 @@ name = "kpui_shader_build"
 version = "0.1.0"
 
 [[package]]
+name = "kpui_style"
+version = "0.1.0"
+dependencies = [
+ "kpui_types",
+]
+
+[[package]]
 name = "kpui_test"
 version = "0.1.0"
 dependencies = [
+ "kpui",
  "kpui_diagnostics",
  "kpui_kernel",
- "kpui_layout",
  "kpui_renderer_cpu",
- "kpui_scene",
- "kpui_text",
+ "kpui_style",
  "kpui_text_portable",
  "kpui_types",
 ]

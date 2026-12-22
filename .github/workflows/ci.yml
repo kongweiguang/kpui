@@ -12,7 +12,7 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy, Docs & Tests (Windows)
+    name: Format, Feature Matrix, Clippy, Docs, Tests & Policy (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,11 +22,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Feature isolation (--no-default-features)
+        run: cargo check -p kpui --no-default-features
+      - name: Feature isolation (desktop,cpu,text-native)
+        run: cargo check -p kpui --no-default-features --features desktop,cpu,text-native
+      - name: Feature isolation (desktop,gpu,text-native,kit)
+        run: cargo check -p kpui --no-default-features --features desktop,gpu,text-native,kit
+      - name: Feature isolation (cpu,text-portable)
+        run: cargo check -p kpui --no-default-features --features cpu,text-portable
+      - name: Feature isolation (--all-features)
+        run: cargo check -p kpui --all-features
       - name: Clippy strict lint gate
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run headless test suite
-        run: cargo test --workspace
-      - name: Build documentation
-        run: cargo doc --workspace --no-deps
-      - name: Run benchmark & budget gate self-test
-        run: cargo run -p kpui_bench -- --self-test
+        run: cargo test --workspace --all-features --locked
+      - name: Build documentation (-Dwarnings)
+        run: cargo doc --workspace --no-deps --all-features --locked
+      - name: Run benchmark self-test & workspace policy gate
+        run: cargo run -p kpui_bench -- --self-test --check-policy --json
+      - name: Build stripped dist-size executable
+        run: cargo build -p hello_counter --profile dist-size --locked
+      - name: Enforce stripped PE executable size budget (<= 2.5 MB)
+        run: cargo run -p kpui_bench -- --binary target/dist-size/hello_counter.exe --max-bytes 2500000 --json
+
+  portable-linux:
+    name: Cross-Platform Headless & Portable Contracts (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check facade portable feature matrix on Linux
+        run: cargo check -p kpui --no-default-features --features cpu,text-portable,kit,dock,data,canvas,ext,diagnostics,inspect --locked
+      - name: Clippy portable crates on Linux
+        run: cargo clippy -p kpui --all-targets --no-default-features --features cpu,text-portable,kit,dock,data,canvas,ext,diagnostics,inspect -- -D warnings
+      - name: Run portable unit & OCP integration tests on Linux
+        run: cargo test -p kpui -p kpui_types -p kpui_style -p kpui_kernel -p kpui_layout -p kpui_text -p kpui_text_portable -p kpui_scene -p kpui_render -p kpui_renderer_cpu -p kpui_platform -p kpui_base -p kpui_kit -p kpui_ext -p kpui_diagnostics -p kpui_test --no-default-features --features kpui/cpu,kpui/text-portable,kpui/kit,kpui/dock,kpui/data,kpui/canvas,kpui/ext,kpui/diagnostics,kpui/inspect --locked

@@ -1,50 +1,70 @@
 <!-- @author kongweiguang -->
 # KPUI Architecture Overview
 
-KPUI is engineered around a single first-principles invariant: **the end-to-end CPU and GPU cost of a localized UI update must be strictly proportional to its true visual and semantic delta, never total tree size**, while shipping native desktop binaries **under 2.5 MB** and giving AI Coding Agents **deterministic, zero-screenshot causal verification**.
+KPUI is engineered around a single first-principles invariant: **the end-to-end CPU and GPU cost of a localized UI update must be strictly proportional to its true visual and semantic delta, never total tree size**, while targeting native desktop binaries **under 2.5 MB** and giving AI Coding Agents **deterministic, zero-screenshot causal verification**.
 
-## Layered Dependency Inversion
+## Layered Crate Dependency Graph (`Consumer ──► Dependency`)
+
+Every arrow below points strictly downward from consumer to dependency (zero cycles):
 
 ```text
-  Downstream Applications (e.g. Kode Editor Workbench) & Untrusted Plugins (SpecChunk v1)
+  Downstream Applications (e.g. Kode Workbench) & External Sidecars (kpui_mcp / kpui_bench)
                                            │
-        ┌──────────────────────────────────┼──────────────────────────────────┐
-        ▼                                  ▼                                  ▼
-   [kpui_kit]                  [families: kpui_dock /              [kpui_ext]
-   Design Tokens,               kpui_data / kpui_canvas]           Plugin Validator &
-   StyleTable Flyweights        (Zero-feature optional crates)     Capability Sandbox
-        │                                  │                                  │
-        └──────────────────────────────────┼──────────────────────────────────┘
                                            ▼
-                                     [kpui_base]
-                Unstyled Headless Behaviors (Focus, Overlays, Keymaps, DnD)
-                                           │
-        ┌──────────────────┬───────────────┼───────────────┬──────────────────┐
-        ▼                  ▼               ▼               ▼                  ▼
-  [kpui_kernel]     [kpui_layout]    [kpui_text]     [kpui_scene]     [kpui_diagnostics]
-  SlotPagePool,     5-Pass Solver,   ParagraphLayout RenderChunks,    KUI001-KUI015
-  PhaseGuard,       LayoutDeps,      SSOT, 6-Tier    SoA BoundsTree,  Causal Linter &
-  Reducers & Topics 61KB VirtualIdx  Cache, CJK IME  Damage Merger    @rev Semantic Diff
-        │                  │               │               │                  │
-        └──────────────────┴───────────────┼───────────────┴──────────────────┘
-                                           ▼
-                   [kpui_render / kpui_platform] (Abstract Contracts)
-                                           ▲
-        ┌──────────────────────────────────┼──────────────────────────────────┐
-        │                                  │                                  │
-[kpui_platform_windows]            [kpui_hal_d3d11]                [kpui_renderer_cpu]
-Win32 + DirectComposition,         Native D3D11 + AOT .cso,        64x64 L1-Tile SIMD
-256px Step Swapchain, Popups       WARP Occlusion Fast-Path        Software Rasterizer
+                      [kpui] (Public Facade & Feature Gate Router)
+         ┌─────────────────────────────────┼─────────────────────────────────┐
+         ▼                                 ▼                                 ▼
+  [families: kpui_dock /              [kpui_kit]                        [kpui_ext]
+   kpui_data / kpui_canvas]     Semantic ThemeTokens &             40B SpecChunk v1 Wire
+   (Zero-feature crates)        Standard Desktop Controls          Validator & Transport
+         │                                 │                                 │
+         └────────────────┬────────────────┤                                 │
+                          ▼                │                                 │
+                    [kpui_base]            │                                 │
+             Headless Focus, KeyContext,   │                                 │
+             Overlays & Behavior Atoms     │                                 │
+                          │                │                                 │
+         ┌────────────────┴────────┬───────┴─────────┬───────────────────────┤
+         ▼                         ▼                 ▼                       │
+  [kpui_hal_d3d11] /         [kpui_render]     [kpui_platform_windows]       │
+  [kpui_renderer_cpu]        ResourceLeases,   Win32 + DirectComposition     │
+  Native D3D11 (.cso)        RenderBackend &   Host & Beyond-Window Popups   │
+  & 64x64 SIMD CPU           Escape Seams            │                       │
+         │                         │                 │                       │
+         └────────────┬────────────┘                 │                       │
+                      ▼                              │                       │
+                [kpui_scene]                         │                       │
+          RetainedGlyphs, RenderOp,                  │                       │
+          Quad/Glyph Batches & Damage                │                       │
+                      │                              │                       │
+                      ▼                              │                       │
+                [kpui_layout]                        │                       │
+          5-Pass Constraints, LayoutDeps,            │                       │
+          LayoutMemo & 61 KiB BlockSummary           │                       │
+         ┌────────────┼────────────┐                 │                       │
+         ▼            ▼            ▼                 ▼                       ▼
+  [kpui_kernel] [kpui_style]  [kpui_text]     [kpui_platform]       [kpui_diagnostics]
+  Slot(32B),    StyleTable,   ParagraphLayout SurfaceExtent,        KUI001-KUI025 Causal
+  PhaseGuard,   Palette,      SSOT, UTF-16 &  CoalescedWaker,       Linter & SourceSite
+  SlotWriter,   VariantSet &  Native/Portable PlatformHost &        JSON Diagnostics
+  Drivers       DirtyFlags    TextBackends    PlatformPopupHost              │
+         │            │            │                 │                       │
+         └────────────┴────────────┴────────┬────────┴───────────────────────┘
+                                            ▼
+                                      [kpui_types]
+             Zero-Dependency Generational IDs, Bijective NodeKey/RowKey,
+             Px/DevicePx/DocPx, ScaleFactor Snapping, Premul sRGB Color
 ```
 
-## Open Extension Contracts (SOLID / Open-Closed Principle)
+## Eight Open Extension Families (SOLID / Open-Closed Principle)
 
-External crates extend KPUI exclusively through open trait seams without modifying kernel code:
+KPUI keeps its data-oriented core closed against widget-specific branches while opening eight strongly typed extension families so external applications (such as `kode`) never need to fork framework internals:
 
-1. `ComponentDriver` (`kpui_kernel`) — Mounts complex stateful widgets (e.g. code editors, terminals) with isolated local state and typed lifecycle transactions.
-2. `LayoutAlgorithm` (`kpui_layout`) — Registers custom constraint solvers (e.g. 2D grids, graph layouts) with automatic `LayoutDeps` tracking.
-3. `TextBackend` (`kpui_text`) — Plugs OS-native typography (`DirectWrite`, `CoreText`) or deterministic CI shapers (`HarfRust` + `Skrifa`) behind a shared `ParagraphMetrics` contract.
-4. `CanvasPainter` (`kpui_render`) — Retains 2D vector paths in content space for zero-tessellation panning and zooming.
-5. `RenderPass` & `ExternalSurface` (`kpui_render`) — Integrates custom AOT GPU shader passes, video frames, shared textures, or child compositor surfaces.
-6. `PlatformHost` & `PlatformPopupHost` (`kpui_platform`) — Bridges the single logical UI tree onto native OS windowing and beyond-window popup surfaces.
-7. `PluginValidator` (`kpui_ext`) — Enforces nine structural and capability invariants on untrusted `SpecChunk v1` streams.
+1. **`ComponentDriver` (`kpui_kernel`)** — Mounts complex stateful widgets (e.g. code editors, terminal emulators) with isolated typed `Props`, `State`, `Msg`, and transactional `Tx` updates.
+2. **`LayoutAlgorithm` (`kpui_layout`)** — Registers custom constraint solvers (e.g. 2D grids, node-graph layouts) through encapsulated `MeasureCtx` and `ArrangeCtx` capabilities with automatic `LayoutDeps` tracking.
+3. **`TextBackend` (`kpui_text`)** — Plugs OS-native typography (`DirectWrite`, `CoreText`) or deterministic CI shapers (`PinnedPortableTextBackend`) behind a shared immutable `Arc<ParagraphLayout>` and `GlyphBitmap` rasterization contract.
+4. **`CanvasPainter` (`kpui_render`)** — Records 2D vector geometry into `CanvasCtx` in content space with explicit `paint_bounds` coverage.
+5. **`RenderPass` (`kpui_render`)** — Integrates custom build-time AOT GPU shader passes (`PassRequirements`, `PrepareCtx`, `PassEncoder`) with explicit device-loss hooks.
+6. **`ExternalSurface` (`kpui_render`)** — Imports hardware-decoded video frames, shared GPU textures, or native child compositor surfaces via `ImportCtx` and `SurfaceLease`.
+7. **`PlatformHost` & `PlatformPopupHost` (`kpui_platform`)** — Bridges the single logical UI tree onto OS windowing, `CoalescedWaker` event loops, and beyond-window popup surfaces (`show_popup`, `update_popup`, `hide_popup`).
+8. **`PluginTransport` (`kpui_ext`)** — Connects out-of-process IPC or Wasm plugin channels, while host-owned `validate_spec_chunk` non-bypassably enforces 40-byte little-endian `SpecChunk v1` wire headers, 32-byte `SpecNodeRecordV1` rooted single-parent tree limits, `CapabilityPolicy`, and `Revision` continuity before mounting.

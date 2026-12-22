@@ -1,7 +1,11 @@
 // @author kongweiguang
 
-//! 仅供开发态（`feature = "inspect"`）启用的极薄本地调试端点。
-//! 设计约束：把 MCP JSON Schema 与重型协议处理放到独立外部进程 `tools/kpui_mcp`，确保正式生产发行包 0 字节开销。
+//! Thin local debug endpoint enabled only in dev builds (`feature = "inspect"`).
+//!
+//! Design constraint: MCP JSON Schema and heavy protocol handling live in the external `tools/kpui_mcp` binary, keeping production builds at `0` bytes overhead.
 
-/// 本地调试通道协议版本号。
+/// Major wire protocol version for the local debug channel.
 pub const INSPECT_WIRE_VERSION: u32 = 1;
+
+/// Maximum payload size per local debug frame (`1 MiB`, preventing misbehaving clients from exhausting host memory).
+pub const MAX_INSPECT_FRAME_BYTES: u32 = 1024 * 1024;

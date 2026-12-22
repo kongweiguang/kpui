@@ -5,6 +5,7 @@ msrv = "1.95"
 
 # Allow concise unwrap/expect inside #[cfg(test)] while warning/denying in library production code.
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 
 # Prevent boolean-blindness signatures like `fn configure(true, false, true)`; use enums or builders.
 max-fn-params-bools = 1
@@ -28,10 +29,12 @@ disallowed-methods = [
 
 doc-valid-idents = [
     "AccessKit",
+    "BTree",
     "ClearType",
     "ConPTY",
     "CoreAnimation",
     "CoreText",
+    "DIBSection",
     "Direct3D",
     "DirectComposition",
     "DirectWrite",
@@ -48,6 +51,7 @@ doc-valid-idents = [
     "SlotPagePool",
     "SlotTable",
     "SlotWriter",
+    "SplitMix64",
     "TrueType",
     "WebGPU",
     "WebView",

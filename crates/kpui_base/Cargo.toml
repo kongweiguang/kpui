@@ -3,6 +3,7 @@
 name = "kpui_base"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -11,6 +12,7 @@ description = "Unstyled headless interaction behaviors: focus stacks, escape ord
 [dependencies]
 kpui_types.workspace = true
 kpui_kernel.workspace = true
+kpui_platform.workspace = true
 
 [lints]
 workspace = true

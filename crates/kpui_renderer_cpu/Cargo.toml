@@ -3,6 +3,7 @@
 name = "kpui_renderer_cpu"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -12,6 +13,7 @@ description = "Standalone 64x64 L1-Tile SIMD software rasterizer for ultra-small
 kpui_types.workspace = true
 kpui_scene.workspace = true
 kpui_render.workspace = true
+kpui_text.workspace = true
 
 [lints]
 workspace = true

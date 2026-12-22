@@ -1,8 +1,8 @@
 // @author kongweiguang
 
-//! 保留内容坐标系几何路径的 2D 矢量画布组件族（平移缩放仅更新视口变换矩阵，零路径重复三角化）。
+//! 2D vector canvas component family retaining geometry paths in content space (pan and zoom update only the viewport transform, with zero re-triangulation).
 
-/// 驻留矢量路径资源句柄。
+/// Handle to a retained vector path resource.
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RetainedPathId(pub u32);

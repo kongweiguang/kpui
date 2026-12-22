@@ -3,6 +3,7 @@
 name = "kpui_hal_d3d11"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -12,6 +13,9 @@ description = "Native Direct3D 11 renderer with AOT .cso shaders, device-loss re
 kpui_types.workspace = true
 kpui_scene.workspace = true
 kpui_render.workspace = true
+kpui_text.workspace = true
+kpui_platform.workspace = true
+kpui_platform_windows.workspace = true
 
 [build-dependencies]
 kpui_shader_build.workspace = true

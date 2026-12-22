@@ -3,6 +3,7 @@
 name = "kpui_layout"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -10,6 +11,9 @@ description = "5-pass constrained layout engine with LayoutDeps firewall and 61 
 
 [dependencies]
 kpui_types.workspace = true
+kpui_style.workspace = true
+kpui_kernel.workspace = true
+kpui_text.workspace = true
 
 [lints]
 workspace = true

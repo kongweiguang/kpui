@@ -3,6 +3,7 @@
 name = "kpui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -23,12 +24,14 @@ dock = ["kit", "dep:kpui_dock"]
 data = ["kit", "dep:kpui_data"]
 canvas = ["kit", "dep:kpui_canvas"]
 
-# Optional extensions & dev-time live inspection pipe
+# Optional extensions, causal diagnostics & dev-time live inspection pipe
 ext = ["dep:kpui_ext"]
+diagnostics = ["kpui_diagnostics/full-linter"]
 inspect = ["dep:kpui_inspect"]
 
 [dependencies]
 kpui_types.workspace = true
+kpui_style.workspace = true
 kpui_kernel.workspace = true
 kpui_layout.workspace = true
 kpui_text.workspace = true
@@ -39,10 +42,7 @@ kpui_base.workspace = true
 kpui_diagnostics.workspace = true
 
 kpui_kit = { workspace = true, optional = true }
-kpui_platform_windows = { workspace = true, optional = true }
-kpui_hal_d3d11 = { workspace = true, optional = true }
 kpui_renderer_cpu = { workspace = true, optional = true }
-kpui_text_windows = { workspace = true, optional = true }
 kpui_text_portable = { workspace = true, optional = true }
 
 kpui_dock = { workspace = true, optional = true }
@@ -51,6 +51,11 @@ kpui_canvas = { workspace = true, optional = true }
 
 kpui_ext = { workspace = true, optional = true }
 kpui_inspect = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+kpui_platform_windows = { workspace = true, optional = true }
+kpui_hal_d3d11 = { workspace = true, optional = true }
+kpui_text_windows = { workspace = true, optional = true }
 
 [lints]
 workspace = true
