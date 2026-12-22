@@ -1,10 +1,7 @@
 // @author kongweiguang
 
 //! External-consumer Open/Closed Principle (OCP) compile and contract verification fixture.
-//!
-//! Purpose: Cargo compiles `tests/*.rs` as independent downstream crates with zero `pub(crate)` access.
-//! This test imports only the public `kpui` facade to implement and exercise all **8 Open Extension Families**,
-//! including constructing external text layouts via `ParagraphLayout::build_checked`, implementing the full `ComponentDriver` lifecycle, and verifying complete `SpecNodeRecordV1` wire frames.
+//! Text layouts are assembled through the public `ParagraphLayoutParts` builder and checked constructor.
 
 #[path = "open_extension_seams/text_and_plugin.rs"]
 mod text_and_plugin;

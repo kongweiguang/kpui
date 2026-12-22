@@ -1,284 +1,297 @@
 // @author kongweiguang
 
-//! Checked invariant validation for `ParagraphLayout`, plus multi-run hit-testing, caret rect lookup, and selection geometry queries.
+//! BiDi-aware caret conversion, multi-run hit testing, and discontinuous selection geometry.
 
 use super::{
-    CaretAffinity, CaretPosition, LineMetrics, ParagraphLayout, PositionedGlyphRun, TextRange,
+    CaretAffinity, CaretPosition, LineMetrics, ParagraphLayout, PositionedGlyph, TextRange,
+    VisualCaret,
 };
-use crate::{ParagraphMetrics, TextError};
+use crate::TextError;
 use kpui_types::{Point, Px, Rect};
 
 impl ParagraphLayout {
-    /// Scans **all** glyph runs on the target visual line for a paragraph-local point and returns the closest valid UTF-8 char-boundary caret position (fixes `P1-06` multi-run hit truncation).
+    /// Converts a logical cluster edge to its visual x coordinate using affinity at wraps and `BiDi` boundaries.
+    pub fn logical_to_visual_caret(
+        &self,
+        position: CaretPosition,
+    ) -> Result<VisualCaret, TextError> {
+        self.validate_caret_offset(position.byte_offset())?;
+        let line = self.line_for_position(position);
+        let Some(line) = line else {
+            return Ok(VisualCaret::new(position, Px(0.0)));
+        };
+        let mut candidates = Vec::new();
+        for glyph in self.glyphs_on_line(line.line_index) {
+            let (start, end, level) = self.glyph_cluster(glyph);
+            let rtl = level % 2 == 1;
+            if position.byte_offset() == start {
+                candidates.push((
+                    if rtl {
+                        glyph.x.0 + glyph.advance.0
+                    } else {
+                        glyph.x.0
+                    },
+                    CaretAffinity::Downstream,
+                ));
+            }
+            if position.byte_offset() == end {
+                candidates.push((
+                    if rtl {
+                        glyph.x.0
+                    } else {
+                        glyph.x.0 + glyph.advance.0
+                    },
+                    CaretAffinity::Upstream,
+                ));
+            }
+        }
+        let x = candidates
+            .iter()
+            .find(|(_, affinity)| *affinity == position.affinity())
+            .map(|(x, _)| *x)
+            .or_else(|| candidates.first().map(|(x, _)| *x))
+            .unwrap_or_else(|| {
+                if position.byte_offset() <= line.range.start {
+                    0.0
+                } else {
+                    line.advance_width.0
+                }
+            });
+        Ok(VisualCaret::new(
+            CaretPosition::new(position.byte_offset(), line.line_index, position.affinity()),
+            Px(x),
+        ))
+    }
+
+    /// Maps a visual line and x coordinate to the nearest grapheme boundary across all its runs.
     #[must_use]
-    pub fn hit_test_point(&self, point: Point<Px>) -> CaretPosition {
-        let Some(first_line) = self.lines.first() else {
+    pub fn visual_to_logical_caret(&self, line_index: usize, x: Px) -> CaretPosition {
+        let Some(line) = self.lines().get(line_index) else {
             return CaretPosition::default();
         };
-        let target_line = if point.y.0 <= first_line.top_y.0 {
-            first_line
-        } else {
-            self.lines
-                .iter()
-                .find(|l| point.y.0 < l.top_y.0 + l.height.0)
-                .or_else(|| self.lines.last())
-                .unwrap_or(first_line)
-        };
-
-        let mut nearest_after: Option<(f32, usize)> = None;
-        for run in self
-            .runs
-            .iter()
-            .filter(|r| r.line_index() == target_line.line_index)
-        {
-            for g in run.glyphs() {
-                let g_right = g.x.0 + g.advance.0;
-                if point.x.0 >= g.x.0 && point.x.0 < g_right {
-                    let mid_x = g.x.0 + g.advance.0 * 0.5;
-                    return if point.x.0 < mid_x {
-                        CaretPosition {
-                            byte_offset: g.byte_offset,
-                            line_index: target_line.line_index,
-                            affinity: CaretAffinity::Downstream,
-                        }
-                    } else {
-                        CaretPosition {
-                            byte_offset: g.byte_offset + usize::from(g.char_byte_len),
-                            line_index: target_line.line_index,
-                            affinity: CaretAffinity::Upstream,
-                        }
-                    };
-                }
-                if point.x.0 < g.x.0 && nearest_after.is_none_or(|(best_x, _)| g.x.0 < best_x) {
-                    nearest_after = Some((g.x.0, g.byte_offset));
-                }
-            }
-        }
-        if let Some((_, offset)) = nearest_after {
-            return CaretPosition {
-                byte_offset: offset,
-                line_index: target_line.line_index,
-                affinity: CaretAffinity::Downstream,
+        let mut nearest: Option<(f32, CaretPosition)> = None;
+        for glyph in self.glyphs_on_line(line.line_index) {
+            let (start, end, level) = self.glyph_cluster(glyph);
+            let rtl = level % 2 == 1;
+            let midpoint = glyph.x.0 + glyph.advance.0 * 0.5;
+            let candidate = if (x.0 < midpoint) ^ rtl {
+                CaretPosition::new(start, line.line_index, CaretAffinity::Downstream)
+            } else {
+                CaretPosition::new(end, line.line_index, CaretAffinity::Upstream)
             };
-        }
-        CaretPosition {
-            byte_offset: target_line.range.end,
-            line_index: target_line.line_index,
-            affinity: CaretAffinity::Upstream,
-        }
-    }
-
-    /// Computes the vertical caret rect for `CaretPosition` (scans all glyph runs on that visual line to support multi-span styled lines).
-    pub fn caret_rect(&self, position: CaretPosition) -> Result<Rect<Px>, TextError> {
-        if position.byte_offset > self.text.len()
-            || !self.text.is_char_boundary(position.byte_offset)
-        {
-            return Err(TextError::InvalidTextRange {
-                start: position.byte_offset,
-                end: position.byte_offset,
-                len: self.text.len(),
-            });
-        }
-        let line = self
-            .lines
-            .get(position.line_index as usize)
-            .or_else(|| {
-                self.lines.iter().find(|l| {
-                    position.byte_offset >= l.range.start && position.byte_offset <= l.range.end
-                })
-            })
-            .or_else(|| self.lines.last());
-
-        let Some(line) = line else {
-            return Ok(Rect::from_xywh(0.0, 0.0, 1.0, 14.0));
-        };
-
-        let mut caret_x = line.advance_width.0;
-        if position.byte_offset <= line.range.start {
-            caret_x = 0.0;
-        } else {
-            'runs: for run in self
-                .runs
-                .iter()
-                .filter(|r| r.line_index() == line.line_index)
-            {
-                for g in run.glyphs() {
-                    if g.byte_offset == position.byte_offset {
-                        caret_x = g.x.0;
-                        break 'runs;
-                    }
-                    let g_end = g.byte_offset + usize::from(g.char_byte_len);
-                    if g_end == position.byte_offset {
-                        caret_x = g.x.0 + g.advance.0;
-                    }
-                }
+            let caret_x = self
+                .logical_to_visual_caret(candidate)
+                .map_or(midpoint, |caret| caret.x().0);
+            let distance = (caret_x - x.0).abs();
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, candidate));
             }
         }
-        Ok(Rect::from_xywh(caret_x, line.top_y.0, 1.5, line.height.0))
+        nearest.map(|(_, caret)| caret).unwrap_or_else(|| {
+            let at_end = x.0 >= line.advance_width.0;
+            CaretPosition::new(
+                if at_end {
+                    line.range.end
+                } else {
+                    line.range.start
+                },
+                line.line_index,
+                if at_end {
+                    CaretAffinity::Upstream
+                } else {
+                    CaretAffinity::Downstream
+                },
+            )
+        })
     }
 
-    /// Splits a cross-line UTF-8 selection range into per-line highlight rects appended to `output` (avoids allocating a temporary return `Vec`).
+    /// Hit tests a paragraph-local point against every visual run on the selected line.
+    #[must_use]
+    pub fn hit_test_point(&self, point: Point<Px>) -> CaretPosition {
+        let Some(line) = self.line_at_y(point.y.0) else {
+            return CaretPosition::default();
+        };
+        self.visual_to_logical_caret(line.line_index as usize, point.x)
+    }
+
+    /// Computes a one-and-a-half pixel caret rectangle at the resolved visual location.
+    pub fn caret_rect(&self, position: CaretPosition) -> Result<Rect<Px>, TextError> {
+        let caret = self.logical_to_visual_caret(position)?;
+        let line = self
+            .lines()
+            .get(caret.position().line_index() as usize)
+            .or_else(|| self.lines().last());
+        let Some(line) = line else {
+            return Ok(Rect::from_xywh(0.0, 0.0, 1.5, 14.0));
+        };
+        Ok(Rect::from_xywh(
+            caret.x().0,
+            line.top_y.0,
+            1.5,
+            line.height.0,
+        ))
+    }
+
+    /// Appends one rectangle per contiguous visual selection segment, preserving `BiDi` gaps.
     pub fn selection_rects(
         &self,
         range: TextRange,
         output: &mut Vec<Rect<Px>>,
     ) -> Result<(), TextError> {
         if range.start > range.end
-            || range.end > self.text.len()
-            || !self.text.is_char_boundary(range.start)
-            || !self.text.is_char_boundary(range.end)
+            || range.end > self.text().len()
+            || !self.text().is_char_boundary(range.start)
+            || !self.text().is_char_boundary(range.end)
         {
             return Err(TextError::InvalidTextRange {
                 start: range.start,
                 end: range.end,
-                len: self.text.len(),
+                len: self.text().len(),
             });
         }
         output.clear();
         if range.is_empty() {
             return Ok(());
         }
-        for line in &self.lines {
-            let seg_start = range.start.max(line.range.start);
-            let seg_end = range.end.min(line.range.end);
-            if seg_start >= seg_end {
-                continue;
+        for line in self.lines() {
+            let mut intervals = Vec::new();
+            for glyph in self.glyphs_on_line(line.line_index) {
+                let (start, end, _) = self.glyph_cluster(glyph);
+                if start < range.end && end > range.start {
+                    let left = glyph.x.0.min(glyph.x.0 + glyph.advance.0);
+                    let right = glyph.x.0.max(glyph.x.0 + glyph.advance.0);
+                    intervals.push((left, right));
+                }
             }
-            let start_rect = self.caret_rect(CaretPosition {
-                byte_offset: seg_start,
-                line_index: line.line_index,
-                affinity: CaretAffinity::Downstream,
-            })?;
-            let end_rect = self.caret_rect(CaretPosition {
-                byte_offset: seg_end,
-                line_index: line.line_index,
-                affinity: CaretAffinity::Upstream,
-            })?;
-            let w = (end_rect.origin.x.0 - start_rect.origin.x.0).max(0.0);
-            output.push(Rect::from_xywh(
-                start_rect.origin.x.0,
-                line.top_y.0,
-                w,
-                line.height.0,
-            ));
+            intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+            append_merged_intervals(line, intervals, output);
         }
         Ok(())
     }
-}
 
-pub(super) fn validate_layout_parts(
-    text: &str,
-    metrics: &ParagraphMetrics,
-    lines: &[LineMetrics],
-    runs: &[PositionedGlyphRun],
-) -> Result<(), TextError> {
-    let adv = metrics.advance_bounds();
-    if lines.is_empty()
-        || metrics.line_count() as usize != lines.len()
-        || !adv.width.0.is_finite()
-        || !adv.height.0.is_finite()
-        || adv.width.0 < 0.0
-        || adv.height.0 < 0.0
-        || !metrics.ink_bounds().is_valid_finite()
-        || !metrics.first_baseline().0.is_finite()
-        || !metrics.last_baseline().0.is_finite()
-    {
-        return Err(TextError::InvalidLayoutMetrics);
-    }
-    let text_len = text.len();
-    for (idx, line) in lines.iter().enumerate() {
-        validate_single_line(idx, line, lines.len(), text, text_len)?;
-    }
-    for run in runs {
-        validate_single_run(run, lines.len(), text, text_len)?;
-    }
-    Ok(())
-}
-
-fn validate_single_line(
-    idx: usize,
-    line: &LineMetrics,
-    line_count: usize,
-    text: &str,
-    text_len: usize,
-) -> Result<(), TextError> {
-    if line.line_index as usize != idx {
-        return Err(TextError::InvalidLineIndex {
-            line_index: line.line_index,
-            line_count,
-        });
-    }
-    if line.range.start > line.range.end
-        || line.range.end > text_len
-        || !text.is_char_boundary(line.range.start)
-        || !text.is_char_boundary(line.range.end)
-    {
-        return Err(TextError::InvalidTextRange {
-            start: line.range.start,
-            end: line.range.end,
-            len: text_len,
-        });
-    }
-    if !line.top_y.0.is_finite()
-        || !line.height.0.is_finite()
-        || line.height.0 < 0.0
-        || !line.baseline_y.0.is_finite()
-        || !line.advance_width.0.is_finite()
-        || line.advance_width.0 < 0.0
-        || !line.ink_bounds.is_valid_finite()
-    {
-        return Err(TextError::InvalidLayoutMetrics);
-    }
-    Ok(())
-}
-
-fn validate_single_run(
-    run: &PositionedGlyphRun,
-    line_count: usize,
-    text: &str,
-    text_len: usize,
-) -> Result<(), TextError> {
-    if (run.line_index() as usize) >= line_count {
-        return Err(TextError::InvalidLineIndex {
-            line_index: run.line_index(),
-            line_count,
-        });
-    }
-    let s = run.style();
-    if !s.font_size().0.is_finite()
-        || s.font_size().0 <= 0.0
-        || !s.line_height_factor().is_finite()
-        || s.line_height_factor() <= 0.0
-    {
-        return Err(TextError::InvalidFontSize);
-    }
-    for g in run.glyphs() {
-        let g_end = g
-            .byte_offset
-            .checked_add(usize::from(g.char_byte_len))
-            .ok_or(TextError::InvalidTextRange {
-                start: g.byte_offset,
-                end: usize::MAX,
-                len: text_len,
-            })?;
-        if g_end > text_len
-            || !text.is_char_boundary(g.byte_offset)
-            || !text.is_char_boundary(g_end)
+    /// Validates that a logical caret is inside text and aligned to an extended grapheme boundary.
+    fn validate_caret_offset(&self, offset: usize) -> Result<(), TextError> {
+        if offset > self.text().len()
+            || !self.text().is_char_boundary(offset)
+            || self
+                .grapheme_boundaries()
+                .binary_search(&(offset as u32))
+                .is_err()
         {
             return Err(TextError::InvalidTextRange {
-                start: g.byte_offset,
-                end: g_end,
-                len: text_len,
+                start: offset,
+                end: offset,
+                len: self.text().len(),
             });
         }
-        if !g.x.0.is_finite()
-            || !g.baseline_y.0.is_finite()
-            || !g.advance.0.is_finite()
-            || g.advance.0 < 0.0
-            || !g.ink_rect.is_valid_finite()
-        {
-            return Err(TextError::InvalidLayoutMetrics);
+        Ok(())
+    }
+
+    /// Selects the requested visual line, resolving a wrap boundary by caret affinity.
+    fn line_for_position(&self, position: CaretPosition) -> Option<&LineMetrics> {
+        let preferred = self
+            .lines()
+            .get(position.line_index() as usize)
+            .filter(|line| {
+                position.byte_offset() >= line.range.start
+                    && position.byte_offset() <= line.range.end
+            });
+        preferred
+            .or_else(|| {
+                self.lines().iter().find(|line| {
+                    position.byte_offset() > line.range.start
+                        && position.byte_offset() < line.range.end
+                })
+            })
+            .or_else(|| match position.affinity() {
+                CaretAffinity::Upstream => self
+                    .lines()
+                    .iter()
+                    .rev()
+                    .find(|line| line.range.end == position.byte_offset()),
+                CaretAffinity::Downstream => self
+                    .lines()
+                    .iter()
+                    .find(|line| line.range.start == position.byte_offset()),
+            })
+            .or_else(|| self.lines().last())
+    }
+
+    /// Returns the visual line containing a y coordinate, clamping above and below the paragraph.
+    fn line_at_y(&self, y: f32) -> Option<&LineMetrics> {
+        self.lines()
+            .iter()
+            .find(|line| y >= line.top_y.0 && y < line.top_y.0 + line.height.0)
+            .or_else(|| {
+                if self.lines().first().is_some_and(|line| y < line.top_y.0) {
+                    self.lines().first()
+                } else {
+                    self.lines().last()
+                }
+            })
+    }
+
+    /// Iterates glyphs from every run assigned to one visual line.
+    fn glyphs_on_line(&self, line_index: u32) -> impl Iterator<Item = &PositionedGlyph> {
+        self.runs()
+            .iter()
+            .filter(move |run| run.line_index() == line_index)
+            .flat_map(|run| run.glyphs().iter())
+    }
+
+    /// Resolves a glyph's cluster end and corresponding `BiDi` embedding level.
+    fn glyph_cluster(&self, glyph: &PositionedGlyph) -> (usize, usize, u8) {
+        let start = glyph.byte_offset;
+        let end = start
+            .saturating_add(usize::from(glyph.char_byte_len))
+            .min(self.text().len());
+        let cluster_index = self
+            .grapheme_boundaries()
+            .partition_point(|boundary| (*boundary as usize) <= start)
+            .saturating_sub(1);
+        (
+            start,
+            end,
+            self.bidi_levels().get(cluster_index).copied().unwrap_or(0),
+        )
+    }
+}
+
+impl VisualCaret {
+    /// Creates an internal resolved caret value.
+    pub(super) const fn new(position: CaretPosition, x: Px) -> Self {
+        Self { position, x }
+    }
+}
+
+/// Coalesces overlapping or adjacent visual intervals into output selection rectangles.
+fn append_merged_intervals(
+    line: &LineMetrics,
+    intervals: Vec<(f32, f32)>,
+    output: &mut Vec<Rect<Px>>,
+) {
+    let mut active: Option<(f32, f32)> = None;
+    for (left, right) in intervals {
+        match active {
+            Some((start, end)) if left <= end + 0.01 => active = Some((start, end.max(right))),
+            Some((start, end)) => {
+                output.push(Rect::from_xywh(
+                    start,
+                    line.top_y.0,
+                    end - start,
+                    line.height.0,
+                ));
+                active = Some((left, right));
+            }
+            None => active = Some((left, right)),
         }
     }
-    Ok(())
+    if let Some((start, end)) = active {
+        output.push(Rect::from_xywh(
+            start,
+            line.top_y.0,
+            end - start,
+            line.height.0,
+        ));
+    }
 }

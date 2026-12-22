@@ -4,13 +4,13 @@
 
 use kpui::prelude::*;
 use kpui::text::{
-    GlyphBitmap, GlyphRasterRequest, LineMetrics, ParagraphLayout, ParagraphMetrics,
-    ParagraphRequest, PositionedGlyph, PositionedGlyphRun, TextBackend, TextError, TextProfile,
-    TextRange, TextSpanStyle,
+    GlyphBitmap, GlyphRasterRequest, LineMetrics, ParagraphLayout, ParagraphLayoutParts,
+    ParagraphMetrics, ParagraphRequest, PositionedGlyph, PositionedGlyphRun, TextBackend,
+    TextError, TextProfile, TextRange, TextSpanStyle,
 };
 use std::sync::Arc;
 
-// 6. Typography Backend Family: External backend constructs ParagraphLayout::build_checked directly!
+// 6. Typography Backend Family: External backend constructs a checked `ParagraphLayoutParts` snapshot!
 #[derive(Debug)]
 pub(super) struct ExternalMockTextBackend;
 
@@ -60,19 +60,21 @@ impl TextBackend for ExternalMockTextBackend {
         let total_h = line_h * (line_count as f32);
         let first_base = lines[0].baseline_y;
         let last_base = lines[lines.len() - 1].baseline_y;
-        let metrics = ParagraphMetrics::new(
+        let metrics = ParagraphMetrics::new_checked(
             Size::new(Px(max_w), Px(total_h)),
             Rect::from_xywh(0.0, 0.0, max_w + 1.0, total_h + 1.0),
             first_base,
             last_base,
             line_count,
-        );
+            false,
+        )?;
+        let boundaries: Vec<u32> = (0..=text.len() as u32).collect();
         let checked = ParagraphLayout::build_checked(
-            Arc::clone(request.shared_text()),
-            request.revision(),
-            metrics,
-            lines,
-            runs,
+            ParagraphLayoutParts::new(Arc::clone(request.shared_text()), metrics, lines, runs)
+                .with_source_revision(request.revision())
+                .with_scale_factor(request.scale_factor())
+                .with_grapheme_boundaries(boundaries)
+                .with_bidi_levels(vec![0; text.chars().count()]),
         )?;
         Ok(Arc::new(checked))
     }
