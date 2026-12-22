@@ -1,24 +1,61 @@
 // @author kongweiguang
 
-//! Exact piecewise-linear monotonic-breakpoint main-axis flex water-filling solver `solve_flex_water_filling` (fixes `P1-03` mixed `min`/`max` freeze distortion).
+//! Cancellation-free `O(N log N)` flex water-filling with a compatible `f32` adapter.
+
+mod events;
+mod residual;
+mod tree;
 
 use crate::LayoutError;
+use events::{Event, fill_events, push_events, scan_events, sort_events};
+use kpui_types::MAX_LAYOUT_EXTENT_PX;
+use residual::{cleanup_residual, correct_sum_rounding, layout_epsilon, sum_values};
+use tree::SumNode;
 
-/// Per-item specification for main-axis flex space distribution.
+/// Absolute conservation tolerance floor in logical pixels.
+pub const LAYOUT_SOLVER_EPS_PX: f64 = 1e-6;
+
+/// Flex item inputs represented at the authoritative `f64` solver boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlexItemSpec64 {
+    /// Requested unadjusted base size.
+    pub base: f64,
+    /// Flex weight; zero fixes the clamped base size.
+    pub weight: f64,
+    /// Inclusive lower size bound.
+    pub min: f64,
+    /// Inclusive upper size bound; positive infinity means unbounded.
+    pub max: f64,
+}
+
+impl FlexItemSpec64 {
+    /// Constructs a flex input without hiding validation until solve time.
+    #[must_use]
+    pub const fn new(base: f64, weight: f64, min: f64, max: f64) -> Self {
+        Self {
+            base,
+            weight,
+            min,
+            max,
+        }
+    }
+}
+
+/// Legacy `f32` item specification retained for benchmark and downstream compatibility.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlexItemSpec {
-    /// Requested base span (finite and `>= 0.0`).
+    /// Requested unadjusted base size.
     pub base: f32,
-    /// Flex weight (finite and `>= 0.0`; `0.0` marks a fixed, non-flexible item).
+    /// Flex weight; zero fixes the clamped base size.
     pub weight: f32,
-    /// Minimum allowed span (finite and `>= 0.0`).
+    /// Inclusive lower size bound.
     pub min: f32,
-    /// Maximum allowed span (`>= min`; `f32::INFINITY` denotes unbounded).
+    /// Inclusive upper size bound; positive infinity means unbounded.
     pub max: f32,
 }
 
 impl FlexItemSpec {
-    /// Constructs a single-item flex water-filling specification.
+    /// Constructs a compatible single-item flex water-filling input.
     #[inline]
     #[must_use]
     pub const fn new(base: f32, weight: f32, min: f32, max: f32) -> Self {
@@ -31,211 +68,358 @@ impl FlexItemSpec {
     }
 }
 
-fn validate_flex_inputs(available: f32, items: &[FlexItemSpec]) -> Result<(), LayoutError> {
-    if !available.is_finite() || available < 0.0 {
-        return Err(LayoutError::InvalidConstraints);
+/// Reusable frame scratch for large event lists, trees, and residual subproblems.
+#[derive(Debug, Default)]
+pub struct FlexSolverScratch {
+    events: Vec<Event>,
+    tree: Vec<SumNode>,
+    normalized: Vec<NormalizedItem>,
+    delta_normalized: Vec<NormalizedItem>,
+    values: Vec<f64>,
+    delta_values: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct NormalizedItem {
+    weight: f64,
+    eff_min: f64,
+    eff_max: f64,
+    lambda_min: f64,
+    lambda_max: f64,
+}
+
+/// Solves the bounded monotone water-filling equation using fresh frame scratch.
+pub fn solve_flex_water_filling_f64(
+    available: f64,
+    items: &[FlexItemSpec64],
+    out_sizes: &mut Vec<f64>,
+) -> Result<(), LayoutError> {
+    solve_flex_water_filling_f64_with_scratch(
+        available,
+        items,
+        out_sizes,
+        &mut FlexSolverScratch::default(),
+    )
+}
+
+/// Solves with caller-owned large-input buffers; inputs of at most sixteen use stack scratch.
+pub fn solve_flex_water_filling_f64_with_scratch(
+    available: f64,
+    items: &[FlexItemSpec64],
+    out_sizes: &mut Vec<f64>,
+    scratch: &mut FlexSolverScratch,
+) -> Result<(), LayoutError> {
+    if !valid_extent(available) {
+        return Err(LayoutError::ConstraintViolation);
     }
-    for item in items {
-        let valid = item.base.is_finite()
-            && item.base >= 0.0
-            && item.weight.is_finite()
-            && item.weight >= 0.0
-            && item.min.is_finite()
-            && item.min >= 0.0
-            && !item.max.is_nan()
-            && item.max >= item.min;
-        if !valid {
-            return Err(LayoutError::InvalidConstraints);
-        }
+    out_sizes.clear();
+    if items.len() <= 16 {
+        solve_small(available, items, out_sizes, scratch)
+    } else {
+        solve_large(available, items, out_sizes, scratch)
     }
+}
+
+/// Uses fixed arrays for all internal work when the item count fits the stack fast path.
+fn solve_small(
+    target: f64,
+    specs: &[FlexItemSpec64],
+    out_sizes: &mut Vec<f64>,
+    scratch: &mut FlexSolverScratch,
+) -> Result<(), LayoutError> {
+    let count = specs.len();
+    let mut normalized = [NormalizedItem::default(); 16];
+    let (min_total, max_total, base_total) = normalize(specs, &mut normalized[..count])?;
+    let mut values = [0.0; 16];
+    let mut delta_values = [0.0; 16];
+    let mut delta_items = [NormalizedItem::default(); 16];
+    let items = &normalized[..count];
+    solve_normalized(
+        target,
+        items,
+        &mut values[..count],
+        &mut scratch.events,
+        &mut scratch.tree,
+    );
+    let mut buffers = ResidualBuffers {
+        delta_items: &mut delta_items[..count],
+        delta_values: &mut delta_values[..count],
+        events: &mut scratch.events,
+        tree: &mut scratch.tree,
+    };
+    close_residual(
+        ResidualInput {
+            target,
+            items,
+            min_total,
+            base_total,
+            feasible: min_total <= target && target <= max_total,
+        },
+        &mut values[..count],
+        &mut buffers,
+    )?;
+    out_sizes.extend_from_slice(&values[..count]);
     Ok(())
 }
 
-#[inline]
-fn eval_clamped_sum(items: &[FlexItemSpec], lambda: f64) -> f64 {
-    let mut sum = 0.0f64;
-    for item in items {
-        if item.weight == 0.0 || item.min == item.max {
-            sum += f64::from(item.base.clamp(item.min, item.max));
-        } else {
-            let raw = f64::from(item.base) + lambda * f64::from(item.weight);
-            let lo = f64::from(item.min);
-            let hi = if item.max.is_finite() {
-                f64::from(item.max)
-            } else {
-                f64::INFINITY
-            };
-            sum += raw.clamp(lo, hi);
-        }
-    }
-    sum
+/// Uses reusable frame buffers for event, tree, normalized, and value storage.
+fn solve_large(
+    target: f64,
+    specs: &[FlexItemSpec64],
+    out_sizes: &mut Vec<f64>,
+    scratch: &mut FlexSolverScratch,
+) -> Result<(), LayoutError> {
+    let count = specs.len();
+    scratch.normalized.resize(count, NormalizedItem::default());
+    scratch
+        .delta_normalized
+        .resize(count, NormalizedItem::default());
+    scratch.values.resize(count, 0.0);
+    scratch.delta_values.resize(count, 0.0);
+    let (min_total, max_total, base_total) = normalize(specs, &mut scratch.normalized)?;
+    solve_normalized(
+        target,
+        &scratch.normalized,
+        &mut scratch.values,
+        &mut scratch.events,
+        &mut scratch.tree,
+    );
+    let mut buffers = ResidualBuffers {
+        delta_items: &mut scratch.delta_normalized,
+        delta_values: &mut scratch.delta_values,
+        events: &mut scratch.events,
+        tree: &mut scratch.tree,
+    };
+    close_residual(
+        ResidualInput {
+            target,
+            items: &scratch.normalized,
+            min_total,
+            base_total,
+            feasible: min_total <= target && target <= max_total,
+        },
+        &mut scratch.values,
+        &mut buffers,
+    )?;
+    out_sizes.extend_from_slice(&scratch.values);
+    Ok(())
 }
 
-/// Exactly solves the mixed-bound main-axis water-filling equation:
-/// `x_i = clamp(base_i + lambda * weight_i, min_i, max_i)` such that `sum(x_i) == available`
-/// whenever `available` lies in the feasible interval `[sum(min), sum(max)]`.
-///
-/// Design rationale (fixes `P1-03`): a naive active-set solver that permanently freezes a first item
-/// with `min = 40` causes it to miss extra slack released when a second item saturates at
-/// `max = 10`, stopping at `[40, 10, 50]` instead of the symmetric optimum `[45, 10, 45]`.
-/// Because `F(lambda) = sum_i clamp(b_i + lambda * w_i, min_i, max_i)` is continuous,
-/// monotonically non-decreasing, and piecewise linear in `lambda`, sorting at most `2N` finite
-/// breakpoints yields the exact `lambda*` in one closed-form step over the bracketed linear
-/// segment (or the trailing unbounded ray).
+/// Adapts existing `f32` callers to the authoritative solver without changing their signatures.
 pub fn solve_flex_water_filling(
     available: f32,
     items: &[FlexItemSpec],
     out_sizes: &mut Vec<f32>,
 ) -> Result<(), LayoutError> {
-    validate_flex_inputs(available, items)?;
+    let specs: Vec<_> = items
+        .iter()
+        .map(|item| {
+            FlexItemSpec64::new(
+                f64::from(item.base),
+                f64::from(item.weight),
+                f64::from(item.min),
+                f64::from(item.max),
+            )
+        })
+        .collect();
+    let mut solved = Vec::with_capacity(items.len());
+    solve_flex_water_filling_f64(f64::from(available), &specs, &mut solved)?;
     out_sizes.clear();
-    if items.is_empty() {
-        return Ok(());
-    }
-    out_sizes.reserve(items.len());
+    out_sizes.extend(solved.into_iter().map(|size| size as f32));
+    Ok(())
+}
 
-    let mut min_total = 0.0f64;
-    let mut max_total = 0.0f64;
-    let mut unbounded_weight = 0.0f64;
-    let mut breakpoints = Vec::with_capacity(items.len() * 2);
-
-    for item in items {
-        if item.weight == 0.0 || item.min == item.max {
-            let fixed = f64::from(item.base.clamp(item.min, item.max));
-            min_total += fixed;
-            max_total += fixed;
+/// Normalizes fixed items once and computes feasible totals from effective bounds only.
+fn normalize(
+    specs: &[FlexItemSpec64],
+    normalized: &mut [NormalizedItem],
+) -> Result<(f64, f64, f64), LayoutError> {
+    let mut min_total = 0.0;
+    let mut max_total = 0.0;
+    let mut base_total = 0.0;
+    for (source, target) in specs.iter().zip(normalized.iter_mut()) {
+        if !valid_item(*source) {
+            return Err(LayoutError::ConstraintViolation);
+        }
+        let fixed = source.min == source.max || source.weight == 0.0;
+        let (eff_min, eff_max) = if source.min == source.max {
+            (source.min, source.min)
+        } else if source.weight == 0.0 {
+            let value = source.base.clamp(source.min, source.max);
+            (value, value)
         } else {
-            let b = f64::from(item.base);
-            let w = f64::from(item.weight);
-            let lo = f64::from(item.min);
-            min_total += lo;
-            breakpoints.push((lo - b) / w);
-            if item.max.is_finite() {
-                let hi = f64::from(item.max);
-                max_total += hi;
-                breakpoints.push((hi - b) / w);
+            (source.min, source.max)
+        };
+        let weight = if fixed { 0.0 } else { source.weight };
+        *target = NormalizedItem {
+            weight,
+            eff_min,
+            eff_max,
+            lambda_min: if weight == 0.0 {
+                0.0
             } else {
-                max_total = f64::INFINITY;
-                unbounded_weight += w;
-            }
-        }
-    }
-
-    let target = f64::from(available);
-    if breakpoints.is_empty() || target <= min_total {
-        for item in items {
-            let v = if item.weight == 0.0 || item.min == item.max {
-                item.base.clamp(item.min, item.max)
-            } else {
-                item.min
-            };
-            out_sizes.push(v);
-        }
-        return Ok(());
-    }
-    if max_total.is_finite() && target >= max_total {
-        for item in items {
-            let v = if item.weight == 0.0 || item.min == item.max {
-                item.base.clamp(item.min, item.max)
-            } else {
-                item.max
-            };
-            out_sizes.push(v);
-        }
-        return Ok(());
-    }
-
-    breakpoints.sort_by(f64::total_cmp);
-    breakpoints.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-
-    let lambda = find_exact_lambda(items, &breakpoints, target, unbounded_weight);
-    for item in items {
-        if item.weight == 0.0 || item.min == item.max {
-            out_sizes.push(item.base.clamp(item.min, item.max));
-        } else {
-            let raw = f64::from(item.base) + lambda * f64::from(item.weight);
-            let lo = f64::from(item.min);
-            let hi = if item.max.is_finite() {
-                f64::from(item.max)
-            } else {
+                (eff_min - source.base) / weight
+            },
+            lambda_max: if weight == 0.0 || eff_max == f64::INFINITY {
                 f64::INFINITY
+            } else {
+                (eff_max - source.base) / weight
+            },
+        };
+        min_total += eff_min;
+        max_total += eff_max;
+        base_total += source.base;
+    }
+    Ok((min_total, max_total, base_total))
+}
+
+/// Produces a bounded candidate by deterministic events, then applies no hidden tolerance skip.
+fn solve_normalized(
+    target: f64,
+    items: &[NormalizedItem],
+    output: &mut [f64],
+    reusable_events: &mut Vec<Event>,
+    reusable_tree: &mut Vec<SumNode>,
+) {
+    let min_total = items.iter().map(|item| item.eff_min).sum::<f64>();
+    let max_total = items.iter().map(|item| item.eff_max).sum::<f64>();
+    if target <= min_total {
+        output
+            .iter_mut()
+            .zip(items)
+            .for_each(|(value, item)| *value = item.eff_min);
+        return;
+    }
+    if target >= max_total {
+        output
+            .iter_mut()
+            .zip(items)
+            .for_each(|(value, item)| *value = item.eff_max);
+        return;
+    }
+    if items.len() <= 16 {
+        let mut events = [Event::default(); 32];
+        let count = fill_events(items, &mut events);
+        sort_events(&mut events[..count]);
+        scan_events(target, items, &events[..count], output, reusable_tree);
+    } else {
+        reusable_events.clear();
+        reusable_events.reserve(items.len() * 2);
+        push_events(items, reusable_events);
+        sort_events(reusable_events);
+        scan_events(target, items, reusable_events, output, reusable_tree);
+        reusable_events.clear();
+    }
+}
+
+struct ResidualInput<'a> {
+    target: f64,
+    items: &'a [NormalizedItem],
+    min_total: f64,
+    base_total: f64,
+    feasible: bool,
+}
+
+struct ResidualBuffers<'a> {
+    delta_items: &'a mut [NormalizedItem],
+    delta_values: &'a mut [f64],
+    events: &'a mut Vec<Event>,
+    tree: &'a mut Vec<SumNode>,
+}
+
+/// Re-solves every nonzero residue from zero base, then closes sum roundoff in index order.
+fn close_residual(
+    input: ResidualInput<'_>,
+    values: &mut [f64],
+    buffers: &mut ResidualBuffers<'_>,
+) -> Result<(), LayoutError> {
+    if !input.feasible {
+        return Ok(());
+    }
+    let epsilon = layout_epsilon(input.target, input.min_total, input.base_total);
+    let first_residual = input.target - sum_values(values);
+    if first_residual != 0.0 {
+        make_directional_items(first_residual, input.items, values, buffers.delta_items);
+        solve_normalized(
+            first_residual.abs(),
+            buffers.delta_items,
+            buffers.delta_values,
+            buffers.events,
+            buffers.tree,
+        );
+        for ((value, item), delta) in values
+            .iter_mut()
+            .zip(input.items)
+            .zip(buffers.delta_values.iter().copied())
+        {
+            *value = if first_residual > 0.0 {
+                (*value + delta).min(item.eff_max)
+            } else {
+                (*value - delta).max(item.eff_min)
             };
-            out_sizes.push(raw.clamp(lo, hi) as f32);
         }
+    }
+    let remainder = input.target - sum_values(values);
+    let _ = cleanup_residual(input.items, values, remainder);
+    let actual = correct_sum_rounding(input.target, input.items, values, epsilon);
+    if (input.target - actual).abs() > epsilon {
+        let residual = input.target - actual;
+        let _ = cleanup_residual(input.items, values, residual);
+        if (input.target - sum_values(values)).abs() > epsilon {
+            return Err(LayoutError::ConstraintViolation);
+        }
+    }
+    if values
+        .iter()
+        .zip(input.items)
+        .any(|(value, item)| *value < item.eff_min || *value > item.eff_max)
+    {
+        return Err(LayoutError::ConstraintViolation);
     }
     Ok(())
 }
 
-fn find_exact_lambda(
-    items: &[FlexItemSpec],
-    breakpoints: &[f64],
-    target: f64,
-    unbounded_weight: f64,
-) -> f64 {
-    let mut prev_l = breakpoints[0];
-    let mut prev_sum = eval_clamped_sum(items, prev_l);
-    if target <= prev_sum {
-        return prev_l;
+/// Builds normalized zero-base capacities from effective bounds only.
+fn make_directional_items(
+    residual: f64,
+    items: &[NormalizedItem],
+    values: &[f64],
+    delta_items: &mut [NormalizedItem],
+) {
+    for ((directional, item), value) in delta_items.iter_mut().zip(items).zip(values) {
+        let capacity = if residual > 0.0 {
+            (item.eff_max - *value).max(0.0)
+        } else {
+            (*value - item.eff_min).max(0.0)
+        };
+        let weight = if capacity == 0.0 { 0.0 } else { item.weight };
+        *directional = NormalizedItem {
+            weight,
+            eff_min: 0.0,
+            eff_max: capacity,
+            lambda_min: 0.0,
+            lambda_max: if weight == 0.0 || capacity == f64::INFINITY {
+                f64::INFINITY
+            } else {
+                capacity / weight
+            },
+        };
     }
-    for &next_l in &breakpoints[1..] {
-        let next_sum = eval_clamped_sum(items, next_l);
-        if target <= next_sum {
-            let span_sum = next_sum - prev_sum;
-            if span_sum <= 1e-15 {
-                return prev_l;
-            }
-            let frac = (target - prev_sum) / span_sum;
-            return prev_l + frac * (next_l - prev_l);
-        }
-        prev_l = next_l;
-        prev_sum = next_sum;
-    }
-    if unbounded_weight > 0.0 {
-        prev_l + (target - prev_sum) / unbounded_weight
-    } else {
-        prev_l
-    }
+}
+
+/// Checks all public solver input domain and weight rules before normalization.
+fn valid_item(item: FlexItemSpec64) -> bool {
+    valid_extent(item.base)
+        && valid_extent(item.min)
+        && (item.max == f64::INFINITY || valid_extent(item.max))
+        && item.max >= item.min
+        && (item.weight == 0.0 || (1e-4..=1e6).contains(&item.weight))
+}
+
+/// Checks a non-negative finite value against the shared single-box domain.
+fn valid_extent(value: f64) -> bool {
+    value.is_finite() && (0.0..=f64::from(MAX_LAYOUT_EXTENT_PX)).contains(&value)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mixed_min_and_max_bounds_converge_to_45_10_45_instead_of_premature_40_10_50() {
-        let items = [
-            FlexItemSpec::new(0.0, 1.0, 40.0, f32::INFINITY),
-            FlexItemSpec::new(0.0, 1.0, 0.0, 10.0),
-            FlexItemSpec::new(0.0, 1.0, 0.0, f32::INFINITY),
-        ];
-        let mut out = Vec::new();
-        solve_flex_water_filling(100.0, &items, &mut out).unwrap();
-        assert_eq!(out, vec![45.0, 10.0, 45.0]);
-    }
-
-    #[test]
-    fn four_item_cascading_upper_bounds_and_constrained_shrinkage_solve_exactly() {
-        let cascading = [
-            FlexItemSpec::new(0.0, 1.0, 0.0, 10.0),
-            FlexItemSpec::new(0.0, 1.0, 0.0, 28.0),
-            FlexItemSpec::new(0.0, 1.0, 0.0, 30.0),
-            FlexItemSpec::new(0.0, 1.0, 0.0, f32::INFINITY),
-        ];
-        let mut out = Vec::new();
-        solve_flex_water_filling(100.0, &cascading, &mut out).unwrap();
-        assert_eq!(out, vec![10.0, 28.0, 30.0, 32.0]);
-
-        // Constrained shrinkage when available (50) < sum(base) (80).
-        let shrinking = [
-            FlexItemSpec::new(40.0, 1.0, 30.0, 100.0),
-            FlexItemSpec::new(40.0, 1.0, 0.0, 100.0),
-        ];
-        solve_flex_water_filling(50.0, &shrinking, &mut out).unwrap();
-        assert_eq!(out, vec![30.0, 20.0]);
-
-        assert_eq!(
-            solve_flex_water_filling(f32::NAN, &shrinking, &mut out),
-            Err(LayoutError::InvalidConstraints)
-        );
-    }
-}
+mod tests;
