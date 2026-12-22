@@ -1,0 +1,17 @@
+# @author kongweiguang
+[package]
+name = "kpui_renderer_cpu"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone 64x64 L1-Tile SIMD software rasterizer for ultra-small utilities and deterministic CI tests"
+
+[dependencies]
+kpui_types.workspace = true
+kpui_scene.workspace = true
+kpui_render.workspace = true
+
+[lints]
+workspace = true

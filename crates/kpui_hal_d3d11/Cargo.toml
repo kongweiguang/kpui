@@ -1,0 +1,20 @@
+# @author kongweiguang
+[package]
+name = "kpui_hal_d3d11"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Direct3D 11 renderer with AOT .cso shaders, device-loss recovery, and WARP occlusion fast-path"
+
+[dependencies]
+kpui_types.workspace = true
+kpui_scene.workspace = true
+kpui_render.workspace = true
+
+[build-dependencies]
+kpui_shader_build.workspace = true
+
+[lints]
+workspace = true

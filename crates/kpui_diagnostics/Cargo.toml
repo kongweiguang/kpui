@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "kpui_diagnostics"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-screenshot causal geometric linter (KUI001-KUI015) and token-compact @rev semantic snapshotter"
+
+[dependencies]
+kpui_types.workspace = true
+
+[lints]
+workspace = true

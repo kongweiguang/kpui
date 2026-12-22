@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "kpui_text"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Unified ParagraphLayout contract, 6-tier bounded text cache, and CJK IME editing session"
+
+[dependencies]
+kpui_types.workspace = true
+
+[lints]
+workspace = true

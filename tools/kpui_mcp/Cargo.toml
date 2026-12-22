@@ -1,0 +1,16 @@
+# @author kongweiguang
+[package]
+name = "kpui_mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "External sidecar MCP server exposing live KPUI semantic snapshots and causal diagnostics to AI Agents"
+
+[dependencies]
+kpui_inspect.workspace = true
+kpui_diagnostics.workspace = true
+
+[lints]
+workspace = true

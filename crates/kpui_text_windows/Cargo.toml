@@ -1,0 +1,16 @@
+# @author kongweiguang
+[package]
+name = "kpui_text_windows"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-dictionary Windows DirectWrite text backend for KPUI"
+
+[dependencies]
+kpui_types.workspace = true
+kpui_text.workspace = true
+
+[lints]
+workspace = true

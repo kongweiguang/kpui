@@ -1,0 +1,12 @@
+# @author kongweiguang
+[package]
+name = "kpui_types"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-dependency generational identities, geometry, premultiplied colors, and state masks for KPUI"
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+# @author kongweiguang
+[package]
+name = "kpui_inspect"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Optional zero-serde local debug transport for external kpui_mcp live inspection"
+
+[dependencies]
+kpui_types.workspace = true
+kpui_diagnostics.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+# @author kongweiguang
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: -Dwarnings
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Docs & Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy strict lint gate
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run headless test suite
+        run: cargo test --workspace
+      - name: Build documentation
+        run: cargo doc --workspace --no-deps
+      - name: Run benchmark & budget gate self-test
+        run: cargo run -p kpui_bench -- --self-test

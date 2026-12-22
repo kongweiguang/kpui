@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "kpui_layout"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "5-pass constrained layout engine with LayoutDeps firewall and 61 KiB million-row virtualization index"
+
+[dependencies]
+kpui_types.workspace = true
+
+[lints]
+workspace = true

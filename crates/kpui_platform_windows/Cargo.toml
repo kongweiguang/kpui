@@ -1,0 +1,16 @@
+# @author kongweiguang
+[package]
+name = "kpui_platform_windows"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Win32 + DirectComposition window host, Snap Layout custom titlebar, and beyond-window popup surfaces"
+
+[dependencies]
+kpui_types.workspace = true
+kpui_platform.workspace = true
+
+[lints]
+workspace = true

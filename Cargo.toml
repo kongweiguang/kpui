@@ -1,0 +1,130 @@
+# @author kongweiguang
+[workspace]
+resolver = "3"
+members = [
+    "crates/kpui",
+    "crates/kpui_types",
+    "crates/kpui_kernel",
+    "crates/kpui_layout",
+    "crates/kpui_text",
+    "crates/kpui_text_windows",
+    "crates/kpui_text_portable",
+    "crates/kpui_scene",
+    "crates/kpui_platform",
+    "crates/kpui_platform_windows",
+    "crates/kpui_render",
+    "crates/kpui_shader_build",
+    "crates/kpui_hal_d3d11",
+    "crates/kpui_renderer_cpu",
+    "crates/kpui_base",
+    "crates/kpui_kit",
+    "crates/kpui_ext",
+    "crates/kpui_diagnostics",
+    "crates/kpui_inspect",
+    "crates/kpui_test",
+    "crates/families/kpui_dock",
+    "crates/families/kpui_data",
+    "crates/families/kpui_canvas",
+    "tools/kpui_bench",
+    "tools/kpui_mcp",
+    "examples/hello_counter",
+]
+default-members = ["crates/kpui", "examples/hello_counter"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["kongweiguang"]
+license = "MIT OR Apache-2.0"
+publish = false
+repository = "https://github.com/kongweiguang/kpui"
+homepage = "https://kongweiguang.github.io/kpui-docs/"
+documentation = "https://kongweiguang.github.io/kpui-docs/"
+
+[workspace.dependencies]
+kpui = { path = "crates/kpui", version = "0.1.0", default-features = false }
+kpui_types = { path = "crates/kpui_types", version = "0.1.0" }
+kpui_kernel = { path = "crates/kpui_kernel", version = "0.1.0" }
+kpui_layout = { path = "crates/kpui_layout", version = "0.1.0" }
+kpui_text = { path = "crates/kpui_text", version = "0.1.0" }
+kpui_text_windows = { path = "crates/kpui_text_windows", version = "0.1.0" }
+kpui_text_portable = { path = "crates/kpui_text_portable", version = "0.1.0" }
+kpui_scene = { path = "crates/kpui_scene", version = "0.1.0" }
+kpui_platform = { path = "crates/kpui_platform", version = "0.1.0" }
+kpui_platform_windows = { path = "crates/kpui_platform_windows", version = "0.1.0" }
+kpui_render = { path = "crates/kpui_render", version = "0.1.0" }
+kpui_shader_build = { path = "crates/kpui_shader_build", version = "0.1.0" }
+kpui_hal_d3d11 = { path = "crates/kpui_hal_d3d11", version = "0.1.0" }
+kpui_renderer_cpu = { path = "crates/kpui_renderer_cpu", version = "0.1.0" }
+kpui_base = { path = "crates/kpui_base", version = "0.1.0" }
+kpui_kit = { path = "crates/kpui_kit", version = "0.1.0" }
+kpui_ext = { path = "crates/kpui_ext", version = "0.1.0" }
+kpui_diagnostics = { path = "crates/kpui_diagnostics", version = "0.1.0" }
+kpui_inspect = { path = "crates/kpui_inspect", version = "0.1.0" }
+kpui_test = { path = "crates/kpui_test", version = "0.1.0" }
+
+# Zero-feature sibling widget family crates (compiled once, 0 bytes when unselected)
+kpui_dock = { path = "crates/families/kpui_dock", version = "0.1.0" }
+kpui_data = { path = "crates/families/kpui_data", version = "0.1.0" }
+kpui_canvas = { path = "crates/families/kpui_canvas", version = "0.1.0" }
+
+# Open-source strict lint baseline (fusing Linebender Canonical Lint Set v9 & Egui discipline)
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+keyword_idents_2024 = "forbid"
+non_ascii_idents = "forbid"
+non_local_definitions = "forbid"
+elided_lifetimes_in_paths = "warn"
+missing_debug_implementations = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_must_use = "deny"
+unused_qualifications = "warn"
+
+[workspace.lints.rustdoc]
+all = "warn"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+unwrap_used = "warn"
+doc_markdown = "warn"
+large_stack_arrays = "warn"
+redundant_clone = "warn"
+semicolon_if_nothing_returned = "warn"
+type_complexity = "warn"
+use_self = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = 0
+incremental = false
+
+[profile.dist-size]
+inherits = "release"
+opt-level = "z"
+
+[profile.dist-fast]
+inherits = "release"
+opt-level = 3
+
+[profile.release.package.kpui_renderer_cpu]
+opt-level = 3
+[profile.release.package.kpui_scene]
+opt-level = 3

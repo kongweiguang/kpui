@@ -1,0 +1,18 @@
+# @author kongweiguang
+[package]
+name = "kpui_bench"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone binary-size, steady-state allocation, and 240Hz frame-budget verification gate"
+
+[dependencies]
+kpui_types.workspace = true
+kpui_kernel.workspace = true
+kpui_layout.workspace = true
+kpui_scene.workspace = true
+
+[lints]
+workspace = true

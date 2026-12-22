@@ -1,0 +1,7 @@
+# @author kongweiguang
+/target/
+/AGENTS.md
+/CLAUDE.md
+**/*.rs.bk
+*.pdb
+.DS_Store

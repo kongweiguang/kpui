@@ -1,0 +1,56 @@
+# @author kongweiguang
+[package]
+name = "kpui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ultra-high-performance, ultra-compact, Agent-First native UI framework in Rust"
+
+[features]
+default = ["desktop", "gpu", "text-native", "kit"]
+
+desktop = ["dep:kpui_platform_windows"]
+gpu = ["dep:kpui_hal_d3d11"]
+cpu = ["dep:kpui_renderer_cpu"]
+text-native = ["dep:kpui_text_windows"]
+text-portable = ["dep:kpui_text_portable"]
+kit = ["dep:kpui_kit"]
+
+# Zero-feature optional widget families (0 compile time and 0 bytes when disabled)
+dock = ["kit", "dep:kpui_dock"]
+data = ["kit", "dep:kpui_data"]
+canvas = ["kit", "dep:kpui_canvas"]
+
+# Optional extensions & dev-time live inspection pipe
+ext = ["dep:kpui_ext"]
+inspect = ["dep:kpui_inspect"]
+
+[dependencies]
+kpui_types.workspace = true
+kpui_kernel.workspace = true
+kpui_layout.workspace = true
+kpui_text.workspace = true
+kpui_scene.workspace = true
+kpui_platform.workspace = true
+kpui_render.workspace = true
+kpui_base.workspace = true
+kpui_diagnostics.workspace = true
+
+kpui_kit = { workspace = true, optional = true }
+kpui_platform_windows = { workspace = true, optional = true }
+kpui_hal_d3d11 = { workspace = true, optional = true }
+kpui_renderer_cpu = { workspace = true, optional = true }
+kpui_text_windows = { workspace = true, optional = true }
+kpui_text_portable = { workspace = true, optional = true }
+
+kpui_dock = { workspace = true, optional = true }
+kpui_data = { workspace = true, optional = true }
+kpui_canvas = { workspace = true, optional = true }
+
+kpui_ext = { workspace = true, optional = true }
+kpui_inspect = { workspace = true, optional = true }
+
+[lints]
+workspace = true

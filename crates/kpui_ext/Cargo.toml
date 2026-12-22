@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "kpui_ext"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Anti-corruption SpecChunk v1 validator and capability-isolated plugin host seam"
+
+[dependencies]
+kpui_types.workspace = true
+
+[lints]
+workspace = true

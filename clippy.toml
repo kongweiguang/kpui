@@ -1,0 +1,58 @@
+# @author kongweiguang
+# KPUI Workspace Clippy Configuration (fusing Linebender & Egui open-source standards)
+
+msrv = "1.95"
+
+# Allow concise unwrap/expect inside #[cfg(test)] while warning/denying in library production code.
+allow-unwrap-in-tests = true
+
+# Prevent boolean-blindness signatures like `fn configure(true, false, true)`; use enums or builders.
+max-fn-params-bools = 1
+
+# Physically prevent deeply nested generic monomorphization trees.
+type-complexity-threshold = 250
+
+# Keep functions focused and readable.
+too-many-lines-threshold = 80
+
+disallowed-macros = [
+    "std::dbg",
+    "std::todo",
+    "std::unimplemented",
+]
+
+disallowed-methods = [
+    { path = "std::panic::catch_unwind", reason = "KPUI release profiles compile with panic = abort; use explicit Result validation instead." },
+    { path = "std::thread::spawn", reason = "Always spawn threads via std::thread::Builder::new().name(...) for profiler and crash attribution." },
+]
+
+doc-valid-idents = [
+    "AccessKit",
+    "ClearType",
+    "ConPTY",
+    "CoreAnimation",
+    "CoreText",
+    "Direct3D",
+    "DirectComposition",
+    "DirectWrite",
+    "DrawCall",
+    "GiB",
+    "GitHub",
+    "HarfRust",
+    "KiB",
+    "MiB",
+    "OpenGL",
+    "OpenType",
+    "PieceTable",
+    "Skrifa",
+    "SlotPagePool",
+    "SlotTable",
+    "SlotWriter",
+    "TrueType",
+    "WebGPU",
+    "WebView",
+    "WebView2",
+    "Win32",
+    "macOS",
+    "sRGB",
+]

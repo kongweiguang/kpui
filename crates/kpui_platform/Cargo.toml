@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "kpui_platform"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Platform-agnostic windowing, step-overallocated swapchain sizing, zero-idle scheduling, and popup bridge contracts"
+
+[dependencies]
+kpui_types.workspace = true
+
+[lints]
+workspace = true
