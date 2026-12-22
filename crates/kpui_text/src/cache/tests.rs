@@ -198,8 +198,8 @@ fn eight_thread_negative_cache_is_bounded_and_invalidated_by_revision() {
                 .spawn(move || {
                     for iteration in 0..400u32 {
                         let codepoint = 0x10000 + thread_id * 400 + iteration;
-                        controller.record_missing_font(codepoint, u64::from(thread_id), 4);
-                        assert!(controller.is_missing_font(codepoint, u64::from(thread_id), 4));
+                        controller.record_missing_font(codepoint, u64::from(thread_id), 4u32);
+                        assert!(controller.is_missing_font(codepoint, u64::from(thread_id), 4u32,));
                     }
                 })
                 .unwrap(),
@@ -210,7 +210,7 @@ fn eight_thread_negative_cache_is_bounded_and_invalidated_by_revision() {
     }
     assert_eq!(controller.snapshot().negative_font_entries(), 3_200);
     for codepoint in 0x20000..(0x20000 + MAX_NEGATIVE_FONT_ENTRIES as u32 + 256) {
-        controller.record_missing_font(codepoint, 99, 4);
+        controller.record_missing_font(codepoint, 99, 4u32);
     }
     assert!(controller.snapshot().negative_font_entries() <= MAX_NEGATIVE_FONT_ENTRIES);
     controller.set_font_collection_revision(5);
@@ -232,6 +232,137 @@ fn glyph_registry_resolves_historical_size_weight_xor_collision() {
         registry.intern(&key_a),
         registry.intern(&key_a.with_font_resource_revision(2))
     );
+}
+
+/// Ensures stale font workers neither rewind the generation nor clear current negatives.
+#[test]
+fn stale_font_workers_cannot_regress_or_evict_newer_negative_entries() {
+    let controller = TextMemoryController::new();
+    let stale = controller.advance_font_revision();
+    controller.record_missing_font(0x41, 7, stale);
+    let current = controller.advance_font_revision();
+    controller.record_missing_font(0x42, 8, current);
+    let entries_before_stale_worker = controller.snapshot().negative_font_entries();
+
+    assert!(!controller.is_missing_font(0x41, 7, stale));
+    controller.record_missing_font(0x43, 9, stale);
+
+    let snapshot = controller.snapshot();
+    assert_eq!(controller.font_revision(), current);
+    assert_eq!(snapshot.font_collection_revision(), current);
+    assert!(controller.is_missing_font(0x42, 8, current));
+    assert_eq!(
+        snapshot.negative_font_entries(),
+        entries_before_stale_worker
+    );
+}
+
+/// Coalesces concurrent identical lookups and retains the fixed negative-cache ceiling.
+#[test]
+fn concurrent_missing_font_lookups_coalesce_and_stay_bounded() {
+    let controller = TextMemoryController::new();
+    let revision = controller.advance_font_revision();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let leader_controller = controller.clone();
+    let leader = thread::Builder::new()
+        .name("kpui-text-missing-font-leader".into())
+        .spawn(move || {
+            let FontLookupResult::Leader(guard) =
+                leader_controller.begin_missing_font_lookup(0x1f680, 77, revision)
+            else {
+                return false;
+            };
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            guard.finish(true);
+            true
+        })
+        .unwrap();
+    started_rx.recv().unwrap();
+
+    let waiter_controller = controller.clone();
+    let waiter = thread::Builder::new()
+        .name("kpui-text-missing-font-waiter".into())
+        .spawn(move || waiter_controller.begin_missing_font_lookup(0x1f680, 77, revision))
+        .unwrap();
+    thread::yield_now();
+    release_tx.send(()).unwrap();
+
+    assert!(leader.join().unwrap());
+    assert!(matches!(
+        waiter.join().unwrap(),
+        FontLookupResult::KnownMissing
+    ));
+    assert!(controller.is_missing_font(0x1f680, 77, revision));
+    for codepoint in 0x20000..(0x20000 + MAX_NEGATIVE_FONT_ENTRIES as u32) {
+        controller.record_missing_font(codepoint, 78, revision);
+    }
+    assert!(controller.snapshot().negative_font_entries() <= MAX_NEGATIVE_FONT_ENTRIES);
+}
+
+/// Retries once after a font bump and never publishes the first generation's geometry.
+#[test]
+fn font_revision_bump_during_shaping_retries_once_before_publication() {
+    let controller = TextMemoryController::new();
+    let cache = TextLayoutCache::new(controller.clone());
+    let request = ParagraphRequest::new("font race", TextSpanStyle::new(Px(14.0)))
+        .with_revision(Revision(31));
+    let initial = controller.font_revision();
+    let mut calls = 0;
+    let layout =
+        cache
+            .get_or_shape_with_font_rev(&request, initial, |revision| {
+                calls += 1;
+                if calls == 1 {
+                    controller.advance_font_revision();
+                }
+                Ok(simple_parts(request.text(), request.revision().get())
+                    .with_shape_revision(revision))
+            })
+            .unwrap();
+
+    assert_eq!(calls, 2);
+    assert_eq!(layout.shape_revision(), controller.font_revision());
+    assert_eq!(cache.controller().snapshot().live_entries(), 1);
+    let in_flight = cache.controller().snapshot();
+    assert!(in_flight.cache_budget_is_valid());
+    assert!(in_flight.transient_budget_is_valid());
+    cache.clear();
+    drop(layout);
+    let released = cache.controller().snapshot();
+    assert_eq!(released.resident_bytes(), 0);
+    assert_eq!(released.externally_pinned_bytes(), 0);
+    assert_eq!(released.cache_reserved_in_flight_bytes(), 0);
+    assert_eq!(released.transient_reserved_in_flight_bytes(), 0);
+    assert_eq!(released.transient_uncached_bytes(), 0);
+}
+
+/// Rejects publication after the single retry also becomes stale and refunds all leases.
+#[test]
+fn repeated_font_revision_bumps_discard_both_stale_shape_attempts() {
+    let controller = TextMemoryController::new();
+    let cache = TextLayoutCache::new(controller.clone());
+    let request = ParagraphRequest::new("stale twice", TextSpanStyle::new(Px(14.0)));
+    let mut calls = 0;
+    let result =
+        cache.get_or_shape_with_font_rev(&request, controller.font_revision(), |revision| {
+            calls += 1;
+            controller.advance_font_revision();
+            Ok(simple_parts(request.text(), 0).with_shape_revision(revision))
+        });
+
+    assert_eq!(calls, 2);
+    assert_eq!(result.err(), Some(TextError::StaleFontRevision));
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.live_entries(), 0);
+    assert_eq!(snapshot.resident_bytes(), 0);
+    assert_eq!(snapshot.externally_pinned_bytes(), 0);
+    assert_eq!(snapshot.cache_reserved_in_flight_bytes(), 0);
+    assert_eq!(snapshot.transient_reserved_in_flight_bytes(), 0);
+    assert_eq!(snapshot.transient_uncached_bytes(), 0);
+    assert!(snapshot.cache_budget_is_valid());
+    assert!(snapshot.transient_budget_is_valid());
 }
 
 /// Confirms an unchecked token can be dropped without affecting controller counts.

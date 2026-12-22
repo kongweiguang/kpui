@@ -13,5 +13,11 @@ description = "Zero-dictionary Windows DirectWrite text backend for KPUI"
 kpui_types.workspace = true
 kpui_text.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+] }
+
 [lints]
 workspace = true

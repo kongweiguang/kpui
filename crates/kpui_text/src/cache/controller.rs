@@ -2,8 +2,12 @@
 
 //! One-lock text memory ledger, bounded negative font cache, and payload lease lifecycle.
 
+mod font;
+
+pub use font::{FontLookupResult, IntoFontRevision, MissingFontGuard};
+
 use crate::TextError;
-use std::collections::HashMap;
+use kpui_types::Revision;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Cache and transient payload budgets used by the default compact UI profile.
@@ -17,13 +21,6 @@ pub const MAX_LIVE_TEXT_ENTRIES: usize = 2_048;
 /// Maximum negative font lookup entries.
 pub const MAX_NEGATIVE_FONT_ENTRIES: usize = 4_096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct NegativeFontKey {
-    codepoint: u32,
-    family_hash: u64,
-    revision: u32,
-}
-
 #[derive(Debug)]
 struct MemoryState {
     resident: usize,
@@ -32,12 +29,10 @@ struct MemoryState {
     transient_in_flight: usize,
     transient_uncached: usize,
     live_entries: usize,
-    font_collection_revision: u32,
-    negative_fonts: HashMap<NegativeFontKey, ()>,
 }
 
 impl Default for MemoryState {
-    /// Starts a zeroed ledger with an empty current-revision negative cache.
+    /// Starts a zeroed payload ledger.
     fn default() -> Self {
         Self {
             resident: 0,
@@ -46,8 +41,6 @@ impl Default for MemoryState {
             transient_in_flight: 0,
             transient_uncached: 0,
             live_entries: 0,
-            font_collection_revision: 0,
-            negative_fonts: HashMap::new(),
         }
     }
 }
@@ -55,6 +48,7 @@ impl Default for MemoryState {
 #[derive(Debug)]
 struct ControllerInner {
     state: Mutex<MemoryState>,
+    font: font::FontCache,
 }
 
 /// Safe accounting snapshot suitable for assertions and allocator probes.
@@ -67,7 +61,7 @@ pub struct TextMemorySnapshot {
     transient_uncached_bytes: usize,
     live_entries: usize,
     negative_font_entries: usize,
-    font_collection_revision: u32,
+    font_collection_revision: Revision,
 }
 
 impl TextMemorySnapshot {
@@ -108,7 +102,7 @@ impl TextMemorySnapshot {
     }
     /// Returns the current font collection generation.
     #[must_use]
-    pub const fn font_collection_revision(self) -> u32 {
+    pub const fn font_collection_revision(self) -> Revision {
         self.font_collection_revision
     }
     /// Returns whether cache funded bytes satisfy the 768 KiB invariant.
@@ -145,6 +139,7 @@ impl TextMemoryController {
         Self {
             inner: Arc::new(ControllerInner {
                 state: Mutex::new(MemoryState::default()),
+                font: font::FontCache::default(),
             }),
         }
     }
@@ -153,6 +148,7 @@ impl TextMemoryController {
     #[must_use]
     pub fn snapshot(&self) -> TextMemorySnapshot {
         let state = self.lock_state();
+        let font = self.inner.font.snapshot();
         TextMemorySnapshot {
             resident_bytes: state.resident,
             externally_pinned_bytes: state.pinned,
@@ -160,53 +156,8 @@ impl TextMemoryController {
             transient_reserved_in_flight_bytes: state.transient_in_flight,
             transient_uncached_bytes: state.transient_uncached,
             live_entries: state.live_entries,
-            negative_font_entries: state.negative_fonts.len(),
-            font_collection_revision: state.font_collection_revision,
-        }
-    }
-
-    /// Records that a font lookup failed, evicting one old key at the fixed capacity.
-    pub fn record_missing_font(&self, codepoint: u32, family_hash: u64, revision: u32) {
-        let mut state = self.lock_state();
-        if state.font_collection_revision != revision {
-            state.font_collection_revision = revision;
-            state.negative_fonts.clear();
-        }
-        let key = NegativeFontKey {
-            codepoint,
-            family_hash,
-            revision,
-        };
-        if state.negative_fonts.len() >= MAX_NEGATIVE_FONT_ENTRIES
-            && !state.negative_fonts.contains_key(&key)
-            && let Some(oldest) = state.negative_fonts.keys().next().copied()
-        {
-            state.negative_fonts.remove(&oldest);
-        }
-        state.negative_fonts.insert(key, ());
-    }
-
-    /// Checks the bounded negative font cache and invalidates it on revision changes.
-    #[must_use]
-    pub fn is_missing_font(&self, codepoint: u32, family_hash: u64, revision: u32) -> bool {
-        let mut state = self.lock_state();
-        if state.font_collection_revision != revision {
-            state.font_collection_revision = revision;
-            state.negative_fonts.clear();
-        }
-        state.negative_fonts.contains_key(&NegativeFontKey {
-            codepoint,
-            family_hash,
-            revision,
-        })
-    }
-
-    /// Advances the font collection generation and discards all stale negative entries.
-    pub fn set_font_collection_revision(&self, revision: u32) {
-        let mut state = self.lock_state();
-        if state.font_collection_revision != revision {
-            state.font_collection_revision = revision;
-            state.negative_fonts.clear();
+            negative_font_entries: font.negative_entries,
+            font_collection_revision: font.revision,
         }
     }
 

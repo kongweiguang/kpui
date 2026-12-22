@@ -8,16 +8,20 @@ pub mod cache;
 mod conformance;
 pub mod keys;
 pub mod paragraph;
+mod raster_types;
 pub mod shaper;
 
+pub use raster_types::{GlyphBitmap, GlyphPixelFormat, GlyphRasterRequest};
+
 use core::fmt;
-use kpui_types::{GlyphCacheId, Px, Rect, ScaleFactor, Size};
+use kpui_types::{Px, Rect, Size};
 use std::sync::Arc;
 
 pub use cache::{
-    MAX_LIVE_TEXT_ENTRIES, MAX_NEGATIVE_FONT_ENTRIES, MAX_SINGLE_PARAGRAPH_BYTES,
-    ReservationBackedBuilder, TEXT_CACHE_BUDGET_BYTES, TRANSIENT_TEXT_BUDGET_BYTES,
-    TextLayoutCache, TextMemoryController, TextMemorySnapshot,
+    FontLookupResult, IntoFontRevision, MAX_LIVE_TEXT_ENTRIES, MAX_NEGATIVE_FONT_ENTRIES,
+    MAX_SINGLE_PARAGRAPH_BYTES, MissingFontGuard, ReservationBackedBuilder,
+    TEXT_CACHE_BUDGET_BYTES, TRANSIENT_TEXT_BUDGET_BYTES, TextLayoutCache, TextMemoryController,
+    TextMemorySnapshot,
 };
 pub use conformance::run_text_backend_conformance;
 pub use keys::{
@@ -65,6 +69,10 @@ pub enum TextError {
     SurrogateMidpointUtf16(usize),
     /// Glyph rasterization request has invalid font size or dimensions.
     InvalidRasterRequest,
+    /// Glyph raster coverage bytes do not match the selected pixel format and dimensions.
+    InvalidRasterBuffer,
+    /// The font collection changed during shaping and a bounded retry was exhausted.
+    StaleFontRevision,
     /// `ParagraphLayout::build_checked` received non-finite/negative metrics or geometry, or a mismatched line count.
     InvalidLayoutMetrics,
     /// Visual line index is non-contiguous or a glyph run references an out-of-bounds `line_index`.
@@ -97,6 +105,15 @@ impl fmt::Display for TextError {
                 write!(f, "UTF-16 offset {off} splits a surrogate pair")
             }
             Self::InvalidRasterRequest => write!(f, "glyph raster request dimensions are invalid"),
+            Self::InvalidRasterBuffer => {
+                write!(
+                    f,
+                    "glyph raster coverage length does not match its pixel format"
+                )
+            }
+            Self::StaleFontRevision => {
+                write!(f, "font collection changed during paragraph shaping")
+            }
             Self::InvalidLayoutMetrics => {
                 write!(f, "paragraph layout metrics or glyph bounds are invalid")
             }
@@ -220,152 +237,6 @@ impl ParagraphMetrics {
     #[must_use]
     pub const fn is_truncated(&self) -> bool {
         self.truncated
-    }
-}
-
-/// On-demand single-glyph rasterization request descriptor (follows the Seam Builder pattern).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlyphRasterRequest {
-    cache_id: GlyphCacheId,
-    glyph_id: u32,
-    font_size: Px,
-    scale_factor: ScaleFactor,
-    subpixel_phase_q2: u8,
-    italic: bool,
-}
-
-impl GlyphRasterRequest {
-    /// Constructs a rasterization request with the given cache key, glyph ID, and logical font size.
-    #[must_use]
-    pub const fn new(cache_id: GlyphCacheId, glyph_id: u32, font_size: Px) -> Self {
-        Self {
-            cache_id,
-            glyph_id,
-            font_size,
-            scale_factor: ScaleFactor::STANDARD_1X,
-            subpixel_phase_q2: 0,
-            italic: false,
-        }
-    }
-
-    /// Sets the target display's physical scale factor.
-    #[must_use]
-    pub const fn with_scale_factor(mut self, scale_factor: ScaleFactor) -> Self {
-        self.scale_factor = scale_factor;
-        self
-    }
-
-    /// Sets the `1/4`-pixel horizontal subpixel quantization phase (`0..=3`).
-    #[must_use]
-    pub const fn with_subpixel_phase_q2(mut self, phase: u8) -> Self {
-        self.subpixel_phase_q2 = phase & 0b11;
-        self
-    }
-
-    /// Sets whether synthetic italic overhang is enabled.
-    #[must_use]
-    pub const fn with_italic(mut self, italic: bool) -> Self {
-        self.italic = italic;
-        self
-    }
-
-    /// Returns the logical glyph cache key.
-    #[must_use]
-    pub const fn cache_id(&self) -> GlyphCacheId {
-        self.cache_id
-    }
-
-    /// Returns the font-local glyph ID.
-    #[must_use]
-    pub const fn glyph_id(&self) -> u32 {
-        self.glyph_id
-    }
-
-    /// Returns the logical font size.
-    #[must_use]
-    pub const fn font_size(&self) -> Px {
-        self.font_size
-    }
-
-    /// Returns the physical scale factor.
-    #[must_use]
-    pub const fn scale_factor(&self) -> ScaleFactor {
-        self.scale_factor
-    }
-
-    /// Returns the quarter-pixel subpixel phase (`0..=3`).
-    #[must_use]
-    pub const fn subpixel_phase_q2(&self) -> u8 {
-        self.subpixel_phase_q2
-    }
-
-    /// Returns whether this glyph is italic.
-    #[must_use]
-    pub const fn is_italic(&self) -> bool {
-        self.italic
-    }
-}
-
-/// Single-channel alpha coverage glyph bitmap snapshot (private-field encapsulation).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GlyphBitmap {
-    width_px: u16,
-    height_px: u16,
-    bearing_x_px: i16,
-    bearing_y_px: i16,
-    coverage: Vec<u8>,
-}
-
-impl GlyphBitmap {
-    /// Constructs a glyph bitmap after validating dimensions against buffer length.
-    pub fn new(
-        width_px: u16,
-        height_px: u16,
-        bearing_x_px: i16,
-        bearing_y_px: i16,
-        coverage: Vec<u8>,
-    ) -> Result<Self, TextError> {
-        let expected = usize::from(width_px) * usize::from(height_px);
-        if coverage.len() != expected {
-            return Err(TextError::InvalidRasterRequest);
-        }
-        Ok(Self {
-            width_px,
-            height_px,
-            bearing_x_px,
-            bearing_y_px,
-            coverage,
-        })
-    }
-
-    /// Physical pixel width of the bitmap.
-    #[must_use]
-    pub const fn width_px(&self) -> u16 {
-        self.width_px
-    }
-
-    /// Physical pixel height of the bitmap.
-    #[must_use]
-    pub const fn height_px(&self) -> u16 {
-        self.height_px
-    }
-
-    /// Horizontal pixel bearing offset relative to the glyph origin.
-    #[must_use]
-    pub const fn bearing_x_px(&self) -> i16 {
-        self.bearing_x_px
-    }
-
-    /// Vertical pixel bearing offset relative to the baseline.
-    #[must_use]
-    pub const fn bearing_y_px(&self) -> i16 {
-        self.bearing_y_px
-    }
-
-    /// Returns the `width_px * height_px` single-channel alpha coverage byte slice.
-    #[must_use]
-    pub fn coverage(&self) -> &[u8] {
-        &self.coverage
     }
 }
 

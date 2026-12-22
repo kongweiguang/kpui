@@ -71,6 +71,8 @@ kpui_dock = { path = "crates/families/kpui_dock", version = "0.1.0" }
 kpui_data = { path = "crates/families/kpui_data", version = "0.1.0" }
 kpui_canvas = { path = "crates/families/kpui_canvas", version = "0.1.0" }
 
+windows-sys = { version = "=0.61.2", default-features = false }
+
 # Open-source strict lint baseline (fusing Linebender Canonical Lint Set v9 & Egui discipline)
 [workspace.lints.rust]
 unsafe_code = "deny"
