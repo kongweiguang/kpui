@@ -9,10 +9,10 @@ pub mod config;
 pub mod event;
 pub mod idle;
 pub mod mock;
+pub mod popup;
 pub mod surface;
 
 use core::fmt;
-use kpui_types::{Point, Px, Rect, Size};
 
 pub use command::{CursorIcon, PlatformCommand};
 pub use config::{SurfaceExtent, WindowConfig};
@@ -20,6 +20,10 @@ pub use event::{PlatformEvent, PointerButton, SurfaceLossReason};
 pub use idle::{CoalescedWaker, Deadline, IdleContract};
 pub use kpui_types::{ImeTargetSnapshot, PopupId, SurfaceId, WindowId};
 pub use mock::{MockPlatformHost, PostMessageError};
+pub use popup::{
+    MonitorWorkArea, PlatformPopupHost, PopupFrame, PopupPlacementMode, PopupPlacementSide,
+    PopupPlacementSolution, solve_popup_placement,
+};
 
 /// Platform host and surface validation errors.
 #[non_exhaustive]
@@ -72,86 +76,4 @@ pub trait PlatformHost: fmt::Debug {
 
     /// Requests closing and releasing a top-level window.
     fn close_window(&mut self, window: WindowId) -> Result<(), PlatformError>;
-}
-
-/// Physical backing mode for popup surfaces.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PopupPlacementMode {
-    /// Independent transparent operating-system surface.
-    #[default]
-    BeyondWindowSurface,
-    /// In-window overlay fallback for constrained or headless environments.
-    InWindowOverlay,
-}
-
-/// Popup placement descriptor with a parent-relative anchor and desired content size.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PopupFrame {
-    parent: WindowId,
-    anchor_in_window: Rect<Px>,
-    content_size: Size<Px>,
-    dismiss_on_outside_press: bool,
-}
-
-impl PopupFrame {
-    /// Constructs a popup layout request anchored to the parent client area.
-    #[must_use]
-    pub const fn new(parent: WindowId, anchor_in_window: Rect<Px>, content_size: Size<Px>) -> Self {
-        Self {
-            parent,
-            anchor_in_window,
-            content_size,
-            dismiss_on_outside_press: true,
-        }
-    }
-
-    /// Controls whether outside presses dispatch `PlatformEvent::OutsidePress`.
-    #[must_use]
-    pub const fn with_dismiss_on_outside_press(mut self, dismiss: bool) -> Self {
-        self.dismiss_on_outside_press = dismiss;
-        self
-    }
-
-    /// Returns the owning parent window.
-    #[must_use]
-    pub const fn parent(&self) -> WindowId {
-        self.parent
-    }
-
-    /// Returns the popup anchor in parent client coordinates.
-    #[must_use]
-    pub const fn anchor_in_window(&self) -> Rect<Px> {
-        self.anchor_in_window
-    }
-
-    /// Returns the requested popup content size.
-    #[must_use]
-    pub const fn content_size(&self) -> Size<Px> {
-        self.content_size
-    }
-
-    /// Returns whether outside presses should dismiss the popup.
-    #[must_use]
-    pub const fn dismiss_on_outside_press(&self) -> bool {
-        self.dismiss_on_outside_press
-    }
-}
-
-/// Cross-platform host contract for logical-tree popup surfaces.
-pub trait PlatformPopupHost: fmt::Debug {
-    /// Returns the popup backing mode supported by this host.
-    fn placement_mode(&self) -> PopupPlacementMode;
-
-    /// Queries the usable screen area containing a parent-relative anchor.
-    fn available_screen_room(&self, anchor_in_window: Point<Px>) -> Option<Rect<Px>>;
-
-    /// Creates and displays a popup without taking keyboard focus from its parent.
-    fn show_popup(&mut self, frame: PopupFrame) -> Result<PopupId, PlatformError>;
-
-    /// Updates an open popup position or size.
-    fn update_popup(&mut self, id: PopupId, frame: PopupFrame) -> Result<(), PlatformError>;
-
-    /// Hides and reclaims an open popup.
-    fn hide_popup(&mut self, id: PopupId) -> Result<(), PlatformError>;
 }

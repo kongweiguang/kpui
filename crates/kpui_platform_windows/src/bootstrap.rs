@@ -11,6 +11,8 @@ pub(crate) mod wake;
 )]
 mod win32 {
     use super::wake::WakeEvent;
+    use crate::dcomp_surface::FrameWaitSet;
+    use crate::titlebar::{self, SurfacePath};
     use crate::wnd_proc::window_proc;
     use kpui_platform::{
         CursorIcon, Deadline, IdleContract, PlatformError, WindowConfig, WindowId,
@@ -71,6 +73,7 @@ mod win32 {
                 },
                 title: &empty_title,
                 style: 0,
+                extended_style: 0,
                 position: (0, 0),
                 size: (0, 0),
                 parent: HWND_MESSAGE,
@@ -84,11 +87,17 @@ mod win32 {
             })
         }
 
-        /// Creates and shows a top-level window after its synchronous creation callbacks return.
-        pub(crate) fn create_window(
+        /// Returns the process module used to register host-owned window classes.
+        pub(crate) const fn module_handle(&self) -> isize {
+            self.module
+        }
+
+        /// Creates a top-level window with a renderer-specific extended style.
+        pub(crate) fn create_window_with_path(
             &self,
             id: WindowId,
             config: &WindowConfig,
+            path: SurfacePath,
         ) -> Result<isize, PlatformError> {
             let size = config.initial_size();
             let width = size.width.0.max(1.0).round() as i32;
@@ -102,11 +111,13 @@ mod win32 {
                 },
                 title: &title,
                 style: WS_OVERLAPPEDWINDOW,
+                extended_style: titlebar::window_extended_style(path),
                 position: (CW_USEDEFAULT, CW_USEDEFAULT),
                 size: (width, height),
                 parent: ptr::null_mut(),
                 create_data,
             })?;
+            let _ = titlebar::apply_window_chrome(hwnd);
             // SAFETY: hwnd is live and belongs to this UI thread after CreateWindowExW returned.
             let _ = unsafe {
                 ShowWindow(
@@ -199,13 +210,24 @@ mod win32 {
             let contract = IdleContract::new()
                 .with_deadline(deadline)
                 .with_frame_pending(frame_latency_handle.is_some());
-            let timeout = contract.timeout_millis(now).unwrap_or(INFINITE);
             let wake = self.wake_event.raw_handle();
-            let handles = [wake, frame_latency_handle.unwrap_or(wake as isize) as HWND];
-            // SAFETY: the wake handle and optional renderer handle remain live for the synchronous wait call.
+            let frame_wait = FrameWaitSet::new(wake as isize, frame_latency_handle);
+            let mut handles = [wake; 2];
+            for (index, handle) in frame_wait.handles().iter().copied().enumerate() {
+                handles[index] = handle as HWND;
+            }
+            let timeout = if frame_wait.frame_pending() {
+                contract
+                    .timeout_millis(now)
+                    .unwrap_or(100)
+                    .min(frame_wait.timeout_ms().unwrap_or(100))
+            } else {
+                contract.timeout_millis(now).unwrap_or(INFINITE)
+            };
+            // SAFETY: idle waits expose only wake_event; pending-frame waits add the live frame latency handle.
             let result = unsafe {
                 MsgWaitForMultipleObjectsEx(
-                    contract.wait_handle_count() as u32,
+                    frame_wait.handles().len() as u32,
                     handles.as_ptr(),
                     timeout,
                     QS_ALLINPUT,
@@ -214,8 +236,8 @@ mod win32 {
             };
             match result {
                 0 => Ok(WaitResult::Wake),
-                1 if frame_latency_handle.is_some() => Ok(WaitResult::FrameLatency),
-                value if value == contract.wait_handle_count() as u32 => Ok(WaitResult::Messages),
+                1 if frame_wait.frame_pending() => Ok(WaitResult::FrameLatency),
+                value if value == frame_wait.handles().len() as u32 => Ok(WaitResult::Messages),
                 value if value == INFINITE => {
                     Err(PlatformError::BackendFailure("message wait failed"))
                 }
@@ -310,6 +332,7 @@ mod win32 {
         class: WindowClass<'a>,
         title: &'a [u16],
         style: u32,
+        extended_style: u32,
         position: (i32, i32),
         size: (i32, i32),
         parent: HWND,
@@ -321,7 +344,7 @@ mod win32 {
         // SAFETY: both strings are nul-terminated and all pointers remain valid for the synchronous call.
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                params.extended_style,
                 params.class.name.as_ptr(),
                 params.title.as_ptr(),
                 params.style,
