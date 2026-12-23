@@ -9,7 +9,9 @@ mod manifest;
 mod rust_scan;
 mod unsafe_scan;
 
-use manifest::{audit_kpui_diagnostics_feature, audit_manifest_text, parse_manifest_text};
+use manifest::{
+    ManifestAuditContext, audit_kpui_diagnostics_feature, audit_manifest_text, parse_manifest_text,
+};
 use rust_scan::{find_cjk_comment_line, has_author_header};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,7 +84,7 @@ pub(crate) fn check_workspace_policy(
                     audit_manifest_text(
                         &path.display().to_string(),
                         &text,
-                        family,
+                        ManifestAuditContext { family, profile },
                         &mut violations,
                     );
                     manifests.push((path.clone(), text.clone(), parse_manifest_text(&text)));

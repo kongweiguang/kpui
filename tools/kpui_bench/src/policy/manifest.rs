@@ -3,7 +3,25 @@
 
 //! Small dependency-free Cargo manifest reader and direct policy checks.
 
+use super::unsafe_scan::WorkspaceProfile;
 use std::path::PathBuf;
+
+/// Carries the selected profile and manifest role through the shared direct-dependency audit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ManifestAuditContext {
+    pub(crate) family: bool,
+    pub(crate) profile: WorkspaceProfile,
+}
+
+impl From<bool> for ManifestAuditContext {
+    /// Keeps legacy four-argument policy tests on the strict kpui profile.
+    fn from(family: bool) -> Self {
+        Self {
+            family,
+            profile: WorkspaceProfile::Kpui,
+        }
+    }
+}
 
 /// Manifest facts needed to model feature-activated workspace dependency edges.
 #[derive(Clone, Debug, Default)]
@@ -150,21 +168,25 @@ fn dependency_table_section(section: &str) -> Option<(DependencyKind, &str)> {
 pub(crate) fn audit_manifest_text(
     path: &str,
     text: &str,
-    family: bool,
+    context: impl Into<ManifestAuditContext>,
     violations: &mut Vec<String>,
 ) {
+    let context = context.into();
     let parsed = parse_manifest_text(text);
-    if family && parsed.declares_features {
+    if context.family && parsed.declares_features {
         violations.push(format!("family crate must NOT define [features]: {path}"));
     }
     for dependency in &parsed.dependencies {
-        if is_forbidden_crate_name(&dependency.alias) {
+        let deferred = context.profile == WorkspaceProfile::Kode
+            && is_kode_allowlist_dependency(&dependency.alias, &dependency.package_name);
+        if !deferred && is_forbidden_crate_name(&dependency.alias) {
             violations.push(format!(
                 "forbidden dependency '{}' in {}",
                 dependency.alias, path
             ));
         }
-        if dependency.package_name != dependency.alias
+        if !deferred
+            && dependency.package_name != dependency.alias
             && is_forbidden_crate_name(&dependency.package_name)
         {
             violations.push(format!(
@@ -181,6 +203,15 @@ pub(crate) fn audit_manifest_text(
             violations.push(format!("missing `[lints] workspace = true` in {path}"));
         }
     }
+}
+
+/// Defers kode's two reviewed `serde_json` and `vte` edges to edge-aware dependency admission.
+fn is_kode_allowlist_dependency(alias: &str, package_name: &str) -> bool {
+    [alias, package_name].iter().any(|name| {
+        let name = name.trim().trim_matches('"');
+        let name = name.strip_suffix(".workspace").unwrap_or(name);
+        matches!(name.replace('-', "_").as_str(), "serde_json" | "vte")
+    })
 }
 
 /// Requires the facade `diagnostics` feature to enable the diagnostics crate's full linter.
@@ -363,6 +394,48 @@ fn has_workspace_lints(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Defers kode's reviewed `serde_json` and `vte` edges to profile-aware allowlist checks.
+    #[test]
+    fn kode_manifest_defers_serde_json_and_vte_to_dependency_allowlist() {
+        let text = r#"[package]
+name = "kode_lsp"
+rust-version.workspace = true
+[lints]
+workspace = true
+[dependencies]
+serde_json.workspace = true
+vte = "=0.15.0"
+"#;
+        let mut violations = Vec::new();
+        audit_manifest_text(
+            "crates/kode_lsp/Cargo.toml",
+            text,
+            ManifestAuditContext {
+                family: false,
+                profile: WorkspaceProfile::Kode,
+            },
+            &mut violations,
+        );
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+
+        let kpui_text = text.replace("serde_json.workspace = true", r#"serde_json = "=1.0.154""#);
+        let mut kpui_violations = Vec::new();
+        audit_manifest_text(
+            "crates/kode_lsp/Cargo.toml",
+            &kpui_text,
+            ManifestAuditContext {
+                family: false,
+                profile: WorkspaceProfile::Kpui,
+            },
+            &mut kpui_violations,
+        );
+        assert!(
+            kpui_violations
+                .iter()
+                .any(|error| error.contains("serde_json"))
+        );
+    }
 
     /// Confirms renamed packages and direct smallvec aliases are caught even when the key looks safe.
     #[test]

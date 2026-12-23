@@ -21,6 +21,9 @@ pub(crate) fn audit_direct_dependency_allowlist(
         .filter_map(|(_, _, manifest)| manifest.package_name.clone())
         .collect::<BTreeSet<_>>();
     let workspace_aliases = workspace_dependency_aliases(entries);
+    if profile == WorkspaceProfile::Kode {
+        audit_kode_workspace_dependency_declarations(entries, &workspace_aliases, violations);
+    }
     for (path, _, manifest) in entries {
         let Some(parent) = manifest.package_name.as_deref() else {
             continue;
@@ -82,6 +85,40 @@ pub(crate) fn audit_direct_dependency_allowlist(
                         ));
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Rejects direct `serde` workspace declarations and derive feature requests before package inheritance.
+fn audit_kode_workspace_dependency_declarations(
+    entries: &[ManifestEntry],
+    workspace_aliases: &BTreeMap<String, String>,
+    violations: &mut Vec<String>,
+) {
+    for (path, _, manifest) in entries {
+        for dependency in &manifest.dependencies {
+            if dependency.kind != DependencyKind::Workspace {
+                continue;
+            }
+            let child = resolved_dependency_name(dependency, workspace_aliases);
+            if matches!(child.as_str(), "serde" | "serde_derive") {
+                violations.push(format!(
+                    "workspace dependency '{}' is not admitted by the kode profile in {}",
+                    child,
+                    path.display()
+                ));
+            }
+            if child == "serde_json"
+                && dependency
+                    .requested_features
+                    .iter()
+                    .any(|feature| is_serde_derive_feature(feature))
+            {
+                violations.push(format!(
+                    "serde_json workspace dependency must not enable derive features in {}",
+                    path.display()
+                ));
             }
         }
     }
@@ -218,7 +255,7 @@ mod tests {
     use super::*;
     use crate::policy::manifest::parse_manifest_text;
 
-    /// Accepts the frozen kode direct edges and the restricted `kode_lsp` `serde_json` feature set.
+    /// Accepts frozen kode edges and the restricted `kode_lsp` `serde_json` feature set.
     #[test]
     fn kode_allowlist_accepts_valid_direct_edges() {
         let entries = [
@@ -249,6 +286,7 @@ mod tests {
             fixture("kode_buffer", "log = \"=0.4.29\""),
             fixture("kpui_kernel", "ignore = \"=0.4.24\""),
             fixture("kode_lsp", "serde_derive = \"=1.0.228\""),
+            fixture("kode_lsp", "serde = \"=1.0.230\""),
             fixture("kode_core", "vte = \"=0.15.0\""),
             fixture("kode_editor", "limn-hl = \"=0.1.0\""),
             fixture("kode_editor", "fancy-regex = \"=0.14.0\""),
@@ -264,6 +302,64 @@ mod tests {
         let mut violations = Vec::new();
         audit_direct_dependency_allowlist(&entries, WorkspaceProfile::Kode, &mut violations);
         assert_eq!(violations.len(), entries.len());
+    }
+
+    /// Rejects derive feature spellings in the root workspace dependency table.
+    #[test]
+    fn kode_workspace_serde_json_rejects_all_derive_feature_forms() {
+        for feature in ["derive", "serde_derive", "dep:serde_derive", "serde/derive"] {
+            let root = format!(
+                r#"[workspace.dependencies]
+serde_json = {{ version = "=1.0.154", default-features = false, features = ["{feature}"] }}
+"#
+            );
+            let entries = [workspace_fixture(&root)];
+            let mut violations = Vec::new();
+            audit_direct_dependency_allowlist(&entries, WorkspaceProfile::Kode, &mut violations);
+            assert!(
+                violations.iter().any(|error| error.contains("derive")),
+                "feature {feature} was accepted"
+            );
+        }
+    }
+
+    /// Rejects direct `serde` packages and workspace declarations without package inheritance.
+    #[test]
+    fn kode_rejects_direct_serde_and_serde_derive_edges() {
+        let entries = [
+            fixture("kode_lsp", r#"serde = "=1.0.230""#),
+            fixture("kode_lsp", r#"serde_derive = "=1.0.230""#),
+            fixture("kode_core", r#"serde = "=1.0.230""#),
+            workspace_fixture(
+                r#"[workspace.dependencies]
+serde = "=1.0.230"
+serde_derive = "=1.0.230"
+"#,
+            ),
+        ];
+        let mut violations = Vec::new();
+        audit_direct_dependency_allowlist(&entries, WorkspaceProfile::Kode, &mut violations);
+        assert!(violations.len() >= 5, "{}", violations.join("\n"));
+    }
+
+    /// Keeps `serde`, `serde_json`, `serde_derive`, and `log` rejected under the strict framework profile.
+    #[test]
+    fn kpui_profile_rejects_serde_json_serde_derive_serde_and_log() {
+        let entries = [fixture(
+            "kpui_kernel",
+            r#"serde = "1"
+serde_json = "1"
+serde_derive = "1"
+log = "0.4""#,
+        )];
+        let mut violations = Vec::new();
+        audit_direct_dependency_allowlist(&entries, WorkspaceProfile::Kpui, &mut violations);
+        for name in ["serde", "serde_json", "serde_derive", "log"] {
+            assert!(
+                violations.iter().any(|error| error.contains(name)),
+                "{name} was accepted"
+            );
+        }
     }
 
     /// Keeps the framework profile closed to dependencies admitted only for kode packages.
@@ -282,6 +378,15 @@ mod tests {
         assert!(violations.iter().any(|error| error.contains("serde_json")));
         assert!(violations.iter().any(|error| error.contains("memchr")));
         assert!(violations.iter().any(|error| error.contains("ignore")));
+    }
+
+    /// Builds a root manifest fixture with shared workspace dependency declarations.
+    fn workspace_fixture(text: &str) -> ManifestEntry {
+        (
+            PathBuf::from("Cargo.toml"),
+            text.to_owned(),
+            parse_manifest_text(text),
+        )
     }
 
     /// Builds one package manifest fixture with production dependency declarations.

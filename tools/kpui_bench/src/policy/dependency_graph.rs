@@ -10,6 +10,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod exceptions;
+use exceptions::{
+    has_direct_edge, kode_log_is_only_below_ignore, kode_serde_lock_parents_are_allowed,
+    lock_parents, smallvec_has_only_harfrust_parent,
+};
+
 type ManifestEntry = (PathBuf, String, ManifestInfo);
 
 /// Audits every locked blacklisted crate and validates the sole harfrust smallvec exception.
@@ -37,11 +43,18 @@ pub(crate) fn audit_dependency_graph(
         let kode_log_is_audited = profile == WorkspaceProfile::Kode
             && package.name == "log"
             && kode_log_is_only_below_ignore(&lock, entries);
+        let kode_serde_is_audited = profile == WorkspaceProfile::Kode
+            && matches!(package.name.as_str(), "serde" | "serde_derive")
+            && kode_serde_lock_parents_are_allowed(&lock, &package.name);
         let profile_forbids = match profile {
             WorkspaceProfile::Kpui => is_forbidden_crate_name(&package.name),
             WorkspaceProfile::Kode => is_forbidden_kode_lock_package(&package.name),
         };
-        if profile_forbids && !kode_log_is_audited && package.name != "smallvec" {
+        if profile_forbids
+            && !kode_log_is_audited
+            && !kode_serde_is_audited
+            && package.name != "smallvec"
+        {
             violations.push(format!(
                 "forbidden transitive package '{}' resolved in {}",
                 package.name,
@@ -140,6 +153,16 @@ fn audit_kode_lock_policy(
             ));
         }
     }
+    for name in ["serde", "serde_core", "serde_derive"] {
+        if lock.packages.iter().any(|package| package.name == name)
+            && !kode_serde_lock_parents_are_allowed(lock, name)
+        {
+            violations.push(format!(
+                "locked {name} has parents outside its restricted serde_json optional dependency chain in {}",
+                lock_path.display()
+            ));
+        }
+    }
     if lock.packages.iter().any(|package| package.name == "vte") {
         let parents = lock_parents(lock, "vte");
         if parents != BTreeSet::from(["kode_terminal".to_owned()])
@@ -175,56 +198,6 @@ fn audit_kode_lock_policy(
             ));
         }
     }
-}
-
-/// Returns whether a banned `log` lock package is used only by the documented ignore subgraph.
-fn kode_log_is_only_below_ignore(lock: &LockGraph, entries: &[ManifestEntry]) -> bool {
-    lock_parents(lock, "log") == BTreeSet::from(["ignore".to_owned()])
-        && (has_direct_edge(entries, "kode_core", "ignore", DependencyKind::Normal)
-            || has_direct_edge(entries, "kode_core", "ignore", DependencyKind::Build))
-}
-
-/// Finds direct lockfile parents by package name for narrow compatibility exceptions.
-fn lock_parents(lock: &LockGraph, child: &str) -> BTreeSet<String> {
-    lock.packages
-        .iter()
-        .filter(|package| package.dependencies.contains(child))
-        .map(|package| package.name.clone())
-        .collect()
-}
-
-/// Checks whether one manifest declares a dependency edge with the requested Cargo kind.
-fn has_direct_edge(
-    entries: &[ManifestEntry],
-    parent: &str,
-    child: &str,
-    kind: DependencyKind,
-) -> bool {
-    entries.iter().any(|(_, _, manifest)| {
-        manifest.package_name.as_deref() == Some(parent)
-            && manifest.dependencies.iter().any(|dependency| {
-                let package_name = dependency
-                    .package_name
-                    .strip_suffix(".workspace")
-                    .unwrap_or(&dependency.package_name);
-                let alias = dependency
-                    .alias
-                    .strip_suffix(".workspace")
-                    .unwrap_or(&dependency.alias);
-                dependency.kind == kind && (package_name == child || alias == child)
-            })
-    })
-}
-
-/// Ensures no other locked package can use the audited smallvec exception.
-fn smallvec_has_only_harfrust_parent(lock: &LockGraph) -> bool {
-    let parents = lock
-        .packages
-        .iter()
-        .filter(|package| package.dependencies.contains("smallvec"))
-        .map(|package| package.name.as_str())
-        .collect::<Vec<_>>();
-    !parents.is_empty() && parents.iter().all(|parent| *parent == "harfrust")
 }
 
 /// Parsed name-only dependency graph from Cargo's lockfile package tables.
@@ -449,51 +422,4 @@ fn active_dependency_aliases(
             .map(|dependency| dependency.alias.clone()),
     );
     enabled
-}
-
-/// Parses lockfile edges and validates both allowed and rejected feature paths.
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy::manifest::parse_manifest_text;
-
-    /// Ensures one smallvec edge under the permitted text-portable harfrust path is recognized.
-    #[test]
-    fn lockfile_graph_tracks_harfrust_smallvec_and_feature_paths() {
-        let lock = parse_lockfile(
-            "[[package]]\nname = \"harfrust\"\nversion = \"1\"\ndependencies = [\n \"smallvec 1\",\n]\n\n[[package]]\nname = \"smallvec\"\nversion = \"1\"\n",
-        );
-        assert!(lock.dependencies["harfrust"].contains("smallvec"));
-        assert!(
-            lock.packages
-                .iter()
-                .any(|package| package.name == "smallvec")
-        );
-        assert!(smallvec_has_only_harfrust_parent(&lock));
-        let shared_smallvec = parse_lockfile(
-            "[[package]]\nname = \"harfrust\"\ndependencies = [\n \"smallvec 1\",\n]\n\n[[package]]\nname = \"other-crate\"\ndependencies = [\n \"smallvec 1\",\n]\n",
-        );
-        assert!(!smallvec_has_only_harfrust_parent(&shared_smallvec));
-
-        let manifest = parse_manifest_text(
-            "[package]\nname = \"kpui\"\n[features]\ndefault = [\"desktop\"]\ndesktop = [\"dep:desktop_pkg\"]\ntext-portable = [\"dep:portable_pkg\"]\n[dependencies]\ndesktop_pkg = { version = \"1\", optional = true }\nportable_pkg = { version = \"1\", optional = true }\n",
-        );
-        assert!(active_dependency_aliases(&manifest, true, &[]).contains("desktop_pkg"));
-        assert!(!active_dependency_aliases(&manifest, true, &[]).contains("portable_pkg"));
-
-        let lsp_manifest = parse_manifest_text(
-            "[package]\nname = \"kode_lsp\"\n[dependencies]\nserde_json.workspace = true\n",
-        );
-        let lsp_entries = [(
-            PathBuf::from("kode_lsp/Cargo.toml"),
-            String::new(),
-            lsp_manifest,
-        )];
-        assert!(has_direct_edge(
-            &lsp_entries,
-            "kode_lsp",
-            "serde_json",
-            DependencyKind::Normal
-        ));
-    }
 }
