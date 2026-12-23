@@ -1,20 +1,66 @@
 // @author kongweiguang
 
-//! Oracle 1 compares committed incremental state with a separately reconstructed runtime.
+//! Three-oracle equivalence verification and stable `KUI015` divergence records.
 
-mod compare;
-mod world;
+pub(crate) mod derived;
+mod logical;
+pub(crate) mod pixels;
+mod report;
+pub(crate) mod world;
 
 use crate::clock::ManualClock;
 use crate::config::TestConfig;
 use crate::host::TestHost;
-use crate::runtime::{InteractionState, TestApplication, TestRuntime};
-use kpui_diagnostics::DiagCode;
+use crate::runtime::{InteractionState, TestApplication};
+use kpui_diagnostics::{DiagCode, Diagnostic};
 use kpui_kernel::SubscriptionKey;
-use kpui_types::{RouteId, StyleId};
+use kpui_renderer_cpu::ScalarRenderError;
+use kpui_types::StyleId;
 use std::fmt;
 
-/// One canonical committed slot with payload, child links, and action route targets.
+/// Canonical action target identity independent of its owning registry instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogicalRouteRegistration {
+    ordinal: u32,
+    generation: u32,
+}
+
+impl LogicalRouteRegistration {
+    /// Returns the route registration ordinal within its registry.
+    #[must_use]
+    pub const fn ordinal(self) -> u32 {
+        self.ordinal
+    }
+
+    /// Returns the registration generation used to distinguish retired and reused slots.
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+/// Exact committed action registration and payload for one logical slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalAction {
+    registration: LogicalRouteRegistration,
+    payload: u64,
+}
+
+impl CanonicalAction {
+    /// Returns the normalized logical route registration.
+    #[must_use]
+    pub const fn registration(self) -> LogicalRouteRegistration {
+        self.registration
+    }
+
+    /// Returns the exact committed action payload bits.
+    #[must_use]
+    pub const fn payload(self) -> u64 {
+        self.payload
+    }
+}
+
+/// One canonical committed slot with payload, child links, and normalized action bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalSlot {
     path: String,
@@ -26,7 +72,7 @@ pub struct CanonicalSlot {
     next_sibling: Option<String>,
     dynamic_payload: Option<Vec<u8>>,
     text: Option<String>,
-    action_routes: Vec<RouteId>,
+    actions: Vec<CanonicalAction>,
 }
 
 impl CanonicalSlot {
@@ -84,10 +130,10 @@ impl CanonicalSlot {
         self.text.as_deref()
     }
 
-    /// Returns committed route handles in binding order.
+    /// Returns normalized action registrations and their exact payloads.
     #[must_use]
-    pub fn action_routes(&self) -> &[RouteId] {
-        &self.action_routes
+    pub fn actions(&self) -> &[CanonicalAction] {
+        &self.actions
     }
 }
 
@@ -119,7 +165,7 @@ impl CanonicalScope {
     }
 }
 
-/// Captured application and runtime state used to build the independent Oracle 1 world.
+/// Captured app and runtime state used to build the independent logical reconstruction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthoritativeRuntimeSnapshot<S: Clone + 'static> {
     application: S,
@@ -175,7 +221,7 @@ impl<S: Clone + 'static> AuthoritativeRuntimeSnapshot<S> {
     }
 }
 
-/// First-oracle success counts, with later oracle layers explicitly marked deferred.
+/// Successful counts from the logical, derived-state, and scalar-pixel oracles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EquivalenceReport {
     oracle1_logical_reconstruction: bool,
@@ -196,13 +242,13 @@ impl EquivalenceReport {
         self.oracle1_logical_reconstruction
     }
 
-    /// Reports whether Oracle 2 ran; this is false in WP-07a.
+    /// Reports whether Oracle 2 completed successfully.
     #[must_use]
     pub const fn oracle2_derived_recompute(self) -> bool {
         self.oracle2_derived_recompute
     }
 
-    /// Reports whether Oracle 3 ran; this is false in WP-07a.
+    /// Reports whether Oracle 3 completed successfully.
     #[must_use]
     pub const fn oracle3_pixel_parity(self) -> bool {
         self.oracle3_pixel_parity
@@ -226,7 +272,7 @@ impl EquivalenceReport {
         self.subscriptions
     }
 
-    /// Returns the number of action route bindings compared.
+    /// Returns the number of action bindings compared.
     #[must_use]
     pub const fn actions(self) -> usize {
         self.actions
@@ -245,79 +291,138 @@ impl EquivalenceReport {
     }
 }
 
-/// First observable logical difference between the committed and reconstructed worlds.
+/// Oracle identity attached to every deterministic divergence record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OracleLabel {
+    /// Independent logical reconstruction and read-only replay.
+    LogicalReconstruction,
+    /// Fresh layout, scene, interaction, and IME derivation.
+    DerivedState,
+    /// Damaged incremental framebuffer versus scalar declaration-order rendering.
+    Rendering,
+}
+
+impl OracleLabel {
+    /// Returns the stable numeric oracle label used in `KUI015` details.
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::LogicalReconstruction => 1,
+            Self::DerivedState => 2,
+            Self::Rendering => 3,
+        }
+    }
+}
+
+/// First divergence with a canonical path and deterministic replay metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DivergenceReport {
+    oracle: OracleLabel,
     kind: DivergenceKind,
-    path: String,
+    path: Box<str>,
     seed: u64,
     step: usize,
-    expected: String,
-    actual: String,
+    last_event: Option<Box<str>>,
+    dirty_cause: Box<str>,
+    expected: Box<str>,
+    actual: Box<str>,
+    scalar_render_error: Option<ScalarRenderError>,
 }
 
 impl DivergenceReport {
-    /// Returns the required `KUI015` diagnostic code.
+    /// Returns the recorded KUI015 diagnostic code.
     #[must_use]
     pub const fn code(&self) -> DiagCode {
         DiagCode::IncrementalDivergence
     }
 
-    /// Returns the first diverging logical comparison category.
+    /// Returns the oracle number that found the first difference.
+    #[must_use]
+    pub const fn oracle(&self) -> OracleLabel {
+        self.oracle
+    }
+
+    /// Returns the first diverging comparison category.
     #[must_use]
     pub const fn kind(&self) -> DivergenceKind {
         self.kind
     }
 
-    /// Returns the first diverging canonical node or scope path.
+    /// Returns the canonical node, scope, or pixel coordinate path.
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    /// Returns the event log seed needed to reproduce the failure.
+    /// Returns the event-log seed needed to reproduce the failure.
     #[must_use]
     pub const fn seed(&self) -> u64 {
         self.seed
     }
 
-    /// Returns the number of events dispatched before this comparison.
+    /// Returns the number of logged events dispatched before this comparison.
     #[must_use]
     pub const fn step(&self) -> usize {
         self.step
     }
 
-    /// Returns the reconstructed value observed by Oracle 1.
+    /// Returns the last logged event, when one exists.
+    #[must_use]
+    pub fn last_event(&self) -> Option<&str> {
+        self.last_event.as_deref()
+    }
+
+    /// Returns the event-derived invalidation cause recorded for this comparison.
+    #[must_use]
+    pub fn dirty_cause(&self) -> &str {
+        &self.dirty_cause
+    }
+
+    /// Returns the independent oracle's expected summary.
     #[must_use]
     pub fn expected(&self) -> &str {
         &self.expected
     }
 
-    /// Returns the committed incremental value observed by Oracle 1.
+    /// Returns the retained or reconstructed value that differed.
     #[must_use]
     pub fn actual(&self) -> &str {
         &self.actual
     }
+
+    /// Returns the exact strict scalar rendering error when Oracle 3 could not render its reference.
+    #[must_use]
+    pub const fn scalar_render_error(&self) -> Option<ScalarRenderError> {
+        self.scalar_render_error
+    }
+
+    /// Builds the structured KUI015 diagnostic represented by this report.
+    #[must_use]
+    pub fn diagnostic(&self) -> Diagnostic {
+        Diagnostic::capture(self.code(), self.path.to_string(), self.to_string())
+            .with_frame(self.step as u64)
+    }
 }
 
 impl fmt::Display for DivergenceReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
-            f,
-            "{} at {} after step {} (seed {}): committed {}, reconstructed {}",
+            formatter,
+            "{} oracle {} at {} after step {} (seed {}): expected {}, actual {}",
             self.code().as_str(),
+            self.oracle.number(),
             self.path,
             self.step,
             self.seed,
-            self.actual,
-            self.expected
+            self.expected,
+            self.actual
         )
     }
 }
 
 impl core::error::Error for DivergenceReport {}
 
-/// Oracle comparison category used to identify the first divergence.
+/// Comparison category used to identify the first divergence.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DivergenceKind {
@@ -325,110 +430,45 @@ pub enum DivergenceKind {
     ScopeTopology,
     /// A slot exists in only one world.
     SlotTopology,
-    /// Slot content, payload, binding, or child links disagree.
+    /// Slot content, payload, action registration, or child links disagree.
     SlotContent,
     /// A scope's domain-topic subscription edges disagree.
     Subscription,
-    /// A focus, capture, hover, or active path is absent from a reconstructed tree.
+    /// Reconstructed focus, hover, active, or capture differs from committed state.
     InteractionOwner,
     /// Read-only replay executed an external effect.
     ReplaySideEffect,
     /// App reconstruction or fresh runtime initialization failed.
     Reconstruction,
+    /// Logical layout boxes differ or contain invalid coordinates.
+    Layout,
+    /// Shared-edge snapped physical bounds differ.
+    SnappedBounds,
+    /// A deterministic hit-test sample resolves to a different node.
+    HitTest,
+    /// Input method session or target geometry differs.
+    ImeTarget,
+    /// Painter primitives, clips, layers, or draw operations differ.
+    FramePlan,
+    /// Premultiplied framebuffer dimensions or channels differ.
+    Pixel,
+    /// Strict scalar rendering rejected an operation or resource.
+    ScalarRender,
 }
 
-/// Reconstructs a fresh app, registry, kernel, host, and text backend, then compares Oracle 1.
+/// Compares the live host against all three independent equivalence paths.
 impl<A: TestApplication> TestHost<A> {
+    /// Runs read-only logical reconstruction, cold derivation, and declaration-order pixel parity.
     pub fn assert_incremental_matches_full(&self) -> Result<EquivalenceReport, DivergenceReport> {
-        let seed = self.event_log().seed();
-        let step = self.event_log().events().len();
-        let runtime = self.runtime();
-        let view = runtime.view();
-        let application = runtime.app().checkpoint(&view);
-        let scopes =
-            world::capture_world(runtime.kernel(), runtime.registry(), runtime.root_scope());
-        let snapshot = AuthoritativeRuntimeSnapshot {
-            application,
-            config: self.config().clone(),
-            scopes,
-            interaction: runtime.interaction().clone(),
-            clock: runtime.clock().clone(),
-            replay_seed: seed,
-            replay_step: step,
-        };
-        let seed = snapshot.replay_seed();
-        let step = snapshot.replay_step();
-        let replay_app = A::reconstruct(snapshot.application()).map_err(|error| {
-            divergence(
-                DivergenceKind::Reconstruction,
-                "root",
-                seed,
-                step,
-                "successful app reconstruction",
-                &format!("{error}"),
-            )
-        })?;
-        let replay = TestRuntime::replay(
-            snapshot.config().clone(),
-            replay_app,
-            snapshot.clock().clone(),
-            snapshot.interaction().clone(),
-        )
-        .map_err(|error| {
-            divergence(
-                DivergenceKind::Reconstruction,
-                "root",
-                seed,
-                step,
-                "successful runtime reconstruction",
-                &format!("{error}"),
-            )
-        })?;
-        let reconstructed =
-            world::capture_world(replay.kernel(), replay.registry(), replay.root_scope());
-        if replay.effects().executed_total() != 0 {
-            return Err(divergence(
-                DivergenceKind::ReplaySideEffect,
-                "root",
-                seed,
-                step,
-                "zero external effects executed",
-                &replay.effects().executed_total().to_string(),
-            ));
-        }
-        compare::compare_snapshots(
-            &snapshot,
-            &reconstructed,
-            seed,
-            step,
-            replay.effects().suppressed_total(),
-        )
+        let context = report::context(self);
+        let logical = logical::compare(self, &context)?;
+        derived::compare(self.runtime(), &context)?;
+        pixels::compare(self.runtime(), &context)?;
+        Ok(EquivalenceReport {
+            oracle1_logical_reconstruction: true,
+            oracle2_derived_recompute: true,
+            oracle3_pixel_parity: true,
+            ..logical
+        })
     }
-}
-
-/// Creates a compact first-difference report with the stable replay bookmark.
-pub(crate) fn divergence(
-    kind: DivergenceKind,
-    path: &str,
-    seed: u64,
-    step: usize,
-    expected: &str,
-    actual: &str,
-) -> DivergenceReport {
-    DivergenceReport {
-        kind,
-        path: path.to_owned(),
-        seed,
-        step,
-        expected: expected.to_owned(),
-        actual: actual.to_owned(),
-    }
-}
-
-/// Returns the first root scope path, or a stable fallback when no committed scopes exist.
-pub(crate) fn first_path(scopes: &[CanonicalScope], fallback: &str) -> String {
-    scopes
-        .iter()
-        .find_map(|scope| scope.slots.first().map(|slot| slot.path.clone()))
-        .unwrap_or_else(|| fallback.to_owned())
 }

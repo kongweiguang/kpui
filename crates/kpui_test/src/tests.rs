@@ -2,7 +2,10 @@
 
 //! Focused acceptance tests for configuration, virtual time, effects, budgets, and shrinking.
 
+mod derived_cases;
+mod fuzz;
 mod oracle_cases;
+mod pixel_cases;
 mod support;
 
 use crate::{

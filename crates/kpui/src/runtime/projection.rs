@@ -62,7 +62,7 @@ fn snap_edge(scale: ScaleFactor, value: f64) -> Result<i32, RuntimeError> {
         .map_err(|_| RuntimeError::InvalidBinding)
 }
 
-/// Creates shared-edge-snapped viewport tiles using the runtime's fixed ten-row projection grid.
+/// Creates shared-edge-snapped viewport tiles, keeping one-scope apps on a full-height row.
 pub(super) fn tile_geometry(
     viewport: Size<Px>,
     scale: ScaleFactor,
@@ -74,10 +74,11 @@ pub(super) fn tile_geometry(
     }
     let column = scope_index % columns;
     let row = scope_index / columns;
+    let rows = if columns == 1 { 1.0 } else { 10.0 };
     let left = f64::from(viewport.width.0) * column as f64 / columns as f64;
     let right = f64::from(viewport.width.0) * (column + 1) as f64 / columns as f64;
-    let top = f64::from(viewport.height.0) * row as f64 / 10.0;
-    let bottom = f64::from(viewport.height.0) * (row + 1) as f64 / 10.0;
+    let top = f64::from(viewport.height.0) * row as f64 / rows;
+    let bottom = f64::from(viewport.height.0) * (row + 1) as f64 / rows;
     let x0 = snap_edge(scale, left)?;
     let x1 = snap_edge(scale, right)?;
     let y0 = snap_edge(scale, top)?;

@@ -2,14 +2,14 @@
 
 //! Canonical extraction from actual committed kernel and registry state.
 
-use super::CanonicalScope;
+use super::{CanonicalAction, CanonicalScope, LogicalRouteRegistration};
 use crate::runtime::paths::canonical_slot_paths;
 use kpui_kernel::{Kernel, Registry, Slot, SlotKind, SubscriptionKey};
 use kpui_types::{NodeId, ScopeId};
 use std::collections::{HashMap, HashSet};
 
 /// Copies committed slots, payload bytes, route identities, and subscription edges by path.
-pub(super) fn capture_world(
+pub(crate) fn capture_world(
     kernel: &Kernel,
     registry: &Registry,
     root_scope: ScopeId,
@@ -72,10 +72,20 @@ fn capture_slot(
         .committed_payload_slice(scope, slot)
         .map(<[u8]>::to_vec);
     let text = kernel.committed_text(scope, slot).map(str::to_owned);
-    let action_routes = kernel
-        .committed_binding_routes(scope, slot)
-        .map(|routes| routes.map(|(route, _)| route).collect())
-        .unwrap_or_default();
+    let mut actions = Vec::new();
+    let mut binding_index = 0usize;
+    while let Some((_, route, payload)) =
+        kernel.committed_action_binding(scope, index, binding_index)
+    {
+        actions.push(CanonicalAction {
+            registration: LogicalRouteRegistration {
+                ordinal: route.index(),
+                generation: route.generation(),
+            },
+            payload,
+        });
+        binding_index = binding_index.saturating_add(1);
+    }
     super::CanonicalSlot {
         path,
         kind: slot.kind,
@@ -86,7 +96,7 @@ fn capture_slot(
         next_sibling,
         dynamic_payload,
         text,
-        action_routes,
+        actions,
     }
 }
 
