@@ -4,6 +4,9 @@
 
 #![deny(unsafe_code)]
 
+pub mod dib_surface;
+pub mod ime_win32;
+
 #[cfg(not(windows))]
 use kpui_platform::MockPlatformHost;
 #[cfg(any(windows, test))]

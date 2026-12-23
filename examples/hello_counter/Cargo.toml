@@ -8,8 +8,13 @@ authors.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["gpu"]
+gpu = ["kpui/gpu"]
+cpu = ["kpui/cpu"]
+
 [dependencies]
-kpui = { workspace = true, features = ["desktop", "gpu", "text-native", "kit"] }
+kpui = { workspace = true, features = ["desktop", "text-native", "kit"] }
 
 [lints]
 workspace = true
