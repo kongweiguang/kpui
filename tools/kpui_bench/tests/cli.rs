@@ -25,7 +25,7 @@ fn unknown_flag_and_inactive_scenario_exit_nonzero() {
     let unknown = run_cli(&["--not-a-flag"]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown CLI flag"));
-    let inactive = run_cli(&["--scenario", "virtual_1m_splice", "--json"]);
+    let inactive = run_cli(&["--scenario", "virtual_2m_splice", "--json"]);
     assert!(!inactive.status.success());
     assert!(String::from_utf8_lossy(&inactive.stdout).contains("scenario_not_active"));
 }

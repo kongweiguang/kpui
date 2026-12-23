@@ -8,9 +8,14 @@
 
 pub mod application;
 pub mod host;
+pub mod realize;
 pub mod runtime;
 
 pub use application::{AppSetup, Application};
+pub use realize::{
+    MAX_VIRTUAL_NESTING, MIN_ROW_HEIGHT_PX, RealizationResult, RealizationStats, RealizeError,
+    RealizeRequest, RealizedRow, RowMeasurer, realize_viewport,
+};
 pub use runtime::{
     AppRuntime, FrameMetrics, PROP_COLOR, PROP_OFFSET_X, PresentationUpdate, RuntimeError,
 };

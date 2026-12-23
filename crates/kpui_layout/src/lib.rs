@@ -13,6 +13,7 @@ pub mod memo;
 pub mod scrollbar;
 pub mod snapping;
 pub mod solver;
+pub mod virtual_list;
 pub mod virtualization;
 
 pub use algorithm::{
@@ -32,6 +33,7 @@ pub use solver::{
     solve_flex_water_filling, solve_flex_water_filling_f64,
     solve_flex_water_filling_f64_with_scratch,
 };
+pub use virtual_list::{ScrollAnchor, VirtualIndex, VirtualIndexError, VirtualIndexStats};
 pub use virtualization::{BlockSummary, RowChange, RowSource};
 
 /// Three-tier adaptive scroll strategy for retained viewport content.
