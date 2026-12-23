@@ -11,6 +11,7 @@ pub mod ledger;
 mod ledger_tests;
 mod preparation;
 pub mod seams;
+pub mod shadow;
 
 use crate::ledger::LedgerInner;
 use core::fmt;
@@ -32,6 +33,11 @@ pub use preparation::{BackendId, PreparationPool, PreparedToken, TargetStamp};
 pub use seams::{
     CanvasCtx, CanvasError, CanvasPainter, ExternalSurface, ImportCtx, PassEncoder,
     PassRequirements, PrepareCtx, RenderPass, SurfaceError, SurfaceLease,
+};
+pub use shadow::{
+    MAX_SHADOW_MASK_BYTES, SHADOW_TILE_EDGE, ShadowCacheLookup, ShadowError, ShadowGeometry,
+    ShadowMask, ShadowMaskCache, ShadowMaskLease, ShadowMemoryAccounting, ShadowSpec,
+    ShadowTilePlan, is_nine_slice_valid,
 };
 
 /// Render backend hardware/software capabilities snapshot (private fields following the Seam Builder pattern).

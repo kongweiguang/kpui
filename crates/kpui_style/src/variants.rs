@@ -4,6 +4,7 @@
 
 use crate::palette::ColorVal;
 use crate::schema::{LayoutStyle, PaintStyle};
+use crate::shadow::Elevation;
 use kpui_types::{Color, Corners, DirtyFlags, Edges, Px, StateMask};
 
 /// Override values selected by an interaction pseudo-class rule.
@@ -12,6 +13,7 @@ use kpui_types::{Color, Corners, DirtyFlags, Edges, Px, StateMask};
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PaintOverride {
     background: Option<ColorVal>,
+    background_bottom: Option<ColorVal>,
     foreground: Option<ColorVal>,
     border_color: Option<ColorVal>,
     opacity: Option<f32>,
@@ -25,6 +27,7 @@ impl PaintOverride {
     pub const fn new() -> Self {
         Self {
             background: None,
+            background_bottom: None,
             foreground: None,
             border_color: None,
             opacity: None,
@@ -37,10 +40,19 @@ impl PaintOverride {
     #[must_use]
     pub const fn with_background(mut self, color: ColorVal) -> Self {
         self.background = Some(color);
+        self.background_bottom = Some(color);
         self
     }
 
-    /// Overrides foreground color while the pseudo-class is active.
+    /// Sets both color stops for a vertical gradient state override.
+    #[must_use]
+    pub const fn with_vertical_gradient(mut self, top: ColorVal, bottom: ColorVal) -> Self {
+        self.background = Some(top);
+        self.background_bottom = Some(bottom);
+        self
+    }
+
+    /// Overrides the foreground color while the pseudo-class is active.
     #[must_use]
     pub const fn with_foreground(mut self, color: ColorVal) -> Self {
         self.foreground = Some(color);
@@ -79,6 +91,12 @@ impl PaintOverride {
     #[must_use]
     pub const fn background(&self) -> Option<ColorVal> {
         self.background
+    }
+
+    /// Returns the bottom background override.
+    #[must_use]
+    pub const fn background_bottom(&self) -> Option<ColorVal> {
+        self.background_bottom
     }
 
     /// Returns the foreground override.
@@ -151,6 +169,9 @@ impl VariantSet {
                 if let Some(value) = override_values.background {
                     paint.background = value;
                 }
+                if let Some(value) = override_values.background_bottom {
+                    paint.background_bottom = value;
+                }
                 if let Some(value) = override_values.foreground {
                     paint.foreground = value;
                 }
@@ -193,8 +214,10 @@ const fn rule_priority(mask: StateMask) -> u8 {
 pub(crate) fn classify_paint_diff(previous: &PaintStyle, next: &PaintStyle) -> DirtyFlags {
     let mut flags = DirtyFlags::NONE;
     if previous.background() != next.background()
+        || previous.background_bottom() != next.background_bottom()
         || previous.foreground() != next.foreground()
         || previous.border_color() != next.border_color()
+        || previous.elevation() != next.elevation()
     {
         flags |= DirtyFlags::PAINT | DirtyFlags::DAMAGE;
     }
@@ -291,12 +314,14 @@ impl StyleEntry {
 pub struct ResolvedStyle {
     pub(crate) layout: LayoutStyle,
     pub(crate) background: Color,
+    pub(crate) background_bottom: Color,
     pub(crate) foreground: Color,
     pub(crate) border_color: Color,
     pub(crate) border_widths: Edges<Px>,
     pub(crate) corner_radii: Corners<Px>,
     pub(crate) font_size: Px,
     pub(crate) opacity: f32,
+    pub(crate) elevation: Elevation,
 }
 
 impl ResolvedStyle {
@@ -306,10 +331,28 @@ impl ResolvedStyle {
         &self.layout
     }
 
-    /// Returns the resolved premultiplied background color.
+    /// Returns the resolved premultiplied top-edge background color.
     #[must_use]
     pub const fn background(&self) -> Color {
         self.background
+    }
+
+    /// Returns the resolved premultiplied bottom-edge background color for `bg_color_b`.
+    #[must_use]
+    pub const fn background_bottom(&self) -> Color {
+        self.background_bottom
+    }
+
+    /// Returns top and bottom colors in `QuadInstance.bg_color_a` / `bg_color_b` order.
+    #[must_use]
+    pub const fn background_gradient(&self) -> (Color, Color) {
+        (self.background, self.background_bottom)
+    }
+
+    /// Returns the semantic elevation token resolved from the style.
+    #[must_use]
+    pub const fn elevation(&self) -> Elevation {
+        self.elevation
     }
 
     /// Returns the resolved premultiplied foreground color.
@@ -369,13 +412,17 @@ impl ResolvedStyle {
 /// Converts resolved colors into literal paint values for the shared diff classifier.
 fn resolved_paint(style: &ResolvedStyle) -> PaintStyle {
     PaintStyle::new()
-        .with_background(ColorVal::literal(style.background))
+        .with_vertical_gradient(
+            ColorVal::literal(style.background),
+            ColorVal::literal(style.background_bottom),
+        )
         .with_foreground(ColorVal::literal(style.foreground))
         .with_border_color(ColorVal::literal(style.border_color))
         .with_border_widths(style.border_widths)
         .with_corner_radii(style.corner_radii)
         .with_font_size(style.font_size)
         .with_opacity(style.opacity)
+        .with_elevation(style.elevation)
 }
 
 #[cfg(test)]

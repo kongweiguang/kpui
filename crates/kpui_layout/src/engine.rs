@@ -19,7 +19,7 @@ use crate::memo::{
 };
 use crate::solver::FlexSolverScratch;
 use crate::{Constraints, LayoutError};
-use allocation::{AllocationContext, allocate_definite_sizes};
+use allocation::{AllocationContext, allocate_definite_sizes, reflow_columns_after_shaping};
 use intrinsic::{build_preorder, measure_intrinsics, validate_nodes};
 use kpui_style::LayoutStyle;
 use kpui_text::{ParagraphLayout, ParagraphRequest, TextBackend};
@@ -288,6 +288,7 @@ impl LayoutEngine {
             scale_factor,
             text_backend,
         )?;
+        reflow_columns_after_shaping(tree, &tree.preorder, &mut states, &mut self.solver_scratch)?;
         let placement = place_and_snap(tree, &states, scale_factor, &mut self.snap_scratch)?;
         let memo_decisions = self.update_memos(tree, root_constraints, scale_factor, &states)?;
         Ok(self.build_result(

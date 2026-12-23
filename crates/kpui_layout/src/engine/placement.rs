@@ -4,11 +4,12 @@
 
 mod snap;
 
+use super::allocation::resolve_cross;
 use super::text::remeasure_scroll_text;
 use super::{LayoutTree, NodeState};
 use crate::LayoutError;
 use crate::scrollbar::auto_first_pass;
-use kpui_style::{DisplayMode, ScrollGutterPolicy, Sizing};
+use kpui_style::{AlignItems, DisplayMode, ScrollGutterPolicy, Sizing};
 use kpui_text::TextBackend;
 use kpui_types::{DevicePx, Rect, ScaleFactor};
 pub(super) use snap::SnapScratch;
@@ -30,7 +31,7 @@ pub(super) fn align_cross_axis(
         if node.style.display() == DisplayMode::Scroll {
             resolve_scrollbar(tree, index, states, scale_factor, backend)?;
         }
-        align_container(tree, index, node, states)?;
+        align_after_shape(tree, index, node, states)?;
     }
     Ok(())
 }
@@ -80,102 +81,162 @@ fn resolve_scrollbar(
     Ok(())
 }
 
-/// Aligns baselines and updates fit-content cross-axis sizes from final child measurements.
-fn align_container(
+/// Resolves cross-axis sizes and offsets after paragraph shaping has finalized text metrics.
+fn align_after_shape(
     tree: &LayoutTree,
-    index: usize,
+    parent: usize,
     node: &super::LayoutNode,
     states: &mut [NodeState],
 ) -> Result<(), LayoutError> {
-    let children = &node.children;
-    let padding = node.style.padding();
+    if node.children.is_empty() {
+        return Ok(());
+    }
     match node.style.display() {
-        DisplayMode::FlexRow => align_row(index, tree, node, states)?,
-        DisplayMode::FlexCol | DisplayMode::Scroll => {
-            if matches!(node.style.width(), Sizing::FitContent) {
-                let child_width = children
-                    .iter()
-                    .map(|child| {
-                        states[*child].width
-                            + tree.nodes[*child].style.margin().left.0
-                            + tree.nodes[*child].style.margin().right.0
-                    })
-                    .fold(0.0_f32, f32::max);
-                states[index].width = child_width + padding.left.0 + padding.right.0;
-            }
-            if matches!(node.style.height(), Sizing::FitContent) {
-                let total = children
-                    .iter()
-                    .map(|child| {
-                        states[*child].height
-                            + tree.nodes[*child].style.margin().top.0
-                            + tree.nodes[*child].style.margin().bottom.0
-                    })
-                    .sum::<f32>()
-                    + node.style.gap().0 * children.len().saturating_sub(1) as f32
-                    + padding.top.0
-                    + padding.bottom.0;
-                states[index].height = total;
-            }
-            align_column_baselines(index, node, states);
-        }
+        DisplayMode::FlexRow => align_row(parent, tree, node, states)?,
+        DisplayMode::FlexCol | DisplayMode::Scroll => align_column(parent, tree, node, states),
         DisplayMode::Stack
         | DisplayMode::Overlay
         | DisplayMode::Absolute
         | DisplayMode::Custom(_) => {
-            align_overlay(index, tree, node, states)?;
+            align_overlay(parent, tree, node, states)?;
         }
         _ => return Err(LayoutError::InvalidCustomOutput),
     }
-    let current = &states[index];
-    if !valid_size(current.width) || !valid_size(current.height) {
+    if !valid_size(states[parent].width) || !valid_size(states[parent].height) {
         return Err(LayoutError::ConstraintViolation);
     }
     Ok(())
 }
 
-/// Applies first and last baseline alignment across a flex row.
+/// Aligns row children by the configured cross-axis policy and refreshes fit height.
 fn align_row(
     parent: usize,
     tree: &LayoutTree,
     node: &super::LayoutNode,
     states: &mut [NodeState],
 ) -> Result<(), LayoutError> {
-    let Some(first_target) = node
-        .children
-        .iter()
-        .map(|child| states[*child].y + f64::from(states[*child].first_baseline))
-        .reduce(f64::max)
-    else {
-        return Ok(());
+    let padding = node.style.padding();
+    if matches!(node.style.height(), Sizing::FitContent) {
+        let content = node
+            .children
+            .iter()
+            .map(|child| {
+                let margin = tree.nodes[*child].style.margin();
+                f64::from(states[*child].height)
+                    + f64::from(margin.top.0)
+                    + f64::from(margin.bottom.0)
+            })
+            .fold(0.0_f64, f64::max);
+        states[parent].height =
+            (content + f64::from(padding.top.0) + f64::from(padding.bottom.0)) as f32;
+    }
+    let inner_height = (states[parent].height - padding.top.0 - padding.bottom.0).max(0.0);
+    let baseline_target = if node.style.align_items() == AlignItems::Baseline {
+        node.children
+            .iter()
+            .map(|child| {
+                f64::from(tree.nodes[*child].style.margin().top.0)
+                    + f64::from(states[*child].first_baseline)
+            })
+            .reduce(f64::max)
+    } else {
+        None
     };
-    let last_target = node
-        .children
-        .iter()
-        .map(|child| states[*child].y + f64::from(states[*child].last_baseline))
-        .fold(0.0_f64, f64::max);
     let mut bottom = 0.0_f64;
+    let mut last_baseline = 0.0_f64;
     for child in &node.children {
         let margin = tree.nodes[*child].style.margin();
-        let baseline = states[*child].y + f64::from(states[*child].first_baseline);
-        states[*child].y += (first_target - baseline).max(0.0);
-        bottom = bottom
-            .max(states[*child].y + f64::from(states[*child].height) + f64::from(margin.bottom.0));
+        let (offset, height) = resolve_cross(
+            node.style.align_items(),
+            tree.nodes[*child].style.height(),
+            inner_height,
+            margin.top.0,
+            margin.bottom.0,
+            states[*child].height,
+            false,
+        );
+        states[*child].height = height;
+        states[*child].y = f64::from(padding.top.0)
+            + baseline_target.map_or(offset, |target| {
+                target - f64::from(states[*child].first_baseline)
+            });
+        bottom = bottom.max(states[*child].y + f64::from(height) + f64::from(margin.bottom.0));
+        last_baseline =
+            (states[*child].y + f64::from(states[*child].last_baseline)).max(last_baseline);
         states[*child].parent_observed = states[*child]
             .parent_observed
+            .union(crate::LayoutDeps::RESOLVED_HEIGHT)
             .union(crate::LayoutDeps::FIRST_BASELINE)
             .union(crate::LayoutDeps::LAST_BASELINE);
     }
     if matches!(node.style.height(), Sizing::FitContent) {
-        states[parent].height = (bottom + f64::from(node.style.padding().bottom.0)) as f32;
+        states[parent].height = (bottom + f64::from(padding.bottom.0))
+            .max(f64::from(padding.top.0 + padding.bottom.0))
+            as f32;
     }
-    states[parent].first_baseline = first_target as f32;
-    states[parent].last_baseline = last_target as f32;
+    if let Some(target) = baseline_target {
+        states[parent].first_baseline = (f64::from(padding.top.0) + target) as f32;
+        states[parent].last_baseline = last_baseline as f32;
+    }
     Ok(())
 }
 
-/// Carries first and last baselines through a vertical sequence.
-fn align_column_baselines(parent: usize, node: &super::LayoutNode, states: &mut [NodeState]) {
+/// Aligns column children horizontally and recomputes both fit-content parent axes.
+fn align_column(
+    parent: usize,
+    tree: &LayoutTree,
+    node: &super::LayoutNode,
+    states: &mut [NodeState],
+) {
+    let padding = node.style.padding();
+    if matches!(node.style.width(), Sizing::FitContent) {
+        let content = node
+            .children
+            .iter()
+            .map(|child| {
+                let margin = tree.nodes[*child].style.margin();
+                f64::from(states[*child].width)
+                    + f64::from(margin.left.0)
+                    + f64::from(margin.right.0)
+            })
+            .fold(0.0_f64, f64::max);
+        states[parent].width =
+            (content + f64::from(padding.left.0) + f64::from(padding.right.0)) as f32;
+    }
+    if matches!(node.style.height(), Sizing::FitContent) {
+        let content = node
+            .children
+            .iter()
+            .map(|child| {
+                let margin = tree.nodes[*child].style.margin();
+                f64::from(states[*child].height)
+                    + f64::from(margin.top.0)
+                    + f64::from(margin.bottom.0)
+            })
+            .sum::<f64>()
+            + f64::from(node.style.gap().0) * node.children.len().saturating_sub(1) as f64;
+        states[parent].height =
+            (content + f64::from(padding.top.0) + f64::from(padding.bottom.0)).max(0.0) as f32;
+    }
+    let inner_width = (states[parent].width - padding.left.0 - padding.right.0).max(0.0);
+    let reverse = node.direction == crate::WritingDirection::RightToLeft;
+    for child in &node.children {
+        let margin = tree.nodes[*child].style.margin();
+        let (offset, width) = resolve_cross(
+            node.style.align_items(),
+            tree.nodes[*child].style.width(),
+            inner_width,
+            margin.left.0,
+            margin.right.0,
+            states[*child].width,
+            reverse,
+        );
+        states[*child].x = f64::from(padding.left.0) + offset;
+        states[*child].width = width;
+        states[*child].parent_observed = states[*child]
+            .parent_observed
+            .union(crate::LayoutDeps::RESOLVED_WIDTH);
+    }
     if let Some(first) = node.children.first() {
         states[parent].first_baseline =
             (states[*first].y + f64::from(states[*first].first_baseline)) as f32;
@@ -186,7 +247,7 @@ fn align_column_baselines(parent: usize, node: &super::LayoutNode, states: &mut 
     }
 }
 
-/// Resolves fit-content stack and overlay cross axes from the farthest child edge.
+/// Resolves fit-content stack and overlay axes from the farthest child edge.
 fn align_overlay(
     parent: usize,
     tree: &LayoutTree,
@@ -214,11 +275,12 @@ fn align_overlay(
     if !right.is_finite() || !bottom.is_finite() {
         return Err(LayoutError::ConstraintViolation);
     }
+    let padding = node.style.padding();
     if matches!(node.style.width(), Sizing::FitContent) {
-        states[parent].width = (right + f64::from(node.style.padding().right.0)) as f32;
+        states[parent].width = (right + f64::from(padding.right.0)) as f32;
     }
     if matches!(node.style.height(), Sizing::FitContent) {
-        states[parent].height = (bottom + f64::from(node.style.padding().bottom.0)) as f32;
+        states[parent].height = (bottom + f64::from(padding.bottom.0)) as f32;
     }
     Ok(())
 }

@@ -3,12 +3,49 @@
 //! Layout geometry and base paint style definitions (`LayoutStyle` and `PaintStyle`).
 
 use crate::palette::ColorVal;
+use crate::shadow::Elevation;
 use kpui_types::{Color, Corners, Edges, Px};
 
 /// Handle for a custom layout algorithm registered in `kpui_layout` (2 bytes).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LayoutAlgoId(pub u16);
+
+/// Container layout arrangement mode.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum JustifyContent {
+    /// Packs items at the main-axis start edge.
+    #[default]
+    Start,
+    /// Packs items at the main-axis end edge.
+    End,
+    /// Centers the packed items along the main axis.
+    Center,
+    /// Adds equal space between adjacent items when at least two items exist.
+    SpaceBetween,
+    /// Adds equal outer half-spaces and equal full spaces between items.
+    SpaceAround,
+    /// Adds equal spaces before, between, and after items.
+    SpaceEvenly,
+}
+
+/// Cross-axis alignment policy for flex containers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AlignItems {
+    /// Aligns children at the cross-axis start edge.
+    Start,
+    /// Aligns children at the cross-axis end edge.
+    End,
+    /// Centers children along the cross axis.
+    Center,
+    /// Expands auto-sized children to the available cross-axis span.
+    #[default]
+    Stretch,
+    /// Aligns first text baselines in horizontal flex rows; columns use start alignment.
+    Baseline,
+}
 
 /// Container layout arrangement mode.
 #[non_exhaustive]
@@ -68,6 +105,7 @@ pub enum ScrollGutterPolicy {
 }
 
 /// Layout geometry style snapshot (Seam Builder pattern: private fields, `with_*` builders, and read-only getters).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayoutStyle {
     display: DisplayMode,
@@ -77,6 +115,8 @@ pub struct LayoutStyle {
     margin: Edges<Px>,
     gap: Px,
     scroll_gutter: ScrollGutterPolicy,
+    justify_content: JustifyContent,
+    align_items: AlignItems,
 }
 
 impl LayoutStyle {
@@ -91,6 +131,8 @@ impl LayoutStyle {
             margin: Edges::all(Px(0.0)),
             gap: Px(0.0),
             scroll_gutter: ScrollGutterPolicy::Reserved,
+            justify_content: JustifyContent::Start,
+            align_items: AlignItems::Stretch,
         }
     }
 
@@ -143,6 +185,20 @@ impl LayoutStyle {
         self
     }
 
+    /// Sets the main-axis free-space distribution policy.
+    #[must_use]
+    pub const fn with_justify_content(mut self, justify_content: JustifyContent) -> Self {
+        self.justify_content = justify_content;
+        self
+    }
+
+    /// Sets the cross-axis alignment policy.
+    #[must_use]
+    pub const fn with_align_items(mut self, align_items: AlignItems) -> Self {
+        self.align_items = align_items;
+        self
+    }
+
     /// Returns the display mode.
     #[must_use]
     pub const fn display(&self) -> DisplayMode {
@@ -184,6 +240,18 @@ impl LayoutStyle {
     pub const fn scroll_gutter(&self) -> ScrollGutterPolicy {
         self.scroll_gutter
     }
+
+    /// Returns the main-axis free-space distribution policy.
+    #[must_use]
+    pub const fn justify_content(&self) -> JustifyContent {
+        self.justify_content
+    }
+
+    /// Returns the cross-axis alignment policy.
+    #[must_use]
+    pub const fn align_items(&self) -> AlignItems {
+        self.align_items
+    }
 }
 
 /// Visual paint and font-size style snapshot (encapsulated via Seam Builder pattern).
@@ -196,6 +264,8 @@ pub struct PaintStyle {
     pub(crate) corner_radii: Corners<Px>,
     pub(crate) font_size: Px,
     pub(crate) opacity: f32,
+    pub(crate) background_bottom: ColorVal,
+    pub(crate) elevation: Elevation,
 }
 
 impl Default for PaintStyle {
@@ -216,13 +286,31 @@ impl PaintStyle {
             corner_radii: Corners::all(Px(0.0)),
             font_size: Px(14.0),
             opacity: 1.0,
+            background_bottom: ColorVal::TRANSPARENT,
+            elevation: Elevation::Flat,
         }
     }
 
-    /// Sets the background color value.
+    /// Sets a solid background color, clearing any previous gradient.
     #[must_use]
     pub const fn with_background(mut self, background: ColorVal) -> Self {
         self.background = background;
+        self.background_bottom = background;
+        self
+    }
+
+    /// Sets top and bottom colors using the two existing quad color channels.
+    #[must_use]
+    pub const fn with_vertical_gradient(mut self, top: ColorVal, bottom: ColorVal) -> Self {
+        self.background = top;
+        self.background_bottom = bottom;
+        self
+    }
+
+    /// Sets the semantic elevation token resolved by the active theme.
+    #[must_use]
+    pub const fn with_elevation(mut self, elevation: Elevation) -> Self {
+        self.elevation = elevation;
         self
     }
 
@@ -268,10 +356,22 @@ impl PaintStyle {
         self
     }
 
-    /// Returns the background color descriptor.
+    /// Returns the background color descriptor used at the top edge.
     #[must_use]
     pub const fn background(&self) -> ColorVal {
         self.background
+    }
+
+    /// Returns the background color descriptor used at the bottom edge.
+    #[must_use]
+    pub const fn background_bottom(&self) -> ColorVal {
+        self.background_bottom
+    }
+
+    /// Returns the semantic elevation token.
+    #[must_use]
+    pub const fn elevation(&self) -> Elevation {
+        self.elevation
     }
 
     /// Returns the foreground color descriptor.

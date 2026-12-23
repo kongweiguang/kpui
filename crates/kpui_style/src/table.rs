@@ -80,12 +80,14 @@ impl StyleTable {
         Ok(ResolvedStyle {
             layout: *entry.layout(),
             background: effective_paint.background().resolve(palette)?,
+            background_bottom: effective_paint.background_bottom().resolve(palette)?,
             foreground: effective_paint.foreground().resolve(palette)?,
             border_color: effective_paint.border_color().resolve(palette)?,
             border_widths: effective_paint.border_widths(),
             corner_radii: effective_paint.corner_radii(),
             font_size: effective_paint.font_size(),
             opacity: effective_paint.opacity(),
+            elevation: effective_paint.elevation(),
         })
     }
 

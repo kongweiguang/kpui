@@ -257,24 +257,4 @@ fn rtl_weighted_flex_distribution_shares_fractional_dpi_edge() {
     }
 }
 
-/// Confirms layout validation continues to reject negative gap and padding values.
-#[test]
-fn negative_gap_and_padding_remain_invalid_layout_inputs() {
-    for style in [
-        LayoutStyle::new().with_gap(Px(-1.0)),
-        LayoutStyle::new().with_padding(kpui_types::Edges::all(Px(-1.0))),
-    ] {
-        let tree = LayoutTree::new(
-            vec![LayoutNode::new(Size::new(Px(0.0), Px(0.0))).with_style(style, 1)],
-            0,
-        )
-        .unwrap();
-        let constraints = Constraints::tight(Size::new(Px(10.0), Px(10.0))).unwrap();
-        assert_eq!(
-            LayoutEngine::default()
-                .layout(&tree, constraints, ScaleFactor::STANDARD_1X, None)
-                .unwrap_err(),
-            LayoutError::ConstraintViolation
-        );
-    }
-}
+mod pd10;

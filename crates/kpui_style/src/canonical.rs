@@ -3,7 +3,9 @@
 //! Style float canonicalization (`-0.0 -> +0.0`), validity checks, and deterministic 64-bit content hashing.
 
 use crate::palette::{ColorVal, ThemeTokenId};
-use crate::schema::{DisplayMode, LayoutStyle, PaintStyle, ScrollGutterPolicy, Sizing};
+use crate::schema::{
+    AlignItems, DisplayMode, JustifyContent, LayoutStyle, PaintStyle, ScrollGutterPolicy, Sizing,
+};
 use crate::variants::{PaintOverride, StyleEntry, VariantSet};
 use core::fmt;
 use kpui_types::{Corners, Edges, MAX_LAYOUT_EXTENT_PX, Px, StyleId, mix64};
@@ -192,7 +194,9 @@ pub(crate) fn canonicalize_entry(entry: StyleEntry) -> Result<StyleEntry, StyleE
         .with_padding(canon_edges_non_neg(l.padding())?)
         .with_margin(canon_edges_signed(l.margin())?)
         .with_gap(canon_non_neg_px(l.gap())?)
-        .with_scroll_gutter(l.scroll_gutter());
+        .with_scroll_gutter(l.scroll_gutter())
+        .with_justify_content(l.justify_content())
+        .with_align_items(l.align_items());
 
     let p = entry.paint();
     let font_px = canon_f32(p.font_size().0)?;
@@ -204,18 +208,23 @@ pub(crate) fn canonicalize_entry(entry: StyleEntry) -> Result<StyleEntry, StyleE
     }
     let cp = PaintStyle::new()
         .with_background(p.background())
+        .with_vertical_gradient(p.background(), p.background_bottom())
         .with_foreground(p.foreground())
         .with_border_color(p.border_color())
         .with_border_widths(canon_edges_non_neg(p.border_widths())?)
         .with_corner_radii(canon_corners(p.corner_radii())?)
         .with_font_size(Px(font_px))
-        .with_opacity(canon_opacity(p.opacity())?);
+        .with_opacity(canon_opacity(p.opacity())?)
+        .with_elevation(p.elevation());
 
     let mut cv = VariantSet::new();
     for &(mask, ref ov) in entry.variants().rules() {
         let mut cov = PaintOverride::new();
-        if let Some(bg) = ov.background() {
-            cov = cov.with_background(bg);
+        if let Some(top) = ov.background() {
+            cov = match ov.background_bottom() {
+                Some(bottom) => cov.with_vertical_gradient(top, bottom),
+                None => cov.with_background(top),
+            };
         }
         if let Some(fg) = ov.foreground() {
             cov = cov.with_foreground(fg);
@@ -383,8 +392,26 @@ pub(crate) fn hash_canonical_entry(entry: &StyleEntry) -> u64 {
     };
     h.feed_u64(gutter_tag);
 
+    match layout.align_items() {
+        AlignItems::Start => h.feed_u64(1),
+        AlignItems::End => h.feed_u64(2),
+        AlignItems::Center => h.feed_u64(3),
+        AlignItems::Stretch => h.feed_u64(4),
+        AlignItems::Baseline => h.feed_u64(5),
+    }
+    match layout.justify_content() {
+        JustifyContent::Start => h.feed_u64(1),
+        JustifyContent::End => h.feed_u64(2),
+        JustifyContent::Center => h.feed_u64(3),
+        JustifyContent::SpaceBetween => h.feed_u64(4),
+        JustifyContent::SpaceAround => h.feed_u64(5),
+        JustifyContent::SpaceEvenly => h.feed_u64(6),
+    }
+
     let paint = entry.paint();
     h.feed_color_val(paint.background());
+    h.feed_color_val(paint.background_bottom());
+    h.feed_u64(u64::from(paint.elevation() as u8));
     h.feed_color_val(paint.foreground());
     h.feed_color_val(paint.border_color());
     for value in [
@@ -406,6 +433,7 @@ pub(crate) fn hash_canonical_entry(entry: &StyleEntry) -> u64 {
     for &(mask, ref override_values) in entry.variants().rules() {
         h.feed_u64(u64::from(mask.0));
         h.feed_optional_color_val(override_values.background());
+        h.feed_optional_color_val(override_values.background_bottom());
         h.feed_optional_color_val(override_values.foreground());
         h.feed_optional_color_val(override_values.border_color());
         h.feed_optional_f32(override_values.opacity());

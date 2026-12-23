@@ -2,9 +2,51 @@
 
 //! Semantic design tokens and their shared `kpui_style::Palette` projection.
 
-use kpui_types::{Color, Px};
+use kpui_types::{Color, Point, Px};
 
-use crate::{Palette, ThemeTokenId};
+use crate::{Elevation, Palette, ShadowSpec, ThemeTokenId};
+
+/// Provides deterministic low-to-high theme shadow parameters shared by light and dark palettes.
+const fn base_shadow_specs() -> [ShadowSpec; 6] {
+    [
+        ShadowSpec::new(
+            Px(0.0),
+            Px(0.0),
+            Point::new(Px(0.0), Px(0.0)),
+            crate::ColorVal::literal(Color::TRANSPARENT),
+        ),
+        ShadowSpec::new(
+            Px(2.0),
+            Px(0.0),
+            Point::new(Px(0.0), Px(1.0)),
+            crate::ColorVal::literal(Color::from_rgba8_unpremultiplied(0, 0, 0, 48)),
+        ),
+        ShadowSpec::new(
+            Px(4.0),
+            Px(0.0),
+            Point::new(Px(0.0), Px(2.0)),
+            crate::ColorVal::literal(Color::from_rgba8_unpremultiplied(0, 0, 0, 72)),
+        ),
+        ShadowSpec::new(
+            Px(8.0),
+            Px(0.0),
+            Point::new(Px(0.0), Px(4.0)),
+            crate::ColorVal::literal(Color::from_rgba8_unpremultiplied(0, 0, 0, 96)),
+        ),
+        ShadowSpec::new(
+            Px(12.0),
+            Px(0.0),
+            Point::new(Px(0.0), Px(6.0)),
+            crate::ColorVal::literal(Color::from_rgba8_unpremultiplied(0, 0, 0, 120)),
+        ),
+        ShadowSpec::new(
+            Px(18.0),
+            Px(0.0),
+            Point::new(Px(0.0), Px(8.0)),
+            crate::ColorVal::literal(Color::from_rgba8_unpremultiplied(0, 0, 0, 144)),
+        ),
+    ]
+}
 
 /// Semantic theme colors and corner radius, kept private so new tokens remain `SemVer` compatible.
 #[non_exhaustive]
@@ -21,6 +63,7 @@ pub struct ThemeTokens {
     warning: Color,
     danger: Color,
     selection_bg: Color,
+    shadow_specs: [ShadowSpec; 6],
 }
 
 impl Default for ThemeTokens {
@@ -52,6 +95,7 @@ impl ThemeTokens {
             warning: Color::from_rgba8_unpremultiplied(245, 158, 11, 255),
             danger: Color::from_rgba8_unpremultiplied(239, 68, 68, 255),
             selection_bg: Color::from_rgba8_unpremultiplied(36, 59, 100, 255),
+            shadow_specs: base_shadow_specs(),
         }
     }
 
@@ -70,6 +114,7 @@ impl ThemeTokens {
             warning: Color::from_rgba8_unpremultiplied(181, 71, 8, 255),
             danger: Color::from_rgba8_unpremultiplied(180, 35, 24, 255),
             selection_bg: Color::from_rgba8_unpremultiplied(220, 235, 255, 255),
+            shadow_specs: base_shadow_specs(),
         }
     }
 
@@ -148,6 +193,19 @@ impl ThemeTokens {
     pub const fn with_selection_bg(mut self, selection_bg: Color) -> Self {
         self.selection_bg = selection_bg;
         self
+    }
+
+    /// Sets the shadow specification selected by an elevation token.
+    #[must_use]
+    pub fn with_shadow_spec(mut self, elevation: Elevation, spec: ShadowSpec) -> Self {
+        self.shadow_specs[elevation.index()] = spec;
+        self
+    }
+
+    /// Returns the shadow specification selected by an elevation token.
+    #[must_use]
+    pub const fn shadow_spec(&self, elevation: Elevation) -> ShadowSpec {
+        self.shadow_specs[elevation.index()]
     }
 
     /// Returns the primary window background color.
@@ -267,6 +325,15 @@ mod tests {
         assert_eq!(custom.radius_md(), Px(8.0));
         assert_eq!(custom.background(), Color::BLACK);
         assert_eq!(custom.surface(), Color::WHITE);
+        assert_eq!(custom.shadow_spec(Elevation::Low).sigma(), Px(2.0));
+        let custom_shadow = ShadowSpec::new(
+            Px(6.0),
+            Px(1.0),
+            Point::new(Px(0.0), Px(3.0)),
+            ColorVal::literal(Color::BLACK),
+        );
+        let custom = custom.with_shadow_spec(Elevation::Modal, custom_shadow);
+        assert_eq!(custom.shadow_spec(Elevation::Modal), custom_shadow);
         let palette = custom.to_palette();
 
         let mut table = StyleTable::new();

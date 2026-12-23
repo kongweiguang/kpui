@@ -9,10 +9,15 @@
 pub mod canonical;
 pub mod palette;
 pub mod schema;
+pub mod shadow;
 pub mod table;
 pub mod variants;
 
 pub use palette::{ColorVal, Palette, ThemeTokenId};
-pub use schema::{DisplayMode, LayoutAlgoId, LayoutStyle, PaintStyle, ScrollGutterPolicy, Sizing};
+pub use schema::{
+    AlignItems, DisplayMode, JustifyContent, LayoutAlgoId, LayoutStyle, PaintStyle,
+    ScrollGutterPolicy, Sizing,
+};
+pub use shadow::{Elevation, ShadowSpec};
 pub use table::{StyleError, StyleTable};
 pub use variants::{PaintOverride, ResolvedStyle, StyleEntry, VariantSet};

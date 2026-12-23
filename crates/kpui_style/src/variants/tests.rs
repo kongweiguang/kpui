@@ -9,12 +9,14 @@ fn sample_style() -> ResolvedStyle {
     ResolvedStyle {
         layout: LayoutStyle::new(),
         background: Color::BLACK,
+        background_bottom: Color::BLACK,
         foreground: Color::WHITE,
         border_color: Color::TRANSPARENT,
         border_widths: Edges::all(Px(0.0)),
         corner_radii: Corners::all(Px(0.0)),
         font_size: Px(14.0),
         opacity: 1.0,
+        elevation: Elevation::Flat,
     }
 }
 
@@ -32,7 +34,16 @@ fn invalidation_classifier_matches_every_normative_row_bidirectionally() {
 
     let mut background = base;
     background.background = Color::from_rgba8_unpremultiplied(32, 64, 128, 255);
+    background.background_bottom = background.background;
     assert_bidirectional(&base, &background, DirtyFlags::PAINT | DirtyFlags::DAMAGE);
+
+    let mut gradient = base;
+    gradient.background_bottom = Color::from_rgba8_unpremultiplied(10, 20, 30, 255);
+    assert_bidirectional(&base, &gradient, DirtyFlags::PAINT | DirtyFlags::DAMAGE);
+
+    let mut elevated = base;
+    elevated.elevation = Elevation::Low;
+    assert_bidirectional(&base, &elevated, DirtyFlags::PAINT | DirtyFlags::DAMAGE);
 
     let mut border_color = base;
     border_color.border_color = Color::WHITE;
@@ -156,4 +167,23 @@ fn border_width_and_corner_radius_overrides_are_applied() {
     let applied = variants.apply(StateMask::HOVER, PaintStyle::new());
     assert_eq!(applied.border_widths(), widths);
     assert_eq!(applied.corner_radii(), radii);
+}
+
+/// Preserves both resolved gradient stops and the elevation token through style interning.
+#[test]
+fn vertical_gradient_and_elevation_survive_style_resolution() {
+    let top = Color::from_rgba8_unpremultiplied(12, 34, 56, 255);
+    let bottom = Color::from_rgba8_unpremultiplied(78, 90, 123, 255);
+    let mut table = crate::StyleTable::new();
+    let style = StyleEntry::new().with_paint(
+        PaintStyle::new()
+            .with_vertical_gradient(ColorVal::literal(top), ColorVal::literal(bottom))
+            .with_elevation(Elevation::Modal),
+    );
+    let id = table.intern(style).unwrap();
+    let resolved = table
+        .resolve(id, StateMask::NONE, &crate::Palette::dark_default())
+        .unwrap();
+    assert_eq!(resolved.background_gradient(), (top, bottom));
+    assert_eq!(resolved.elevation(), Elevation::Modal);
 }
