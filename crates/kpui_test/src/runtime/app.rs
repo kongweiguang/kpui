@@ -8,6 +8,7 @@ use crate::config::TestError;
 use crate::effects::{DeterministicEffectQueue, ExecutionMode};
 use crate::events::TestEvent;
 use kpui_kernel::{Effect, Kernel, ReadCtx, Registry, SlotWriter};
+use kpui_style::StyleTable;
 use kpui_types::{NodeId, ScopeId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +75,7 @@ impl InteractionState {
 /// Mutable capabilities supplied to initialization and event handlers.
 pub struct TestContext<'a> {
     pub(super) registry: &'a mut Registry,
+    pub(super) styles: &'a mut StyleTable,
     pub(super) effects: &'a mut DeterministicEffectQueue,
     pub(super) clock: &'a mut ManualClock,
     pub(super) interaction: &'a mut InteractionState,
@@ -107,6 +109,11 @@ impl TestContext<'_> {
     /// Provides mutable access to the runtime's real typed registry.
     pub fn registry_mut(&mut self) -> &mut Registry {
         self.registry
+    }
+
+    /// Provides mutable access to the shared style table for deterministic test fixtures.
+    pub fn style_table_mut(&mut self) -> &mut StyleTable {
+        self.styles
     }
 
     /// Provides mutable access to deterministic virtual time.
@@ -211,6 +218,16 @@ pub trait TestApplication: Sized + 'static {
         event: &TestEvent,
         context: &mut TestContext<'_>,
     ) -> Result<(), TestError>;
+
+    /// Restores mounted component checkpoints into exact live node identities during replay.
+    fn restore_components(
+        &mut self,
+        _registry: &mut Registry,
+        _kernel: &Kernel,
+        _root_scope: ScopeId,
+    ) -> Result<(), TestError> {
+        Ok(())
+    }
 
     /// Captures app state, using `StoreState::checkpoint` for owned domain and driver values.
     fn checkpoint(&self, runtime: &RuntimeView<'_>) -> Self::Snapshot;

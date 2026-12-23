@@ -3,10 +3,12 @@
 //! Validated headless host configuration and shared runtime errors.
 
 use crate::EffectLoopError;
+use crate::events::DEFAULT_EVENT_SEED;
 use core::fmt;
 use kpui::platform::PlatformError;
 use kpui::text::TextProfile;
 use kpui_kernel::ReconcileError;
+use kpui_renderer_cpu::ScalarRenderError;
 use kpui_types::{Px, ScaleFactor, Size};
 
 /// Clock mode supported by the deterministic host.
@@ -38,6 +40,10 @@ pub enum TestError {
     Emission(kpui_kernel::EmitError),
     /// The mock platform host rejected an operation.
     Platform(PlatformError),
+    /// A committed frame projection failed before producing a snapshot.
+    ProjectionFailed,
+    /// Strict scalar rendering failed and preserves the exact renderer error variant.
+    ScalarRender(ScalarRenderError),
     /// The app could not register or update one of its owned runtime handles.
     ApplicationSetup,
     /// An effect cascade exceeded its deterministic step limit.
@@ -62,6 +68,8 @@ impl fmt::Display for TestError {
             Self::Reconcile(error) => write!(f, "kernel reconciliation failed: {error:?}"),
             Self::Emission(error) => write!(f, "application emission failed: {error}"),
             Self::Platform(error) => write!(f, "mock platform operation failed: {error}"),
+            Self::ProjectionFailed => write!(f, "test frame projection failed"),
+            Self::ScalarRender(error) => write!(f, "test scalar rendering failed: {error}"),
             Self::ApplicationSetup => write!(f, "test application runtime setup failed"),
             Self::EffectLoop(error) => write!(f, "effect loop exceeded its bound: {error}"),
         }
@@ -95,8 +103,15 @@ impl TestConfig {
             scale_factor: 1.0,
             text_profile: TextProfile::PinnedPortable,
             clock_mode: ClockMode::Manual,
-            seed: 0x4b50_5549_0000_0001,
+            seed: DEFAULT_EVENT_SEED,
         }
+    }
+
+    /// Sets the logical viewport dimensions.
+    #[must_use]
+    pub const fn with_viewport(mut self, viewport: Size<Px>) -> Self {
+        self.viewport = viewport;
+        self
     }
 
     /// Sets the virtual display scale factor.

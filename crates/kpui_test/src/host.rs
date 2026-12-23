@@ -78,13 +78,9 @@ impl<A: TestApplication> TestHost<A> {
             .map_err(TestError::EffectLoop)
     }
 
-    /// Advances virtual time and dispatches one event for each timer due at the new time.
+    /// Advances virtual time and dispatches timers through an explicitly recorded replay event.
     pub fn advance_clock_ms(&mut self, millis: u64) -> Result<(), TestError> {
-        let advance = self.runtime.advance_clock_ms(millis)?;
-        let fired = advance.fired().to_vec();
-        for timer in fired {
-            self.dispatch(TestEvent::TimerFired(timer))?;
-        }
+        self.dispatch(TestEvent::ClockAdvanced { millis })?;
         Ok(())
     }
 
@@ -112,6 +108,36 @@ impl<A: TestApplication> TestHost<A> {
     #[must_use]
     pub const fn event_log(&self) -> &EventLog {
         &self.event_log
+    }
+
+    /// Returns the active shared style table.
+    #[must_use]
+    pub const fn styles(&self) -> &kpui_style::StyleTable {
+        self.runtime.styles()
+    }
+
+    /// Returns the active semantic palette.
+    #[must_use]
+    pub const fn palette(&self) -> &kpui_style::Palette {
+        self.runtime.palette()
+    }
+
+    /// Returns the latest presentation signal values.
+    #[must_use]
+    pub fn signals(&self) -> &[(kpui_types::SignalId, f32)] {
+        self.runtime.signals()
+    }
+
+    /// Returns the live derived snapshot from the incremental frame pipeline.
+    #[must_use]
+    pub const fn derived_snapshot(&self) -> Option<&kpui::runtime::DerivedFrameSnapshot> {
+        self.runtime.derived_snapshot()
+    }
+
+    /// Returns the current damage-applied software framebuffer.
+    #[must_use]
+    pub const fn incremental_framebuffer(&self) -> Option<&kpui_renderer_cpu::RgbaBuffer> {
+        self.runtime.incremental_framebuffer()
     }
 
     /// Returns the host's immutable runtime view.

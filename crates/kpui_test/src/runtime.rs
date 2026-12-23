@@ -3,6 +3,7 @@
 //! Generic deterministic application boundary and ownership of the real headless runtime.
 
 mod app;
+mod frame;
 pub(crate) mod paths;
 
 use crate::budget::FrameMetrics;
@@ -10,6 +11,7 @@ use crate::clock::{ClockAdvance, ManualClock};
 use crate::config::{TestConfig, TestError};
 use crate::effects::{DeterministicEffectQueue, ExecutionMode};
 use crate::events::TestEvent;
+use crate::runtime::frame::FrameState;
 pub use app::{InteractionState, RuntimeView, TestApplication, TestContext};
 use kpui::platform::MockPlatformHost;
 use kpui_diagnostics::DiagnosticReport;
@@ -35,6 +37,7 @@ pub struct TestRuntime<A: TestApplication> {
     interaction: InteractionState,
     node_ids: Vec<NodeId>,
     node_paths: BTreeMap<String, NodeId>,
+    frame_state: FrameState,
     diagnostics: DiagnosticReport,
     frame_index: u64,
     last_metrics: FrameMetrics,
@@ -75,13 +78,24 @@ impl<A: TestApplication> TestRuntime<A> {
         clock: ManualClock,
         interaction: InteractionState,
     ) -> Result<Self, TestError> {
-        Self::create(
+        let mut runtime = Self::create(
             config,
             app,
             ExecutionMode::ReadOnlyReplay,
             clock,
             interaction,
-        )
+        )?;
+        {
+            let Self {
+                app,
+                kernel,
+                registry,
+                root_scope,
+                ..
+            } = &mut runtime;
+            app.restore_components(registry, kernel, *root_scope)?;
+        }
+        Ok(runtime)
     }
 
     /// Creates owned subsystems and initializes the app through the same commit path.
@@ -113,6 +127,7 @@ impl<A: TestApplication> TestRuntime<A> {
             interaction,
             node_ids: Vec::new(),
             node_paths: BTreeMap::new(),
+            frame_state: FrameState::default(),
             diagnostics: DiagnosticReport::new(),
             frame_index: 0,
             last_metrics: FrameMetrics::new(),
@@ -132,6 +147,7 @@ impl<A: TestApplication> TestRuntime<A> {
         {
             let mut context = TestContext {
                 registry: &mut self.registry,
+                styles: self.frame_state.styles_mut(),
                 effects: &mut self.effects,
                 clock: &mut self.clock,
                 interaction: &mut self.interaction,
@@ -148,14 +164,21 @@ impl<A: TestApplication> TestRuntime<A> {
 
     /// Dispatches one event, commits its emitted scope, and returns frame measurements.
     pub(crate) fn dispatch_event(&mut self, event: &TestEvent) -> Result<FrameMetrics, TestError> {
-        self.update_interaction(event);
-        if let TestEvent::Platform(platform_event) = event {
-            self.platform.push_event(platform_event.clone());
-        }
+        let due_timers = match event {
+            TestEvent::ClockAdvanced { millis } => self
+                .clock
+                .advance_ms(*millis)
+                .map_err(|_| TestError::ClockOverflow)?
+                .fired()
+                .to_vec(),
+            _ => Vec::new(),
+        };
+        self.update_runtime_inputs(event);
         let mut metrics = FrameMetrics::new();
         {
             let mut context = TestContext {
                 registry: &mut self.registry,
+                styles: self.frame_state.styles_mut(),
                 effects: &mut self.effects,
                 clock: &mut self.clock,
                 interaction: &mut self.interaction,
@@ -164,6 +187,10 @@ impl<A: TestApplication> TestRuntime<A> {
                 mode: self.mode,
             };
             self.app.dispatch(event, &mut context)?;
+            for timer in due_timers {
+                self.app
+                    .dispatch(&TestEvent::TimerFired(timer), &mut context)?;
+            }
         }
         self.emit_and_commit(&mut metrics)?;
         self.frame_index = self.frame_index.saturating_add(1);
@@ -211,6 +238,14 @@ impl<A: TestApplication> TestRuntime<A> {
             self.effects.enqueue(effect);
         }
         self.refresh_node_paths(inserted);
+        self.normalize_interaction();
+        self.frame_state.project(
+            &self.kernel,
+            &self.config,
+            &self.interaction,
+            &self.node_paths,
+            &self.text_backend,
+        )?;
         metrics.add_emitted_scopes(1);
         self.notify_commit();
         Ok(())
@@ -266,24 +301,6 @@ impl<A: TestApplication> TestRuntime<A> {
             mode: *mode,
         };
         app.on_commit(&view);
-    }
-
-    /// Updates canonical focus, capture, hover, and pressed owners from synthetic input.
-    fn update_interaction(&mut self, event: &TestEvent) {
-        match event {
-            TestEvent::PointerMoved { path } => self.interaction.set_hover(path.clone()),
-            TestEvent::PointerButton {
-                path,
-                button: _,
-                pressed,
-            } => {
-                self.interaction.set_hover(Some(path.clone()));
-                self.interaction.set_active(path.clone(), *pressed);
-                self.interaction.set_capture(pressed.then(|| path.clone()));
-            }
-            TestEvent::FocusChanged(path) => self.interaction.set_focus(path.clone()),
-            _ => {}
-        }
     }
 
     /// Returns the validated host configuration.
