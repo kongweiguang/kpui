@@ -7,7 +7,9 @@ use kpui_types::{NodeId, WindowId};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+static GLOBAL_REGISTRY: OnceLock<UiaRegistry> = OnceLock::new();
 
 #[cfg(windows)]
 use super::com::ComProvider;
@@ -47,6 +49,12 @@ impl fmt::Debug for UiaRegistry {
 }
 
 impl UiaRegistry {
+    /// Returns the process-wide registry queried by the native `WM_GETOBJECT` route.
+    #[must_use]
+    pub fn global() -> &'static Self {
+        GLOBAL_REGISTRY.get_or_init(Self::default)
+    }
+
     /// Creates a registry with a finite per-window invoke action limit.
     #[must_use]
     pub fn with_invoke_capacity(invoke_capacity: usize) -> Self {

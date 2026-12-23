@@ -10,6 +10,21 @@
 #[path = "ime_win32/native.rs"]
 mod native;
 
+#[cfg(windows)]
+#[path = "ime_win32/native_session.rs"]
+mod native_session;
+
+#[allow(
+    unsafe_code,
+    reason = "Clipboard FFI is isolated from the safe IME state machine"
+)]
+#[path = "ime_win32/clipboard.rs"]
+mod clipboard;
+
+pub use clipboard::ClipboardError;
+#[cfg(windows)]
+pub use clipboard::{read_text as read_clipboard_text, write_text as write_clipboard_text};
+
 use core::cell::Cell;
 use kpui_types::{DevicePx, ImeTargetSnapshot, Point, Rect, Revision, ScaleFactor};
 
@@ -143,6 +158,8 @@ pub struct Win32ImeBridge {
     active_session_id: Option<u64>,
     last_cancelled_session_id: Option<u64>,
     cancel_request_count: u64,
+    composition_active: bool,
+    composition_cursor_utf16: Option<usize>,
     target: CommittedImeSlot,
     commits: CommitDeduplicator,
 }
@@ -153,6 +170,8 @@ impl Win32ImeBridge {
         if session_id != 0 && self.active_session_id != Some(session_id) {
             self.target.clear();
             self.active_session_id = Some(session_id);
+            self.composition_active = false;
+            self.composition_cursor_utf16 = None;
             self.commits.reset_burst();
         }
     }
@@ -190,6 +209,42 @@ impl Win32ImeBridge {
     ) -> Option<ProjectedImeRects> {
         self.target()
             .map(|snapshot| project_to_screen(snapshot, client_screen_origin, scale))
+    }
+
+    /// Starts a composition burst and resets only its duplicate-result fingerprint.
+    pub fn begin_composition(&mut self, session_id: u64) -> bool {
+        if !self.accepts_message(session_id) {
+            return false;
+        }
+        self.commits.reset_burst();
+        self.composition_active = true;
+        self.composition_cursor_utf16 = None;
+        true
+    }
+
+    /// Stores the IMM32 caret offset as a UTF-16 code-unit index for the active session.
+    pub fn set_composition_cursor(&mut self, session_id: u64, cursor_utf16: usize) -> bool {
+        if !self.accepts_message(session_id) || !self.composition_active {
+            return false;
+        }
+        self.composition_cursor_utf16 = Some(cursor_utf16);
+        true
+    }
+
+    /// Clears preedit cursor state after commit, cancellation, or `WM_IME_ENDCOMPOSITION`.
+    pub fn end_composition(&mut self, session_id: u64) -> bool {
+        if !self.accepts_message(session_id) {
+            return false;
+        }
+        self.composition_active = false;
+        self.composition_cursor_utf16 = None;
+        true
+    }
+
+    /// Returns the current IMM32 preedit caret offset, if one was reported.
+    #[must_use]
+    pub const fn composition_cursor_utf16(&self) -> Option<usize> {
+        self.composition_cursor_utf16
     }
 
     /// Accepts only current-session commits and rejects duplicate native result notifications.
@@ -282,10 +337,86 @@ impl Win32ImeBridge {
             return false;
         }
         self.active_session_id = None;
+        self.composition_active = false;
+        self.composition_cursor_utf16 = None;
         self.last_cancelled_session_id = Some(session_id);
         self.cancel_request_count = self.cancel_request_count.saturating_add(1);
         self.target.clear();
         true
+    }
+}
+
+#[cfg(windows)]
+/// Publishes the active immutable target used by native IME messages for one HWND.
+pub fn publish_native_target(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    snapshot: ImeTargetSnapshot,
+) -> bool {
+    native_session::publish_target(hwnd, snapshot)
+}
+
+#[cfg(windows)]
+/// Cancels the native composition and retires its target before external text replacement.
+pub fn cancel_native_session(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    native_session::cancel_session(hwnd)
+}
+
+#[cfg(windows)]
+/// Reprojects candidate and composition windows after a move or DPI transition.
+pub(crate) fn reposition_native(hwnd: windows_sys::Win32::Foundation::HWND, scale: ScaleFactor) {
+    native_session::reposition(hwnd, scale);
+}
+
+#[cfg(windows)]
+/// Reprojects candidate and composition windows using the HWND's current DPI.
+pub(crate) fn reposition_native_current(hwnd: windows_sys::Win32::Foundation::HWND) {
+    reposition_native(hwnd, crate::modal_pump::scale_factor_for_window(hwnd));
+}
+
+#[cfg(windows)]
+/// Cancels preedit on focus loss and returns the event that clears runtime composition state.
+pub(crate) fn cancel_on_focus_loss(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    window: kpui_types::WindowId,
+) -> Option<kpui_platform::PlatformEvent> {
+    cancel_native_session(hwnd).then_some(kpui_platform::PlatformEvent::ImeComposition {
+        window,
+        composition: String::new(),
+    })
+}
+
+#[cfg(windows)]
+/// Routes IMM32 output synchronously while deferring only normalized events to the outer loop.
+pub(crate) fn route_native_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    window: kpui_types::WindowId,
+    message: u32,
+    flags: isize,
+    mut queue: impl FnMut(kpui_platform::PlatformEvent),
+) -> bool {
+    let Some(events) = native_session::route_message(
+        hwnd,
+        window,
+        message,
+        flags as u32,
+        crate::modal_pump::scale_factor_for_window(hwnd),
+    ) else {
+        return false;
+    };
+    for event in events {
+        queue(event);
+    }
+    true
+}
+
+/// Decodes a signed Win32 wheel delta while preserving the message's physical scroll axis.
+#[must_use]
+pub(crate) fn decode_native_wheel(message: u32, wparam: usize) -> Option<Point<kpui_types::Px>> {
+    let delta = ((wparam >> 16) as u16 as i16) as f32;
+    match message {
+        0x020a => Some(Point::new(kpui_types::Px(0.0), kpui_types::Px(delta))),
+        0x020e => Some(Point::new(kpui_types::Px(delta), kpui_types::Px(0.0))),
+        _ => None,
     }
 }
 
@@ -337,114 +468,5 @@ fn digest_utf8(text: &str) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Verifies duplicate result text is rejected only inside the same session revision burst.
-    #[test]
-    fn duplicate_composition_commit_is_deduplicated() {
-        let mut bridge = Win32ImeBridge::default();
-        bridge.activate(17);
-        assert!(bridge.accept_commit(17, Revision::INITIAL, "新值"));
-        assert!(!bridge.accept_commit(17, Revision::INITIAL, "新值"));
-        assert!(bridge.accept_commit(17, Revision::INITIAL.next(), "新值"));
-        assert!(!bridge.accept_commit(16, Revision::INITIAL, "old"));
-    }
-
-    /// Reprojects unchanged client geometry at moved origins and three fractional DPI scales.
-    #[test]
-    fn candidate_window_projection_tracks_move_and_dpi_scale() {
-        let snapshot = ImeTargetSnapshot::new(
-            9,
-            Rect::from_xywh(10.0, 20.0, 8.0, 4.0),
-            Rect::from_xywh(12.0, 22.0, 1.0, 2.0),
-            Revision::INITIAL,
-        );
-        let origin = Point::new(DevicePx(100), DevicePx(50));
-        let one = project_to_screen(snapshot, origin, ScaleFactor::STANDARD_1X);
-        assert_eq!(one.composition_rect(), device_rect(110, 70, 8, 4));
-
-        let one_twenty_five = project_to_screen(
-            snapshot,
-            origin,
-            ScaleFactor::new(1.25).expect("scale is valid"),
-        );
-        assert_eq!(
-            one_twenty_five.composition_rect(),
-            device_rect(113, 75, 10, 5)
-        );
-
-        let moved = project_to_screen(
-            snapshot,
-            Point::new(DevicePx(320), DevicePx(-40)),
-            ScaleFactor::new(1.5).expect("scale is valid"),
-        );
-        assert_eq!(moved.composition_rect(), device_rect(335, -10, 12, 6));
-    }
-
-    /// Rejects stale lifecycle notifications and records the one required `CPS_CANCEL` request.
-    #[test]
-    fn focus_loss_tears_down_only_the_current_ime_session() {
-        let mut bridge = Win32ImeBridge::default();
-        bridge.activate(21);
-        assert!(bridge.on_focus_lost(21));
-        assert_eq!(bridge.last_cancelled_session_id(), Some(21));
-        assert_eq!(bridge.cancel_request_count(), 1);
-        assert!(!bridge.accepts_message(21));
-        assert!(!bridge.on_focus_lost(21));
-        assert_eq!(bridge.cancel_request_count(), 1);
-    }
-
-    /// Keeps a previous committed target for transient queries and clears it on teardown.
-    #[test]
-    fn committed_slot_uses_two_copyable_snapshots() {
-        let slot = CommittedImeSlot::new();
-        let first = ImeTargetSnapshot::new(
-            1,
-            Rect::from_xywh(0.0, 0.0, 4.0, 4.0),
-            Rect::from_xywh(1.0, 1.0, 1.0, 2.0),
-            Revision::INITIAL,
-        );
-        let second = ImeTargetSnapshot::new(
-            1,
-            Rect::from_xywh(2.0, 0.0, 4.0, 4.0),
-            Rect::from_xywh(3.0, 1.0, 1.0, 2.0),
-            Revision::INITIAL.next(),
-        );
-        slot.commit(first);
-        slot.commit(second);
-        assert_eq!(slot.previous_fallback(), Some(first));
-        slot.clear_current();
-        assert_eq!(slot.current_or_fallback(), Some(first));
-        slot.commit(second);
-        assert_eq!(slot.current(), Some(second));
-        assert_eq!(slot.previous_fallback(), Some(first));
-        slot.clear();
-        assert_eq!(slot.current_or_fallback(), None);
-    }
-
-    /// Clears the active bridge on external edits and window destruction, rejecting late messages.
-    #[test]
-    fn external_edit_and_window_destruction_end_only_matching_sessions() {
-        let mut bridge = Win32ImeBridge::default();
-        bridge.activate(31);
-        assert!(!bridge.on_external_edit(30));
-        assert!(bridge.accepts_message(31));
-        assert!(bridge.on_external_edit(31));
-        assert!(!bridge.accepts_message(31));
-
-        bridge.activate(32);
-        assert!(bridge.on_window_destroyed(32));
-        assert!(!bridge.accepts_message(32));
-        assert_eq!(bridge.last_cancelled_session_id(), Some(32));
-        assert_eq!(bridge.cancel_request_count(), 2);
-    }
-
-    /// Constructs an integral physical rectangle for projection assertions.
-    fn device_rect(x: i32, y: i32, width: i32, height: i32) -> Rect<DevicePx> {
-        Rect {
-            origin: Point::new(DevicePx(x), DevicePx(y)),
-            size: kpui_types::Size::new(DevicePx(width), DevicePx(height)),
-        }
-    }
-}
+#[path = "ime_win32/tests.rs"]
+mod tests;

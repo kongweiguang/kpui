@@ -4,12 +4,13 @@
 
 use super::ProjectedImeRects;
 use kpui_types::{DevicePx, Point};
+use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::UI::Input::Ime::HIMC;
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::Ime::{
-    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_EXCLUDE, COMPOSITIONFORM, CPS_CANCEL, ImmGetContext,
-    ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
-    NI_COMPOSITIONSTR,
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_EXCLUDE, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR,
+    GCS_CURSORPOS, GCS_RESULTSTR, HIMC, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, NI_COMPOSITIONSTR,
 };
 
 /// Holds one IMM context until all calls in the current UI-thread operation finish.
@@ -34,6 +35,69 @@ impl ImeContext {
     fn cancel_composition(&self) -> bool {
         // SAFETY: `handle` was acquired for `hwnd` and remains held until this context is dropped.
         unsafe { ImmNotifyIME(self.handle, NI_COMPOSITIONSTR, CPS_CANCEL, 0) != 0 }
+    }
+
+    /// Reads only composition fields selected by the current IMM32 notification flags.
+    fn read_composition(
+        &self,
+        flags: u32,
+    ) -> Result<NativeCompositionUpdate, CompositionReadError> {
+        let preedit = if flags & GCS_COMPSTR != 0 {
+            Some(self.read_string(GCS_COMPSTR)?)
+        } else {
+            None
+        };
+        let result = if flags & GCS_RESULTSTR != 0 {
+            Some(self.read_string(GCS_RESULTSTR)?)
+        } else {
+            None
+        };
+        let cursor_utf16 = if flags & GCS_CURSORPOS != 0 {
+            // SAFETY: IMM32 accepts a null output buffer for the scalar cursor-position query.
+            let cursor =
+                unsafe { ImmGetCompositionStringW(self.handle, GCS_CURSORPOS, ptr::null_mut(), 0) };
+            if cursor < 0 {
+                return Err(CompositionReadError::Imm32Failure);
+            }
+            Some(cursor as usize)
+        } else {
+            None
+        };
+        Ok(NativeCompositionUpdate {
+            preedit,
+            result,
+            cursor_utf16,
+        })
+    }
+
+    /// Copies one length-delimited IMM32 UTF-16 string into bounded owned storage.
+    fn read_string(&self, index: u32) -> Result<String, CompositionReadError> {
+        // SAFETY: IMM32 accepts a null buffer for the required byte-length query.
+        let byte_len = unsafe { ImmGetCompositionStringW(self.handle, index, ptr::null_mut(), 0) };
+        if byte_len < 0 || byte_len as usize > MAX_COMPOSITION_BYTES || byte_len % 2 != 0 {
+            return Err(CompositionReadError::Imm32Failure);
+        }
+        let unit_count = byte_len as usize / 2;
+        let mut units = Vec::new();
+        units
+            .try_reserve_exact(unit_count)
+            .map_err(|_| CompositionReadError::AllocationFailed)?;
+        units.resize(unit_count, 0_u16);
+        if byte_len != 0 {
+            // SAFETY: the reserved UTF-16 vector has exactly byte_len writable bytes.
+            let copied = unsafe {
+                ImmGetCompositionStringW(
+                    self.handle,
+                    index,
+                    units.as_mut_ptr().cast(),
+                    byte_len as u32,
+                )
+            };
+            if copied != byte_len {
+                return Err(CompositionReadError::Imm32Failure);
+            }
+        }
+        decode_imm_utf16(&units)
     }
 
     /// Positions the candidate and composition windows using client-relative physical rectangles.
@@ -85,6 +149,58 @@ impl Drop for ImeContext {
         // SAFETY: this exact HWND/HIMC pair was returned by `ImmGetContext` and has not been released.
         let _ = unsafe { ImmReleaseContext(self.hwnd, self.handle) };
     }
+}
+
+/// One bounded composition update copied out of the native IMM32 context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NativeCompositionUpdate {
+    pub(super) preedit: Option<String>,
+    pub(super) result: Option<String>,
+    pub(super) cursor_utf16: Option<usize>,
+}
+
+/// Native composition read errors that keep malformed input out of platform events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompositionReadError {
+    Imm32Failure,
+    AllocationFailed,
+    InvalidUtf16,
+}
+
+const MAX_COMPOSITION_BYTES: usize = 128 * 1024;
+
+/// Reads composition fields while the HWND's IMM context is held by RAII.
+pub(super) fn read_composition(
+    hwnd: HWND,
+    flags: u32,
+) -> Result<NativeCompositionUpdate, CompositionReadError> {
+    ImeContext::acquire(hwnd)
+        .ok_or(CompositionReadError::Imm32Failure)?
+        .read_composition(flags)
+}
+
+/// Returns the current client origin in physical virtual-desktop coordinates.
+pub(super) fn client_screen_origin(hwnd: HWND) -> Option<Point<DevicePx>> {
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: the live window and writable point belong to the current UI-thread callback.
+    (unsafe { ClientToScreen(hwnd, &mut origin) } != 0)
+        .then_some(Point::new(DevicePx(origin.x), DevicePx(origin.y)))
+}
+
+/// Decodes length-delimited IMM32 text without accepting unpaired UTF-16 surrogates.
+fn decode_imm_utf16(units: &[u16]) -> Result<String, CompositionReadError> {
+    let capacity = units
+        .len()
+        .checked_mul(3)
+        .filter(|bytes| *bytes <= MAX_COMPOSITION_BYTES)
+        .ok_or(CompositionReadError::AllocationFailed)?;
+    let mut text = String::new();
+    text.try_reserve_exact(capacity)
+        .map_err(|_| CompositionReadError::AllocationFailed)?;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        text.push(decoded.map_err(|_| CompositionReadError::InvalidUtf16)?);
+    }
+    Ok(text)
 }
 
 /// Acquires, cancels, and releases one native context on the owning UI thread.

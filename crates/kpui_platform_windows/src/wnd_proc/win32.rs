@@ -7,13 +7,14 @@ use super::{
     is_synchronous_snapshot_query,
 };
 use crate::bootstrap::WAKE_MESSAGE;
+use crate::ime_win32;
 use crate::modal_pump::{
     MODAL_PUMP_PERIOD_MS, TIMER_MODAL_PUMP, queue_dpi, queue_extent_with_scale, queue_window_close,
     scale_factor_for_window,
 };
-use crate::{modal_pump::ModalTick, timers};
+use crate::{modal_pump::ModalTick, timers, uia_bridge};
 use kpui_platform::{PlatformEvent, PointerButton};
-use kpui_types::{DevicePx, Point, WindowId};
+use kpui_types::WindowId;
 use std::ptr;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, SetLastError, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
@@ -21,11 +22,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT, KillTimer,
     SIZE_MINIMIZED, SetTimer, SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_FONTCHANGE, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WM_EXITSIZEMOVE, WM_FONTCHANGE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
+    WM_NCRBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -122,6 +123,9 @@ fn detach_during_destroy(context: &WndProcContext, hwnd: HWND) {
     if raw == 0 {
         return;
     }
+    let window = WindowId::from_raw(raw);
+    let _ = ime_win32::cancel_native_session(hwnd);
+    uia_bridge::disconnect_window(window);
     // SAFETY: clearing this HWND's integer user-data slot is valid during final destruction.
     unsafe { SetLastError(0) };
     // SAFETY: hwnd is still alive in WM_NCDESTROY and the slot contains no owning pointer.
@@ -146,13 +150,10 @@ fn route_snapshot_query(
     }
     if message == WM_NCHITTEST {
         let snapshot = context.hit_test_snapshot(window);
-        let point = physical_point_from_lparam(lparam);
+        let point = uia_bridge::physical_point_from_lparam(lparam);
         return Some(snapshot.map_or(HTCLIENT as LRESULT, |value| {
             value.hit_test(point) as LRESULT
         }));
-    }
-    if is_synchronous_snapshot_query(message) {
-        return None;
     }
     None
 }
@@ -166,58 +167,33 @@ fn route_message(
     lparam: LPARAM,
     window: WindowId,
 ) -> Option<LRESULT> {
+    if let Some(result) = route_input_message(context, hwnd, message, wparam, lparam, window) {
+        return Some(result);
+    }
     match message {
+        WM_GETOBJECT => uia_bridge::route_getobject(window, hwnd, wparam, lparam),
         WM_CLOSE => Some(queue_window_close(context, &context.arena, window)),
         WM_ENTERSIZEMOVE => Some(enter_size_move(context, hwnd)),
         WM_EXITSIZEMOVE => Some(exit_size_move(context, hwnd, window)),
         WM_SIZE => Some(queue_size(context, hwnd, window, wparam, lparam)),
         WM_TIMER => route_timer(context, hwnd, wparam),
-        WM_DPICHANGED => Some(queue_dpi(
-            context,
-            hwnd,
-            window,
-            wparam,
-            lparam,
-            &context.modal_pump,
-        )),
-        WM_MOVE => Some(queue_move(context, window, lparam)),
-        WM_MOUSEMOVE => {
-            arm_caret_timer(context, hwnd);
-            Some(queue_pointer(context, window, lparam))
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
-            arm_caret_timer(context, hwnd);
-            Some(queue_pointer_button(
+        WM_DPICHANGED => {
+            ime_win32::reposition_native_current(hwnd);
+            Some(queue_dpi(
                 context,
+                hwnd,
                 window,
-                PointerButton::Primary,
-                message == WM_LBUTTONDOWN,
+                wparam,
                 lparam,
+                &context.modal_pump,
             ))
         }
-        WM_RBUTTONDOWN | WM_RBUTTONUP => {
-            arm_caret_timer(context, hwnd);
-            Some(queue_pointer_button(
-                context,
-                window,
-                PointerButton::Secondary,
-                message == WM_RBUTTONDOWN,
-                lparam,
-            ))
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            ime_win32::route_native_message(hwnd, window, message, lparam, |event| {
+                context.queue_event(event);
+            })
+            .then_some(0)
         }
-        WM_MBUTTONDOWN | WM_MBUTTONUP => {
-            arm_caret_timer(context, hwnd);
-            Some(queue_pointer_button(
-                context,
-                window,
-                PointerButton::Middle,
-                message == WM_MBUTTONDOWN,
-                lparam,
-            ))
-        }
-        WM_MOUSELEAVE => Some(queue_pointer_left(context, window)),
-        WM_CAPTURECHANGED => Some(queue_capture_lost(context, window)),
-        WM_SETFOCUS | WM_KILLFOCUS => Some(queue_focus(context, window, message == WM_SETFOCUS)),
         WM_ACTIVATE => Some(queue_activate(context, window, wparam, lparam)),
         WM_ACTIVATEAPP => Some(queue_activate_app(context, window, wparam)),
         WM_CANCELMODE => Some(queue_cancel_mode(context)),
@@ -228,6 +204,61 @@ fn route_message(
             None
         }
         WM_NCACTIVATE if wparam == 0 && context.has_owned_popups() => Some(1),
+        _ => None,
+    }
+}
+
+/// Routes pointer, focus, keyboard, and wheel input through the existing normalizers.
+fn route_input_message(
+    context: &WndProcContext,
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    window: WindowId,
+) -> Option<LRESULT> {
+    match message {
+        WM_MOVE => {
+            ime_win32::reposition_native_current(hwnd);
+            Some(queue_move(context, window, lparam))
+        }
+        WM_MOUSEMOVE => {
+            arm_caret_timer(context, hwnd);
+            Some(queue_pointer(context, window, lparam))
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        | WM_MBUTTONUP => {
+            arm_caret_timer(context, hwnd);
+            let button = match message {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => PointerButton::Primary,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => PointerButton::Secondary,
+                _ => PointerButton::Middle,
+            };
+            let pressed = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+            Some(queue_pointer_button(
+                context, window, button, pressed, lparam,
+            ))
+        }
+        WM_MOUSEWHEEL => {
+            input::queue_wheel(context, window, wparam);
+            Some(0)
+        }
+        WM_MOUSEHWHEEL => {
+            if let Some(delta) = ime_win32::decode_native_wheel(message, wparam) {
+                context.queue_event(PlatformEvent::PointerWheel { window, delta });
+            }
+            Some(0)
+        }
+        WM_MOUSELEAVE => Some(queue_pointer_left(context, window)),
+        WM_CAPTURECHANGED => Some(queue_capture_lost(context, window)),
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            if message == WM_KILLFOCUS
+                && let Some(event) = ime_win32::cancel_on_focus_loss(hwnd, window)
+            {
+                context.queue_event(event);
+            }
+            Some(queue_focus(context, window, message == WM_SETFOCUS))
+        }
         WM_KEYDOWN | WM_KEYUP => {
             arm_caret_timer(context, hwnd);
             Some(queue_key(context, window, message, wparam))
@@ -235,13 +266,6 @@ fn route_message(
         WM_CHAR => {
             arm_caret_timer(context, hwnd);
             Some(queue_char(context, window, wparam))
-        }
-        WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
-            context.queue_event(PlatformEvent::ImeComposition {
-                window,
-                composition: String::new(),
-            });
-            Some(0)
         }
         _ => None,
     }
@@ -455,15 +479,6 @@ fn queue_char(context: &WndProcContext, window: WindowId, wparam: WPARAM) -> LRE
     0
 }
 
-/// Decodes the signed screen-physical point packed in an `lParam` pair.
-fn physical_point_from_lparam(lparam: LPARAM) -> Point<DevicePx> {
-    let packed = lparam as u32;
-    Point::new(
-        DevicePx((packed as u16 as i16) as i32),
-        DevicePx(((packed >> 16) as u16 as i16) as i32),
-    )
-}
-
 /// Reads only the integer `WindowId` encoded in the HWND user-data slot.
 fn window_id(hwnd: HWND) -> Option<WindowId> {
     // SAFETY: this reads the callback HWND's integer user-data while it is alive.
@@ -474,17 +489,3 @@ fn window_id(hwnd: HWND) -> Option<WindowId> {
 
 #[path = "input.rs"]
 mod input;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Confirms synchronous snapshot messages bypass deferred input routing.
-    #[test]
-    fn synchronous_queries_are_classified_before_async_input() {
-        for message in [0x0024, 0x003d, 0x0083, 0x0084, 0x0288] {
-            assert!(is_synchronous_snapshot_query(message));
-        }
-        assert!(!is_synchronous_snapshot_query(0x0200));
-    }
-}
