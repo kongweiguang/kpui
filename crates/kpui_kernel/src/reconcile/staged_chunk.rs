@@ -52,8 +52,19 @@ impl StagedChunk {
     }
 
     /// Returns mutable scope payload storage for kernel-internal buffer reuse.
+    #[cfg(test)]
     pub(crate) fn payloads_mut(&mut self) -> &mut ScopePayloadBank {
         &mut self.payloads
+    }
+
+    /// Exchanges payload banks while retaining both reusable allocations.
+    pub(crate) fn swap_payloads(&mut self, other: &mut ScopePayloadBank) {
+        core::mem::swap(&mut self.payloads, other);
+    }
+
+    /// Releases source locations after the candidate structure has been validated.
+    pub(crate) fn discard_sites(&mut self) {
+        self.sites = Vec::new();
     }
 
     /// Clears logical content while preserving every candidate buffer capacity.

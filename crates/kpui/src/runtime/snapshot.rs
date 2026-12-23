@@ -34,7 +34,8 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         let result = (|| {
             self.phases.begin_dispatch()?;
             self.phases.advance_to(kpui_kernel::Phase::Layout)?;
-            self.layout = super::frame::LayoutEngineState::default();
+            self.frame_pipeline = super::FramePipeline::default();
+            self.bindings.set_derived_valid(false);
             self.recompute_frame_plan()?;
             self.phases
                 .advance_to(kpui_kernel::Phase::PaintAndSemantics)?;

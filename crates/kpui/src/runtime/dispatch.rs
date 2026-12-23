@@ -2,7 +2,7 @@
 
 //! Typed reducer dispatch, action activation, and event-loop phase orchestration.
 
-use kpui_kernel::{Phase, TransactionOutcome};
+use kpui_kernel::{PendingTransaction, Phase, TransactionOutcome, TxBatch};
 use kpui_platform::{PlatformEvent, PointerButton};
 use kpui_types::{Point, Px, ScopeId};
 
@@ -10,7 +10,7 @@ use super::{AppRuntime, RuntimeError};
 use crate::{Application, host::RuntimeHost};
 
 impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
-    /// Dispatches one typed message and commits every affected application scope.
+    /// Dispatches one typed message through a prepared logical transaction and scope journal.
     pub fn dispatch_message(
         &mut self,
         message: A::Message,
@@ -18,21 +18,13 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         let result = (|| {
             self.phases.begin_dispatch()?;
             self.phases.advance_to(Phase::Reduce)?;
-            let outcome = self
+            let mut batch = TxBatch::new();
+            batch.push(self.domain, message);
+            let pending = self
                 .registry
-                .dispatch(self.domain, message)
+                .prepare_transaction(batch)
                 .map_err(RuntimeError::Reduce)?;
-            self.phases.advance_to(Phase::Commit)?;
-            self.phases.advance_to(Phase::Emit)?;
-            self.emit_all_scopes()?;
-            self.phases.advance_to(Phase::Layout)?;
-            self.recompute_frame_plan()?;
-            self.phases.advance_to(Phase::PaintAndSemantics)?;
-            self.host.present(&self.frame_plan)?;
-            self.phases.advance_to(Phase::Effects)?;
-            self.phases.advance_to(Phase::Idle)?;
-            self.frame_index = self.frame_index.saturating_add(1);
-            Ok(outcome)
+            self.commit_pending_transaction(pending)
         })();
         if result.is_err() {
             self.restore_idle_phase();
@@ -40,7 +32,7 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         result
     }
 
-    /// Dispatches the committed action attached to one slot after route and registry validation.
+    /// Dispatches a committed binding through the same cross-scope logical transaction.
     pub fn activate(
         &mut self,
         scope: ScopeId,
@@ -49,21 +41,11 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         let result = (|| {
             self.phases.begin_dispatch()?;
             self.phases.advance_to(Phase::Reduce)?;
-            let outcome = self
+            let pending = self
                 .registry
-                .dispatch_committed_slot(&self.kernel, scope, slot_index, 0)
+                .prepare_committed_slot(&self.kernel, scope, slot_index, 0)
                 .map_err(RuntimeError::Action)?;
-            self.phases.advance_to(Phase::Commit)?;
-            self.phases.advance_to(Phase::Emit)?;
-            self.emit_all_scopes()?;
-            self.phases.advance_to(Phase::Layout)?;
-            self.recompute_frame_plan()?;
-            self.phases.advance_to(Phase::PaintAndSemantics)?;
-            self.host.present(&self.frame_plan)?;
-            self.phases.advance_to(Phase::Effects)?;
-            self.phases.advance_to(Phase::Idle)?;
-            self.frame_index = self.frame_index.saturating_add(1);
-            Ok(outcome)
+            self.commit_pending_transaction(pending)
         })();
         if result.is_err() {
             self.restore_idle_phase();
@@ -71,17 +53,67 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         result
     }
 
-    /// Emits every mounted scope through one reusable writer and commits its action and signal bindings.
-    pub(super) fn emit_all_scopes(&mut self) -> Result<(), RuntimeError> {
-        for index in 0..self.scopes.len() {
-            let scope = self.scopes[index];
-            self.emit_scope(scope)?;
+    /// Publishes candidates, domain state, and effects in logical-to-presentation order.
+    fn commit_pending_transaction(
+        &mut self,
+        pending_transaction: PendingTransaction,
+    ) -> Result<TransactionOutcome, RuntimeError> {
+        let mut pending = Some(pending_transaction);
+        let previous_frame = self.frame_plan.clone();
+        let previous_metrics = self.metrics;
+        let mut derived_started = false;
+        let mut presented = false;
+        let result = (|| {
+            self.phases.advance_to(Phase::Commit)?;
+            self.phases.advance_to(Phase::Emit)?;
+            let Some(transaction) = pending.as_mut() else {
+                return Err(RuntimeError::InvalidBinding);
+            };
+            self.emit_all_scopes_with_journal(transaction.journal_mut())?;
+            let transaction = pending.take().ok_or(RuntimeError::InvalidBinding)?;
+            let outcome = self
+                .registry
+                .commit_transaction(transaction)
+                .map_err(RuntimeError::Reduce)?;
+            self.pending_effects.extend_from_slice(outcome.effects());
+            self.phases.advance_to(Phase::Layout)?;
+            derived_started = true;
+            self.recompute_frame_plan()?;
+            self.phases.advance_to(Phase::PaintAndSemantics)?;
+            self.host.present(&self.frame_plan)?;
+            presented = true;
+            self.phases.advance_to(Phase::Effects)?;
+            self.phases.advance_to(Phase::Idle)?;
+            self.frame_index = self.frame_index.saturating_add(1);
+            self.metrics.frame_index = self.frame_index;
+            let effects = core::mem::take(&mut self.pending_effects);
+            Ok(outcome.with_effects(effects))
+        })();
+        if let Some(transaction) = pending.take() {
+            self.registry.rollback_transaction(transaction);
         }
-        Ok(())
+        if result.is_err() {
+            if derived_started && !presented {
+                self.frame_plan = previous_frame;
+                self.metrics = previous_metrics;
+                self.bindings.set_derived_valid(false);
+            }
+            self.restore_idle_phase();
+        }
+        result
     }
 
-    /// Emits one scope transactionally and publishes its new reverse signal index only on success.
-    fn emit_scope(&mut self, scope: ScopeId) -> Result<(), RuntimeError> {
+    /// Emits all mounted scopes through one bounded journal and one candidate batch.
+    pub(super) fn emit_all_scopes(&mut self) -> Result<(), RuntimeError> {
+        if let [scope] = self.scopes.as_slice() {
+            return self.emit_scope_reusing(*scope);
+        }
+        let mut journal = kpui_kernel::TransactionJournal::new();
+        self.emit_all_scopes_with_journal(&mut journal)
+    }
+
+    /// Reuses the single-scope commit path without allocating a batch container.
+    fn emit_scope_reusing(&mut self, scope: ScopeId) -> Result<(), RuntimeError> {
         self.writer.clear_keep_capacity();
         let state = self
             .registry
@@ -92,15 +124,66 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         self.writer
             .finish_into(&mut self.candidate)
             .map_err(RuntimeError::Emit)?;
-        self.bindings.begin_scope_emit();
+        self.bindings.begin_batch_emit();
         for binding in self.candidate.payloads().props() {
             self.bindings.stage(scope, *binding);
         }
-        self.kernel
+        let result = self
+            .kernel
             .reconcile_reusing(scope, &mut self.candidate)
-            .map_err(RuntimeError::Reconcile)?;
-        self.bindings.commit_scope_emit(scope);
-        Ok(())
+            .map_err(RuntimeError::Reconcile);
+        if result.is_ok() {
+            self.bindings.commit_batch_emit(&self.scopes);
+        } else {
+            self.bindings.abort_batch_emit();
+        }
+        result.map(|_| ())
+    }
+
+    /// Stages every scope before publishing any committed chunk or reverse signal edge.
+    fn emit_all_scopes_with_journal(
+        &mut self,
+        journal: &mut kpui_kernel::TransactionJournal,
+    ) -> Result<(), RuntimeError> {
+        self.bindings.begin_batch_emit();
+        let mut candidates = Vec::with_capacity(self.scopes.len());
+        let result = (|| {
+            for scope in self.scopes.iter().copied() {
+                self.writer.clear_keep_capacity();
+                let state = self
+                    .registry
+                    .read_domain(self.domain)
+                    .map_err(RuntimeError::Reduce)?;
+                self.application
+                    .emit(state, &self.routes, scope, &mut self.writer);
+                self.writer
+                    .finish_into(&mut self.candidate)
+                    .map_err(RuntimeError::Emit)?;
+                for binding in self.candidate.payloads().props() {
+                    self.bindings.stage(scope, *binding);
+                }
+                candidates.push((
+                    scope,
+                    core::mem::replace(
+                        &mut self.candidate,
+                        kpui_kernel::StagedChunk::with_capacity(0, 0),
+                    ),
+                ));
+            }
+            self.kernel
+                .reconcile_batch_reusing_with_journal(&mut candidates, journal)
+                .map_err(RuntimeError::Reconcile)?;
+            self.bindings.commit_batch_emit(&self.scopes);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.bindings.abort_batch_emit();
+            self.candidate = kpui_kernel::StagedChunk::with_capacity(0, 0);
+        }
+        if let Some((_, reusable)) = candidates.pop() {
+            self.candidate = reusable;
+        }
+        result
     }
 
     /// Runs a native event loop until the host reports destruction of its top-level window.
@@ -133,33 +216,26 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         }
     }
 
-    /// Finds a committed action whose retained quad contains the primary pointer release.
+    /// Dispatches the topmost interactive node selected by the production block hit index.
     fn activate_at(&mut self, position: Point<Px>) -> Result<(), RuntimeError> {
-        let scale = self.host.scale_factor().value() as f32;
-        let x = position.x.0 * scale;
-        let y = position.y.0 * scale;
-        let mut quad_base = 0_usize;
-        for scope_index in 0..self.scopes.len() {
-            let scope = self.scopes[scope_index];
-            let Some(slots) = self.kernel.committed_scope_slots(scope) else {
-                continue;
-            };
-            for (slot_index, slot) in slots.iter().enumerate() {
-                let quad_index = quad_base.saturating_add(slot_index);
-                if slot.binding == kpui_kernel::Slot::NONE_INDEX
-                    || !self.frame_plan.quads().get(quad_index).is_some_and(|quad| {
-                        x >= quad.bounds[0]
-                            && y >= quad.bounds[1]
-                            && x < quad.bounds[0] + quad.bounds[2]
-                            && y < quad.bounds[1] + quad.bounds[3]
-                    })
-                {
-                    continue;
-                }
-                self.activate(scope, slot_index)?;
-                return Ok(());
-            }
-            quad_base = quad_base.saturating_add(slots.len());
+        let Some(node) = self
+            .frame_pipeline
+            .hit_test(position, self.host.scale_factor())
+        else {
+            return Ok(());
+        };
+        let Some(view) = self.kernel.node(node) else {
+            return Ok(());
+        };
+        let scope = view.scope();
+        let slot_index = usize::from(view.slot_index());
+        let has_action = self
+            .kernel
+            .committed_scope_slots(scope)
+            .and_then(|slots| slots.get(slot_index))
+            .is_some_and(|slot| slot.binding != kpui_kernel::Slot::NONE_INDEX);
+        if has_action {
+            self.activate(scope, slot_index)?;
         }
         Ok(())
     }

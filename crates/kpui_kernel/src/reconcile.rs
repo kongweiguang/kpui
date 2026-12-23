@@ -3,13 +3,14 @@
 //! Transactional scope reconciliation over persistent node identities and pooled slot chunks.
 
 mod mounts;
+mod node_view;
 pub(crate) mod sibling_map;
 mod transaction;
 mod transfer;
 pub use transfer::TransferRequest;
 
 use crate::driver::ComponentProps;
-use crate::node_arena::{ArenaExhausted, NodeArena, NodeMeta, ScopeArena, ScopeRecord};
+use crate::node_arena::{ArenaExhausted, NodeArena, ScopeArena, ScopeRecord};
 use crate::page_pool::SlotPagePool;
 use crate::payload::{EmitError, MountDescriptor};
 use crate::slot::{PropBinding, RegistryId, Slot};
@@ -44,6 +45,14 @@ pub enum ReconcileError {
     StaleMountRevision { expected: u64, current: u64 },
     /// The mount revision can no longer advance without wrapping.
     MountRevisionExhausted,
+    /// A batch supplied more than one candidate for the same scope.
+    DuplicateTransactionScope,
+    /// The bounded cross-scope transaction journal rejected a candidate before publication.
+    JournalBudgetExhausted {
+        used_bytes: usize,
+        requested_bytes: usize,
+        budget_bytes: usize,
+    },
     /// The request does not match one unique committed explicit mount.
     InvalidTransfer,
     /// A destination is occupied by a mount outside this atomic transfer batch.
@@ -169,15 +178,7 @@ impl Kernel {
             .scopes
             .allocate(ScopeRecord::empty(registry_id))
             .map_err(map_arena_error)?;
-        let root_meta = NodeMeta {
-            scope,
-            parent: NodeId::INVALID,
-            local_key: LocalNodeKey::default(),
-            slot_index: 0,
-            kind: crate::slot::SlotKind::Container,
-            mounted_scope: None,
-        };
-        let root = match self.nodes.allocate(root_meta) {
+        let root = match self.nodes.allocate(scope.index(), u16::MAX, u16::MAX) {
             Ok(root) => root,
             Err(_) => {
                 let _ = self.scopes.free(scope);
@@ -186,6 +187,7 @@ impl Kernel {
         };
         if let Some(record) = self.scopes.get_mut(scope) {
             record.scope_root = root;
+            record.live_locator_count = 1;
         }
         Ok(scope)
     }
@@ -225,7 +227,27 @@ impl Kernel {
         candidate: &mut StagedChunk,
         hooks: &mut impl ReconcileHooks,
     ) -> Result<crate::diff::CommitDelta, ReconcileError> {
-        transaction::commit_candidate_reusing(self, scope, candidate, hooks)
+        let mut journal = crate::transaction_journal::TransactionJournal::new();
+        transaction::commit_candidate_reusing(self, scope, candidate, hooks, &mut journal)
+    }
+
+    /// Reconciles multiple scope candidates under one bounded logical publication journal.
+    pub fn reconcile_batch_reusing_with_journal(
+        &mut self,
+        candidates: &mut [(ScopeId, StagedChunk)],
+        journal: &mut crate::transaction_journal::TransactionJournal,
+    ) -> Result<Vec<crate::diff::CommitDelta>, ReconcileError> {
+        transaction::commit_candidates_reusing(self, candidates, &mut NoopHooks, journal)
+    }
+
+    /// Reconciles multiple scope candidates with component lifecycle hooks in one journal.
+    pub fn reconcile_batch_reusing_with_hooks(
+        &mut self,
+        candidates: &mut [(ScopeId, StagedChunk)],
+        hooks: &mut impl ReconcileHooks,
+        journal: &mut crate::transaction_journal::TransactionJournal,
+    ) -> Result<Vec<crate::diff::CommitDelta>, ReconcileError> {
+        transaction::commit_candidates_reusing(self, candidates, hooks, journal)
     }
 
     /// Atomically transfers a mounted scope to a new parent node while preserving its identity.
@@ -265,24 +287,37 @@ impl Kernel {
         scope: ScopeId,
         hooks: &mut impl ReconcileHooks,
     ) -> Result<(), ReconcileError> {
-        let record = self.scopes.free(scope).ok_or(ReconcileError::StaleScope)?;
-        if let Some(slots) = self.slot_pool.get(record.active) {
-            for (index, node) in record.node_map.as_slice().iter().copied().enumerate() {
-                if let Some(slot) = slots.get(index) {
-                    hooks.on_unmount(scope, node, *slot);
-                }
-                let _ = self.nodes.free(node);
-            }
+        let record = self.scopes.get(scope).ok_or(ReconcileError::StaleScope)?;
+        let expected_locators = record.node_map.as_slice().len().saturating_add(1);
+        if record.live_locator_count != expected_locators {
+            return Err(ReconcileError::InvalidSlotTopology);
         }
-        let _ = self.nodes.free(record.scope_root);
+        let root = record.scope_root;
+        let active = record.active;
+        let ids = record.node_map.as_slice();
+        let slots = self
+            .slot_pool
+            .get(active)
+            .ok_or(ReconcileError::InvalidSlotTopology)?;
+        if ids.len() != slots.len()
+            || ids.iter().any(|node| self.nodes.get(*node).is_none())
+            || self.nodes.get(root).is_none()
+        {
+            return Err(ReconcileError::InvalidSlotTopology);
+        }
+        for (index, node) in ids.iter().copied().enumerate() {
+            if let Some(slot) = slots.get(index) {
+                hooks.on_unmount(scope, node, *slot);
+            }
+            let _ = self.nodes.free(node);
+        }
+        let _ = self.nodes.free(root);
+        if let Some(record) = self.scopes.get_mut(scope) {
+            record.live_locator_count = 0;
+        }
+        let record = self.scopes.free(scope).ok_or(ReconcileError::StaleScope)?;
         let _ = self.slot_pool.free(record.active);
         Ok(())
-    }
-
-    /// Returns persistent metadata for a currently live node.
-    #[must_use]
-    pub fn node(&self, id: NodeId) -> Option<&NodeMeta> {
-        self.nodes.get(id)
     }
 
     /// Returns the current committed scope record for a live handle.
@@ -409,7 +444,7 @@ impl Kernel {
     /// Checks whether a node handle resolves to a live arena entry.
     #[must_use]
     pub fn is_node_alive(&self, id: NodeId) -> bool {
-        self.nodes.get(id).is_some()
+        self.nodes.get(id).is_some() && self.node(id).is_some()
     }
 
     /// Checks whether a scope handle resolves to a live arena entry.

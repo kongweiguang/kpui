@@ -3,7 +3,6 @@
 //! Atomic mounted-scope transfer with revision checks and mount declaration updates.
 
 use super::{Kernel, ReconcileError};
-use crate::node_arena::NodeMeta;
 use crate::payload::MountDescriptor;
 use crate::slot::{Slot, SlotFlags};
 use kpui_types::{LocalNodeKey, NodeId, ScopeId};
@@ -64,15 +63,13 @@ impl TransferRequest {
 struct TransferCandidate {
     next_revision: u64,
     mounts: HashMap<ScopeId, Vec<MountDescriptor>>,
-    nodes: HashMap<NodeId, NodeMeta>,
     roots: Vec<ScopeRootCandidate>,
 }
 
-/// Child-scope root metadata updated together with its parent mount.
+/// Child-scope parent link updated together with mount declarations.
 struct ScopeRootCandidate {
     child: ScopeId,
-    root_id: NodeId,
-    metadata: NodeMeta,
+    parent: NodeId,
 }
 
 /// Applies a transfer batch as one candidate update to mount declarations and parent links.
@@ -84,7 +81,7 @@ pub(super) fn transfer_mounted_scopes(
         return Ok(());
     }
     let candidate = prepare_transfer(kernel, requests)?;
-    publish_transfer(kernel, requests, candidate);
+    publish_transfer(kernel, candidate);
     Ok(())
 }
 
@@ -96,11 +93,10 @@ fn prepare_transfer(
     let next_revision = next_mount_revision(kernel, requests)?;
     validate_requests(kernel, requests)?;
     let mounts = build_mount_candidates(kernel, requests)?;
-    let (nodes, roots) = build_node_candidates(kernel, requests)?;
+    let roots = build_root_candidates(kernel, requests)?;
     Ok(TransferCandidate {
         next_revision,
         mounts,
-        nodes,
         roots,
     })
 }
@@ -137,16 +133,14 @@ fn validate_requests(kernel: &Kernel, requests: &[TransferRequest]) -> Result<()
             return Err(ReconcileError::InvalidTransfer);
         }
         let source = kernel
-            .nodes
-            .get(request.expected_source)
+            .node(request.expected_source)
             .ok_or(ReconcileError::InvalidTransfer)?;
         if source.mounted_scope() != Some(request.child) {
             return Err(ReconcileError::InvalidTransfer);
         }
         validate_explicit_mount(kernel, request.expected_source, request.child)?;
         let target = kernel
-            .nodes
-            .get(request.destination)
+            .node(request.destination)
             .ok_or(ReconcileError::InvalidTransfer)?;
         if request.destination != request.expected_source {
             validate_mount_target(kernel, request.destination, target)?;
@@ -172,8 +166,7 @@ fn build_mount_candidates(
             continue;
         }
         let source = kernel
-            .nodes
-            .get(request.expected_source)
+            .node(request.expected_source)
             .ok_or(ReconcileError::InvalidTransfer)?;
         let mounts = candidates
             .entry(source.scope())
@@ -192,8 +185,7 @@ fn build_mount_candidates(
             continue;
         }
         let target = kernel
-            .nodes
-            .get(request.destination)
+            .node(request.destination)
             .ok_or(ReconcileError::InvalidTransfer)?;
         let target_slot = descriptor_slot(kernel, request.destination)?;
         let mounts = candidates
@@ -230,76 +222,34 @@ fn validate_mount_candidates(
     Ok(())
 }
 
-/// Builds persistent host-node and child-root metadata candidates for all requests.
-fn build_node_candidates(
+/// Builds child-scope parent-link candidates for all changed requests.
+fn build_root_candidates(
     kernel: &Kernel,
     requests: &[TransferRequest],
-) -> Result<(HashMap<NodeId, NodeMeta>, Vec<ScopeRootCandidate>), ReconcileError> {
-    let mut nodes = HashMap::<NodeId, NodeMeta>::new();
+) -> Result<Vec<ScopeRootCandidate>, ReconcileError> {
     let mut roots = Vec::with_capacity(requests.len());
     for request in requests {
         if request.expected_source == request.destination {
             continue;
         }
-        let source = kernel
-            .nodes
-            .get(request.expected_source)
-            .ok_or(ReconcileError::InvalidTransfer)?;
-        let mut cleared = source.clone();
-        cleared.mounted_scope = None;
-        nodes.insert(request.expected_source, cleared);
-    }
-    for request in requests {
-        if request.expected_source == request.destination {
-            continue;
-        }
-        let target = kernel
-            .nodes
-            .get(request.destination)
-            .ok_or(ReconcileError::InvalidTransfer)?;
-        let mut mounted = target.clone();
-        mounted.mounted_scope = Some(request.child);
-        nodes.insert(request.destination, mounted);
-    }
-    for request in requests {
-        if request.expected_source == request.destination {
-            continue;
-        }
-        let record = kernel
+        kernel
             .scopes
             .get(request.child)
             .ok_or(ReconcileError::StaleScope)?;
-        let mut root = kernel
-            .nodes
-            .get(record.scope_root)
-            .cloned()
-            .ok_or(ReconcileError::StaleScope)?;
-        root.parent = request.destination;
         roots.push(ScopeRootCandidate {
             child: request.child,
-            root_id: record.scope_root,
-            metadata: root,
+            parent: request.destination,
         });
     }
-    Ok((nodes, roots))
+    Ok(roots)
 }
 
-/// Publishes the fully checked node, scope-parent, mount declaration, and revision candidates.
-fn publish_transfer(
-    kernel: &mut Kernel,
-    requests: &[TransferRequest],
-    candidate: TransferCandidate,
-) {
-    for (node, metadata) in candidate.nodes {
-        let _ = kernel.nodes.update(node, metadata);
-    }
+/// Publishes validated parent links, mount declaration overlays, and the next mount revision.
+fn publish_transfer(kernel: &mut Kernel, candidate: TransferCandidate) {
     for root in candidate.roots {
-        let _ = kernel.nodes.update(root.root_id, root.metadata);
         if let Some(record) = kernel.scopes.get_mut(root.child) {
-            record.parent_mount = requests
-                .iter()
-                .find(|request| request.child == root.child)
-                .map_or(NodeId::INVALID, |request| request.destination);
+            record.parent_mount = root.parent;
+            record.mount_key = LocalNodeKey::default();
         }
     }
     for (scope, mounts) in candidate.mounts {
@@ -329,10 +279,7 @@ fn validate_explicit_mount(
     node: NodeId,
     child: ScopeId,
 ) -> Result<(), ReconcileError> {
-    let meta = kernel
-        .nodes
-        .get(node)
-        .ok_or(ReconcileError::InvalidTransfer)?;
+    let meta = kernel.node(node).ok_or(ReconcileError::InvalidTransfer)?;
     let slot = descriptor_slot(kernel, node)?;
     let has_explicit = kernel.committed_mounts(meta.scope()).is_some_and(|mounts| {
         mounts.into_iter().any(|mount| {
@@ -358,7 +305,7 @@ fn validate_explicit_mount(
 fn validate_mount_target(
     kernel: &Kernel,
     node: NodeId,
-    meta: &NodeMeta,
+    meta: crate::node_arena::NodeView<'_>,
 ) -> Result<(), ReconcileError> {
     let record = kernel
         .scopes
@@ -382,10 +329,7 @@ fn validate_mount_target(
 
 /// Uses a sentinel slot index for a scope root, which is not stored in its active chunk.
 fn descriptor_slot(kernel: &Kernel, node: NodeId) -> Result<u32, ReconcileError> {
-    let meta = kernel
-        .nodes
-        .get(node)
-        .ok_or(ReconcileError::InvalidTransfer)?;
+    let meta = kernel.node(node).ok_or(ReconcileError::InvalidTransfer)?;
     let record = kernel
         .scopes
         .get(meta.scope())
@@ -420,8 +364,7 @@ fn reject_ancestor_cycle(
             return Ok(());
         }
         let parent = kernel
-            .nodes
-            .get(record.parent_mount)
+            .node(record.parent_mount)
             .ok_or(ReconcileError::InvalidSlotTopology)?;
         parent_scope = parent.scope();
     }
@@ -437,8 +380,7 @@ pub(super) fn transfer_scope(
 ) -> Result<(), ReconcileError> {
     let scope_record = kernel.scopes.get(scope).ok_or(ReconcileError::StaleScope)?;
     let parent_meta = kernel
-        .nodes
-        .get(new_parent)
+        .node(new_parent)
         .ok_or(ReconcileError::InvalidSlotTopology)?;
     if !local_key.is_defined() {
         return Err(ReconcileError::InvalidSlotTopology);
@@ -446,10 +388,13 @@ pub(super) fn transfer_scope(
     reject_ancestor_cycle(kernel, scope, parent_meta.scope())?;
     let scope_root = scope_record.scope_root;
     let existing_parent = scope_record.parent_mount;
-    for (node, meta) in kernel.nodes.iter() {
+    for (node, _) in kernel.nodes.iter() {
         if node == scope_root {
             continue;
         }
+        let Some(meta) = kernel.node(node) else {
+            return Err(ReconcileError::InvalidSlotTopology);
+        };
         if meta.parent() == new_parent && meta.local_key() == local_key {
             return Err(ReconcileError::DuplicateMount);
         }
@@ -461,27 +406,12 @@ pub(super) fn transfer_scope(
         .mount_revision
         .checked_add(1)
         .ok_or(ReconcileError::MountRevisionExhausted)?;
-    let root_meta = kernel
-        .nodes
-        .get(scope_root)
-        .cloned()
-        .ok_or(ReconcileError::StaleScope)?;
-    let moved_meta = NodeMeta {
-        scope,
-        parent: new_parent,
-        local_key,
-        slot_index: root_meta.slot_index(),
-        kind: root_meta.kind(),
-        mounted_scope: root_meta.mounted_scope(),
-    };
-    if !kernel.nodes.update(scope_root, moved_meta) {
-        return Err(ReconcileError::StaleScope);
-    }
     let record = kernel
         .scopes
         .get_mut(scope)
         .ok_or(ReconcileError::StaleScope)?;
     record.parent_mount = new_parent;
+    record.mount_key = local_key;
     kernel.mount_revision = next_revision;
     Ok(())
 }

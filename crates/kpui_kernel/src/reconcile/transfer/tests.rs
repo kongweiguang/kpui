@@ -79,9 +79,14 @@ fn transfer_accepts_a_target_slot_created_in_the_same_emission_turn() {
 
     kernel.transfer_mounted_scope(transfer).unwrap();
 
-    assert_eq!(kernel.node(source).and_then(NodeMeta::mounted_scope), None);
     assert_eq!(
-        kernel.node(destination).and_then(NodeMeta::mounted_scope),
+        kernel.node(source).and_then(|view| view.mounted_scope()),
+        None
+    );
+    assert_eq!(
+        kernel
+            .node(destination)
+            .and_then(|view| view.mounted_scope()),
         Some(child)
     );
     assert_eq!(kernel.parent_mount(child), Some(destination));
@@ -109,11 +114,11 @@ fn two_panel_swap_commits_both_declarations_and_parent_links_atomically() {
     assert_eq!(kernel.parent_mount(first), Some(hosts[1]));
     assert_eq!(kernel.parent_mount(second), Some(hosts[0]));
     assert_eq!(
-        kernel.node(hosts[0]).and_then(NodeMeta::mounted_scope),
+        kernel.node(hosts[0]).and_then(|view| view.mounted_scope()),
         Some(second)
     );
     assert_eq!(
-        kernel.node(hosts[1]).and_then(NodeMeta::mounted_scope),
+        kernel.node(hosts[1]).and_then(|view| view.mounted_scope()),
         Some(first)
     );
     let mounts = kernel.committed_mounts(host).unwrap();
@@ -137,8 +142,10 @@ fn stale_mount_revision_is_rejected_without_any_state_change() {
     let source_mounts = kernel.committed_mounts(source_scope).unwrap();
     let destination_mounts = kernel.committed_mounts(destination_scope).unwrap();
     let child_parent = kernel.parent_mount(child);
-    let source_child = kernel.node(source).and_then(NodeMeta::mounted_scope);
-    let destination_child = kernel.node(destination).and_then(NodeMeta::mounted_scope);
+    let source_child = kernel.node(source).and_then(|view| view.mounted_scope());
+    let destination_child = kernel
+        .node(destination)
+        .and_then(|view| view.mounted_scope());
 
     assert_eq!(
         kernel.transfer_mounted_scope(stale),
@@ -158,11 +165,13 @@ fn stale_mount_revision_is_rejected_without_any_state_change() {
     );
     assert_eq!(kernel.parent_mount(child), child_parent);
     assert_eq!(
-        kernel.node(source).and_then(NodeMeta::mounted_scope),
+        kernel.node(source).and_then(|view| view.mounted_scope()),
         source_child
     );
     assert_eq!(
-        kernel.node(destination).and_then(NodeMeta::mounted_scope),
+        kernel
+            .node(destination)
+            .and_then(|view| view.mounted_scope()),
         destination_child
     );
 }

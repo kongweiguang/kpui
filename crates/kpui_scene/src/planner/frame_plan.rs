@@ -5,6 +5,7 @@
 use crate::damage::DamageRect;
 use crate::gpu_abi::{DrawSegment, GlyphInstance, QuadInstance, SpriteInstance};
 use crate::ops::{DrawStream, LayerId, RenderOp};
+use crate::planner::targets::{PresentationTargetId, PrimitiveSpan};
 use crate::planner::types::ClipRecord as ExecutableClipRecord;
 use crate::retained::{RetainedGlyph, RetainedSprite, TransformRecord};
 use kpui_types::{ClipId, Color, DevicePx, Revision, Size, TransformId};
@@ -27,6 +28,8 @@ pub struct FramePlan {
     draw_streams: Vec<DrawStream>,
     segments: Vec<DrawSegment>,
     damage: Vec<DamageRect>,
+    presentation_targets: Vec<PresentationTargetId>,
+    primitive_spans: Vec<PrimitiveSpan>,
     revision: Revision,
 }
 
@@ -50,6 +53,8 @@ impl FramePlan {
             draw_streams: Vec::new(),
             segments: Vec::new(),
             damage: Vec::new(),
+            presentation_targets: Vec::new(),
+            primitive_spans: Vec::new(),
             revision,
         }
     }
@@ -149,6 +154,18 @@ impl FramePlan {
     #[must_use]
     pub fn with_damage(mut self, damage: Vec<DamageRect>) -> Self {
         self.damage = damage;
+        self
+    }
+
+    /// Attaches stable node targets and their final typed stream spans.
+    #[must_use]
+    pub fn with_presentation_targets(
+        mut self,
+        targets: Vec<PresentationTargetId>,
+        spans: Vec<PrimitiveSpan>,
+    ) -> Self {
+        self.presentation_targets = targets;
+        self.primitive_spans = spans;
         self
     }
 
@@ -283,6 +300,18 @@ impl FramePlan {
     #[must_use]
     pub fn draw_segments(&self) -> &[DrawSegment] {
         &self.segments
+    }
+
+    /// Returns presentation targets for the current frame scene generation.
+    #[must_use]
+    pub fn presentation_targets(&self) -> &[PresentationTargetId] {
+        &self.presentation_targets
+    }
+
+    /// Returns final typed stream spans referenced by presentation targets.
+    #[must_use]
+    pub fn primitive_spans(&self) -> &[PrimitiveSpan] {
+        &self.primitive_spans
     }
 
     /// Returns the disjoint damage rectangle slice.

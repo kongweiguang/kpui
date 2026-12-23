@@ -2,13 +2,13 @@
 
 //! Independent layout, interaction, IME, and scene planning assertions.
 
-use kpui_kernel::{Kernel, ReduceError, Registry, SlotWriter, Tx, ValueState};
+use kpui_kernel::{Kernel, PropBinding, ReduceError, Registry, SlotWriter, Tx, ValueState};
 use kpui_scene::RenderOp;
 use kpui_style::{
     ColorVal, DisplayMode, LayoutStyle, PaintOverride, PaintStyle, Palette, Sizing, StyleEntry,
     StyleTable, VariantSet,
 };
-use kpui_types::{Color, NodeId, NodeKey, Px, RowKey, ScaleFactor, Size, StateMask};
+use kpui_types::{Color, NodeId, NodeKey, Px, Revision, RowKey, ScaleFactor, Size, StateMask};
 
 use crate::runtime::{CommittedFrameInput, FramePipeline, InteractionProjection};
 
@@ -213,8 +213,8 @@ fn committed_projection_builds_geometry_hit_ime_and_both_frame_plans() {
             .iter()
             .any(|op| matches!(op, RenderOp::Composite(_)))
     );
-    assert_eq!(snapshot.painter_plan().quads().len(), 4);
-    assert_eq!(snapshot.frame_plan().quads().len(), 4);
+    assert_eq!(snapshot.painter_plan().quads().len(), 3);
+    assert_eq!(snapshot.frame_plan().quads().len(), 3);
 }
 
 /// Confirms focused, hovered, and active identities select their declared state variants.
@@ -249,7 +249,7 @@ fn interaction_projection_resolves_focused_hovered_and_active_masks() {
         .with_tile_columns(1);
         let mut pipeline = FramePipeline::default();
         let snapshot = pipeline.project_snapshot(&input).unwrap();
-        assert_eq!(snapshot.painter_plan().quads()[3].bg_color_a, expected.0);
+        assert_eq!(snapshot.painter_plan().quads()[2].bg_color_a, expected.0);
     }
 }
 
@@ -277,6 +277,55 @@ fn cold_and_warm_frame_pipeline_projections_are_identical() {
     assert_eq!(
         cold_snapshot.hit_test(kpui_types::Point::new(Px(5.0), Px(5.0))),
         Some(fixture.back)
+    );
+}
+
+/// Confirms an externally supplied revision reaches both frame and stable presentation targets.
+#[test]
+fn supplied_frame_revision_updates_scene_and_presentation_target_generation() {
+    let mut registry = Registry::new();
+    let signal = registry.signal().unwrap();
+    let mut kernel = Kernel::new();
+    let scope = kernel
+        .create_scope_for_registry(Some(registry.registry_id()))
+        .unwrap();
+    let mut writer = SlotWriter::for_registry(registry.registry_id());
+    writer.begin_container(
+        NodeKey::from_str("revision/target"),
+        kpui_types::StyleId::DEFAULT,
+    );
+    writer.bind_prop(PropBinding::new(
+        signal,
+        0,
+        crate::runtime::presentation::PROP_COLOR,
+        0,
+    ));
+    writer.end();
+    kernel.reconcile(scope, writer.finish().unwrap()).unwrap();
+
+    let scopes = [scope];
+    let signals = [(signal, 0.25)];
+    let styles = StyleTable::new();
+    let palette = Palette::dark_default();
+    let revision = Revision(17);
+    let input = CommittedFrameInput::new(
+        &kernel,
+        &scopes,
+        &styles,
+        &palette,
+        Size::new(Px(320.0), Px(200.0)),
+        ScaleFactor::STANDARD_1X,
+    )
+    .with_signals(&signals)
+    .with_frame_revision(revision);
+    let mut pipeline = FramePipeline::default();
+    let snapshot = pipeline.project_snapshot(&input).unwrap();
+
+    assert_eq!(snapshot.frame_plan().revision(), revision);
+    assert_eq!(snapshot.presentation_targets().len(), 1);
+    assert_eq!(
+        snapshot.presentation_targets()[0].scene_generation(),
+        revision.get()
     );
 }
 
@@ -360,7 +409,6 @@ fn non_unit_dpi_scales_logical_constraints_once_and_preserves_empty_bounds() {
             .1;
         assert_eq!(empty_rect.size.width.0, 0, "scale={scale}");
         assert_eq!(empty_rect.size.height.0, 0, "scale={scale}");
-        assert_eq!(snapshot.painter_plan().quads()[2].bounds[2], 0.0);
-        assert_eq!(snapshot.painter_plan().quads()[2].bounds[3], 0.0);
+        assert!(snapshot.frame_plan().quads().is_empty());
     }
 }

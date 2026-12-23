@@ -7,12 +7,14 @@ mod scene;
 
 use kpui_kernel::Kernel;
 use kpui_layout::LayoutBox;
-use kpui_scene::{FramePlan, SceneBarrier, SceneItem, SceneStore};
+use kpui_scene::{
+    FramePlan, HitIndex, PresentationTargetId, PrimitiveSpan, SceneBarrier, SceneItem, SceneStore,
+};
 use kpui_style::{Palette, StyleTable};
 use kpui_text::TextBackend;
 use kpui_types::{
-    DevicePx, ImeTargetSnapshot, NodeId, Point, Px, Rect, ScaleFactor, ScopeId, SignalId, Size,
-    StateMask,
+    DevicePx, ImeTargetSnapshot, NodeId, Point, Px, Rect, Revision, ScaleFactor, ScopeId, SignalId,
+    Size, StateMask,
 };
 
 use super::RuntimeError;
@@ -154,10 +156,11 @@ pub struct CommittedFrameInput<'a> {
     signals: &'a [(SignalId, f32)],
     interaction: InteractionProjection,
     tile_columns: usize,
+    frame_revision: Option<Revision>,
 }
 
 impl<'a> CommittedFrameInput<'a> {
-    /// Creates a committed input using the default 25-column scope tile grid.
+    /// Creates a committed input using the production full-viewport scope projection.
     #[must_use]
     pub fn new(
         kernel: &'a Kernel,
@@ -177,7 +180,8 @@ impl<'a> CommittedFrameInput<'a> {
             text_backend: None,
             signals: &[],
             interaction: InteractionProjection::default(),
-            tile_columns: 25,
+            tile_columns: 0,
+            frame_revision: None,
         }
     }
 
@@ -202,10 +206,17 @@ impl<'a> CommittedFrameInput<'a> {
         self
     }
 
-    /// Sets the number of scope columns in the fixed ten-row projection grid.
+    /// Sets an opt-in fixed scope grid for stress and compatibility fixtures.
     #[must_use]
     pub const fn with_tile_columns(mut self, columns: usize) -> Self {
         self.tile_columns = columns;
+        self
+    }
+
+    /// Sets the monotonic frame revision supplied by a production runtime.
+    #[must_use]
+    pub const fn with_frame_revision(mut self, revision: Revision) -> Self {
+        self.frame_revision = Some(revision);
         self
     }
 
@@ -268,6 +279,12 @@ impl<'a> CommittedFrameInput<'a> {
     pub const fn tile_columns(&self) -> usize {
         self.tile_columns
     }
+
+    /// Returns an optional externally sequenced frame revision.
+    #[must_use]
+    pub const fn frame_revision(&self) -> Option<Revision> {
+        self.frame_revision
+    }
 }
 
 /// Owned immutable geometry, interaction, and render plans from one committed input.
@@ -276,7 +293,10 @@ impl<'a> CommittedFrameInput<'a> {
 pub struct DerivedFrameSnapshot {
     layout_boxes: Vec<(NodeId, LayoutBox)>,
     snapped_bounds: Vec<(NodeId, Rect<DevicePx>)>,
-    hit_regions: Vec<HitRegion>,
+    hit_bounds: Vec<Rect<DevicePx>>,
+    hit_index: HitIndex,
+    presentation_targets: Vec<PresentationTargetId>,
+    primitive_spans: Vec<PrimitiveSpan>,
     ime_target: Option<ImeTargetSnapshot>,
     painter_plan: FramePlan,
     frame_plan: FramePlan,
@@ -299,19 +319,30 @@ impl DerivedFrameSnapshot {
     /// Returns the topmost visible interactive node containing a logical viewport point.
     #[must_use]
     pub fn hit_test(&self, point: Point<Px>) -> Option<NodeId> {
-        let x = f64::from(point.x.0) * self.scale_factor.value();
-        let y = f64::from(point.y.0) * self.scale_factor.value();
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        self.hit_regions.iter().rev().find_map(|region| {
-            let x0 = f64::from(region.bounds.origin.x.0);
-            let y0 = f64::from(region.bounds.origin.y.0);
-            let x1 = x0 + f64::from(region.bounds.size.width.0);
-            let y1 = y0 + f64::from(region.bounds.size.height.0);
-            (region.is_visible && region.is_interactive && x >= x0 && y >= y0 && x < x1 && y < y1)
-                .then_some(region.node_id)
-        })
+        let x = self
+            .scale_factor
+            .snap_edge(f64::from(point.x.0) * self.scale_factor.value())
+            .ok()?
+            .0;
+        let y = self
+            .scale_factor
+            .snap_edge(f64::from(point.y.0) * self.scale_factor.value())
+            .ok()?
+            .0;
+        self.hit_index
+            .hit_test(Point::new(DevicePx(x), DevicePx(y)), &self.hit_bounds)
+    }
+
+    /// Returns stable target identities owned by this derived scene generation.
+    #[must_use]
+    pub fn presentation_targets(&self) -> &[PresentationTargetId] {
+        &self.presentation_targets
+    }
+
+    /// Returns typed primitive spans addressed by the target table.
+    #[must_use]
+    pub fn primitive_spans(&self) -> &[PrimitiveSpan] {
+        &self.primitive_spans
     }
 
     /// Returns the projected input method target for the focused node, when a session exists.
@@ -343,38 +374,93 @@ pub struct FramePipeline {
     scene_items: Vec<SceneItem>,
     barriers: Vec<SceneBarrier>,
     binding_scratch: Vec<BindingEntry>,
+    target_scratch: Vec<PresentationTargetId>,
+    span_scratch: Vec<PrimitiveSpan>,
     slot_scratch: Vec<ProjectedSlot>,
-    projected_slots: Vec<ProjectedSlot>,
-    scope_ranges: Vec<ScopeProjectionRange>,
+    #[cfg(feature = "inspect")]
+    inspect_bounds: Vec<(NodeId, Rect<DevicePx>)>,
     clip_scratch: Vec<Rect<DevicePx>>,
     painter_ops: Vec<kpui_scene::RenderOp>,
     layer_opacities: Vec<(kpui_scene::LayerId, f32)>,
+    current_hit_bounds: Vec<Rect<DevicePx>>,
+    current_hit_index: HitIndex,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ScopeProjectionRange {
-    scope: ScopeId,
-    scope_index: usize,
-    first_quad: usize,
-    slot_start: usize,
-    slot_count: usize,
-}
-
-/// One projected hit target; clipped geometry is kept independent from painter batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct HitRegion {
     pub(super) node_id: NodeId,
     pub(super) bounds: Rect<DevicePx>,
     pub(super) is_visible: bool,
-    pub(super) is_interactive: bool,
 }
 
 impl FramePipeline {
-    /// Projects committed scopes through shared layout, state resolution, signals, and scene planning.
+    /// Returns current bounds for one persistent node from the sparse projected scene.
+    #[cfg(feature = "inspect")]
+    pub(super) fn node_bounds(&self, node: NodeId) -> Option<Rect<DevicePx>> {
+        self.inspect_bounds
+            .iter()
+            .find(|(owner, _)| *owner == node)
+            .map(|(_, bounds)| *bounds)
+    }
+
+    /// Finds the topmost interactive owner using current projected clipped geometry.
+    pub(super) fn hit_test(&self, point: Point<Px>, scale: ScaleFactor) -> Option<NodeId> {
+        let x = scale
+            .snap_edge(f64::from(point.x.0) * scale.value())
+            .ok()?
+            .0;
+        let y = scale
+            .snap_edge(f64::from(point.y.0) * scale.value())
+            .ok()?
+            .0;
+        self.current_hit_index.hit_test(
+            Point::new(DevicePx(x), DevicePx(y)),
+            &self.current_hit_bounds,
+        )
+    }
+
+    /// Returns immutable base bounds captured before current signal values are applied.
+    pub(super) fn presentation_base_bounds(
+        &self,
+        scope: ScopeId,
+        owner: NodeId,
+        signal: SignalId,
+    ) -> Option<[f32; 4]> {
+        self.binding_scratch
+            .iter()
+            .find(|entry| {
+                entry.scope == scope
+                    && entry.binding.signal == signal
+                    && entry.target.is_some_and(|target| target.owner() == owner)
+            })
+            .map(|entry| entry.base_bounds)
+    }
+
+    /// Returns current scene targets whose owner IDs survive sibling reorder.
+    #[must_use]
+    pub fn presentation_targets(&self) -> &[PresentationTargetId] {
+        &self.target_scratch
+    }
+
+    /// Returns the current typed primitive span table.
+    #[must_use]
+    pub fn primitive_spans(&self) -> &[PrimitiveSpan] {
+        &self.span_scratch
+    }
+
+    /// Projects committed scopes into owned geometry, interaction, IME, and render snapshots.
     pub fn project_snapshot(
         &mut self,
         input: &CommittedFrameInput<'_>,
     ) -> Result<DerivedFrameSnapshot, RuntimeError> {
         project::project_snapshot(self, input)
+    }
+
+    /// Projects a frame plan without retaining snapshot-only geometry or painter operations.
+    pub(super) fn project_frame_plan(
+        &mut self,
+        input: &CommittedFrameInput<'_>,
+    ) -> Result<FramePlan, RuntimeError> {
+        project::project_frame_plan(self, input)
     }
 }

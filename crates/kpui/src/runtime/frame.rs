@@ -3,31 +3,31 @@
 //! Checked per-scope layout execution and retained frame-plan construction.
 
 use kpui_scene::{DamageRect, FramePlan, PrimitiveRange, QuadInstance, RenderOp};
-use kpui_style::ThemeTokenId;
 use kpui_types::{Color, DevicePx, DirtyFlags, Px, Revision, Size};
 
 use super::{AppRuntime, FrameMetrics, RuntimeError};
 use crate::{Application, host::RuntimeHost};
 
-#[derive(Debug, Default)]
-pub(super) struct LayoutEngineState {
-    engine: kpui_layout::LayoutEngine,
-}
-
-/// Emits all scopes and completes the checked scheduler path for one regular frame.
+/// Emits all scopes and keeps the previously presented frame if derived publication or present fails.
 pub(super) fn rebuild_frame<A: Application, H: RuntimeHost>(
     runtime: &mut AppRuntime<A, H>,
 ) -> Result<&FramePlan, RuntimeError> {
+    let previous_frame = runtime.frame_plan.clone();
+    let previous_metrics = runtime.metrics;
+    let mut derived_started = false;
+    let mut presented = false;
     let result = (|| {
         runtime.phases.begin_dispatch()?;
         runtime.phases.advance_to(kpui_kernel::Phase::Emit)?;
         runtime.emit_all_scopes()?;
         runtime.phases.advance_to(kpui_kernel::Phase::Layout)?;
+        derived_started = true;
         runtime.recompute_frame_plan()?;
         runtime
             .phases
             .advance_to(kpui_kernel::Phase::PaintAndSemantics)?;
         runtime.host.present(&runtime.frame_plan)?;
+        presented = true;
         runtime.phases.advance_to(kpui_kernel::Phase::Effects)?;
         runtime.phases.advance_to(kpui_kernel::Phase::Idle)?;
         runtime.frame_index = runtime.frame_index.saturating_add(1);
@@ -35,60 +35,41 @@ pub(super) fn rebuild_frame<A: Application, H: RuntimeHost>(
         Ok(())
     })();
     if result.is_err() {
+        if derived_started && !presented {
+            runtime.frame_plan = previous_frame;
+            runtime.metrics = previous_metrics;
+            runtime.bindings.set_derived_valid(false);
+        }
         runtime.restore_idle_phase();
     }
     result.map(|()| &runtime.frame_plan)
 }
 
 impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
-    /// Rebuilds shared per-scope layout and reapplies committed signal values to base quads.
+    /// Rebuilds the sparse production scene from committed kernel state and checked node targets.
     pub(super) fn recompute_frame_plan(&mut self) -> Result<(), RuntimeError> {
-        let viewport = self.host.viewport();
-        let scale = self.host.scale_factor();
-        let text_backend = self.host.text_backend();
-        let interaction = super::InteractionProjection::default();
-        let projection = super::projection::ProjectionContext {
-            kernel: &self.kernel,
-            styles: &self.styles,
-            palette: &self.palette,
-            viewport,
-            scale,
-            text_backend,
-            interaction: &interaction,
-        };
-        let mut quads = Vec::with_capacity(self.kernel.live_slot_count());
-        let columns = if self.scopes.len() <= 1 { 1 } else { 25 };
-        for scope_index in 0..self.scopes.len() {
-            let scope = self.scopes[scope_index];
-            let tile = super::projection::tile_geometry(viewport, scale, scope_index, columns)?;
-            let first_quad = quads.len();
-            super::projection::append_scope_projection(
-                &mut self.layout.engine,
-                scope,
-                &projection,
-                tile,
-                &mut quads,
-                None,
-            )?;
-            bind_scope_quads(&mut self.bindings, scope, first_quad, &quads);
-        }
-        let clear_color = self
-            .palette
-            .get(ThemeTokenId::BACKGROUND)
-            .unwrap_or(Color::BLACK);
-        let mut frame_plan = make_frame_plan(
-            quads,
-            viewport,
-            scale,
-            clear_color,
-            self.frame_plan.revision().next(),
-        )?;
-        super::presentation::apply_runtime_signals_to_plan(
-            &mut frame_plan,
-            &self.bindings,
-            &self.signals,
-            super::presentation::SignalApplyMode::Rebuild,
-            None,
+        let signals = self.signals.snapshot();
+        let revision = self.frame_plan.revision().next();
+        let input = super::CommittedFrameInput::new(
+            &self.kernel,
+            &self.scopes,
+            &self.styles,
+            &self.palette,
+            self.host.viewport(),
+            self.host.scale_factor(),
+        )
+        .with_text_backend(self.host.text_backend())
+        .with_signals(&signals)
+        .with_tile_columns(self.scope_grid_columns)
+        .with_frame_revision(revision);
+        let frame_plan = self.frame_pipeline.project_frame_plan(&input)?;
+        self.bindings.rebind(
+            &self.kernel,
+            self.frame_pipeline.presentation_targets(),
+            self.frame_pipeline.primitive_spans(),
+            &self.frame_pipeline,
+            &frame_plan,
+            frame_plan.revision().get(),
         )?;
         self.frame_plan = frame_plan;
         self.metrics = FrameMetrics {
@@ -102,23 +83,7 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
                 | DirtyFlags::DAMAGE,
             frame_index: self.frame_index,
         };
-        self.bindings.set_derived_valid(true);
         Ok(())
-    }
-}
-
-/// Maps one scope's signal edges to newly appended quads and records immutable base geometry.
-fn bind_scope_quads(
-    bindings: &mut super::BindingIndex,
-    scope: kpui_types::ScopeId,
-    first_quad: usize,
-    quads: &[QuadInstance],
-) {
-    for entry in bindings.entries_mut_for_scope(scope) {
-        entry.quad_index = first_quad.saturating_add(entry.binding.target_slot as usize);
-        if let Some(quad) = quads.get(entry.quad_index) {
-            entry.base_bounds = quad.bounds;
-        }
     }
 }
 

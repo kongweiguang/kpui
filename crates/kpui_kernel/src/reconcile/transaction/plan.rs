@@ -32,7 +32,7 @@ pub(super) struct PlanInput<'a> {
 #[derive(Debug)]
 pub(super) struct NodePlan {
     pub(super) nodes: Vec<NodeId>,
-    pub(super) metas: Vec<NodeMeta>,
+    pub(super) parent_slots: Vec<u16>,
     pub(super) inserted: Vec<NodeId>,
     pub(super) removed: Vec<NodeId>,
     pub(super) reordered: Vec<NodeId>,
@@ -272,9 +272,13 @@ impl<'a> PlanBuilder<'a> {
             props,
         } = allocation;
         let meta = make_meta(self.input.scope, parent, local_key, slot_index, kind, mount)?;
+        let parent_slot = u16::try_from(parent.index())
+            .ok()
+            .filter(|index| *index != u16::MAX)
+            .ok_or(ReconcileError::InvalidSlotTopology)?;
         let node = kernel
             .nodes
-            .allocate(meta)
+            .allocate(self.input.scope.index(), meta.slot_index(), parent_slot)
             .map_err(|_| ReconcileError::NodeArenaExhausted)?;
         self.inserted.push(node);
         if kind == SlotKind::Component || mount.is_some() {
@@ -295,8 +299,8 @@ impl<'a> PlanBuilder<'a> {
                 self.removed.push(old);
             }
         }
-        let metas = match build_metas(kernel, &self.input, &self.nodes, &self.mounts) {
-            Ok(metas) => metas,
+        let parent_slots = match build_parent_slots(kernel, &self.input, &self.nodes) {
+            Ok(parent_slots) => parent_slots,
             Err(error) => {
                 return Err(PlanFailure {
                     error,
@@ -306,7 +310,7 @@ impl<'a> PlanBuilder<'a> {
         };
         Ok(NodePlan {
             nodes: self.nodes,
-            metas,
+            parent_slots,
             inserted: self.inserted,
             removed: self.removed,
             reordered: self.reordered,
@@ -326,8 +330,8 @@ fn collect_old_groups(
     let mut groups: HashMap<NodeId, Vec<OldNode>> = HashMap::new();
     for (index, id) in input.old_ids.iter().copied().enumerate() {
         let meta = kernel
-            .nodes
-            .get(id)
+            .node(id)
+            .map(|view| view.to_meta())
             .ok_or(ReconcileError::InvalidSlotTopology)?;
         let slot = *input
             .old_slots
@@ -436,38 +440,39 @@ fn compatible(
     old.component_id == new_component_id && old.component_props.is_some() && has_new_props
 }
 
-/// Builds new metadata while keeping each node's persistent parent identity.
-fn build_metas(
+/// Stores compact physical parent indices aligned with candidate slots.
+fn build_parent_slots(
     kernel: &Kernel,
     input: &PlanInput<'_>,
     nodes: &[NodeId],
-    mounts: &HashMap<usize, MountDescriptor>,
-) -> Result<Vec<NodeMeta>, ReconcileError> {
-    let mut metas = Vec::with_capacity(input.slots.len());
-    for (index, slot) in input.slots.iter().copied().enumerate() {
-        let parent = match input.layout.parent_slots[index] {
-            Some(parent_slot) => *nodes
-                .get(parent_slot)
-                .ok_or(ReconcileError::InvalidSlotTopology)?,
-            None => {
-                kernel
-                    .scopes
-                    .get(input.scope)
-                    .ok_or(ReconcileError::StaleScope)?
-                    .scope_root
-            }
+) -> Result<Vec<u16>, ReconcileError> {
+    let root = kernel
+        .scopes
+        .get(input.scope)
+        .ok_or(ReconcileError::StaleScope)?
+        .scope_root;
+    let mut parent_slots = Vec::with_capacity(input.slots.len());
+    for (index, _) in input.slots.iter().enumerate() {
+        let parent_slot = match input
+            .layout
+            .parent_slots
+            .get(index)
+            .ok_or(ReconcileError::InvalidSlotTopology)?
+        {
+            Some(parent_index) => nodes
+                .get(*parent_index)
+                .ok_or(ReconcileError::InvalidSlotTopology)?
+                .index(),
+            None => root.index(),
         };
-        let kind = SlotKind::from_raw(slot.kind).ok_or(ReconcileError::InvalidSlotTopology)?;
-        metas.push(make_meta(
-            input.scope,
-            parent,
-            local_key(slot),
-            index,
-            kind,
-            mounts.get(&index).copied(),
-        )?);
+        let parent_slot =
+            u16::try_from(parent_slot).map_err(|_| ReconcileError::InvalidSlotTopology)?;
+        if parent_slot == u16::MAX {
+            return Err(ReconcileError::InvalidSlotTopology);
+        }
+        parent_slots.push(parent_slot);
     }
-    Ok(metas)
+    Ok(parent_slots)
 }
 
 /// Creates node metadata after checking the compact local slot index.

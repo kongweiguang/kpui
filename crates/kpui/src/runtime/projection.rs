@@ -2,6 +2,8 @@
 
 //! Shared committed-scope layout and compact quad projection used by both runtime paths.
 
+mod hit;
+
 use kpui_kernel::{Kernel, Slot, SlotFlags, SlotKind};
 use kpui_layout::{Constraints, LayoutEngine, LayoutNode, LayoutResult, LayoutTree};
 use kpui_style::{DisplayMode, Palette, StyleTable};
@@ -28,6 +30,7 @@ pub(super) struct ProjectedSlot {
     pub(super) parent_index: Option<usize>,
     pub(super) first_child: u32,
     pub(super) next_sibling: u32,
+    pub(super) quad_index: Option<usize>,
     pub(super) is_visible: bool,
     pub(super) is_interactive: bool,
     pub(super) is_scroll: bool,
@@ -49,9 +52,8 @@ pub(super) struct ProjectionContext<'a> {
 
 /// Optional collection targets keep the app runtime's hot path free of oracle-only arrays.
 pub(super) struct ProjectionCapture<'a> {
-    pub(super) layout_boxes: &'a mut Vec<(NodeId, kpui_layout::LayoutBox)>,
-    pub(super) snapped_bounds: &'a mut Vec<(NodeId, Rect<DevicePx>)>,
-    pub(super) hit_regions: &'a mut Vec<super::pipeline::HitRegion>,
+    pub(super) layout_boxes: Option<&'a mut Vec<(NodeId, kpui_layout::LayoutBox)>>,
+    pub(super) snapped_bounds: Option<&'a mut Vec<(NodeId, Rect<DevicePx>)>>,
     pub(super) slot_scratch: &'a mut Vec<ProjectedSlot>,
     pub(super) clip_scratch: &'a mut Vec<Rect<DevicePx>>,
 }
@@ -71,16 +73,20 @@ pub(super) fn tile_geometry(
     scope_index: usize,
     columns: usize,
 ) -> Result<TileGeometry, RuntimeError> {
-    if columns == 0 {
-        return Err(RuntimeError::InvalidBinding);
-    }
-    let column = scope_index % columns;
-    let row = scope_index / columns;
-    let rows = if columns == 1 { 1.0 } else { 10.0 };
-    let left = f64::from(viewport.width.0) * column as f64 / columns as f64;
-    let right = f64::from(viewport.width.0) * (column + 1) as f64 / columns as f64;
-    let top = f64::from(viewport.height.0) * row as f64 / rows;
-    let bottom = f64::from(viewport.height.0) * (row + 1) as f64 / rows;
+    let (column, row, column_count, row_count) = if columns == 0 {
+        (0, 0, 1, 1)
+    } else {
+        (
+            scope_index % columns,
+            scope_index / columns,
+            columns,
+            if columns == 1 { 1 } else { 10 },
+        )
+    };
+    let left = f64::from(viewport.width.0) * column as f64 / column_count as f64;
+    let right = f64::from(viewport.width.0) * (column + 1) as f64 / column_count as f64;
+    let top = f64::from(viewport.height.0) * row as f64 / row_count as f64;
+    let bottom = f64::from(viewport.height.0) * (row + 1) as f64 / row_count as f64;
     let x0 = snap_edge(scale, left)?;
     let x1 = snap_edge(scale, right)?;
     let y0 = snap_edge(scale, top)?;
@@ -102,7 +108,7 @@ pub(super) fn append_scope_projection(
     context: &ProjectionContext<'_>,
     tile: TileGeometry,
     quads: &mut Vec<kpui_scene::QuadInstance>,
-    mut capture: Option<&mut ProjectionCapture<'_>>,
+    capture: &mut ProjectionCapture<'_>,
 ) -> Result<(), RuntimeError> {
     let slots = context
         .kernel
@@ -116,21 +122,9 @@ pub(super) fn append_scope_projection(
     let layout = engine
         .layout(&tree, constraints, context.scale, context.text_backend)
         .map_err(RuntimeError::Layout)?;
-    if let Some(output) = capture.as_deref_mut() {
-        populate_projected_slots(context, scope, slots, output)?;
-    }
-    append_layout_result(
-        context,
-        scope,
-        slots,
-        &layout,
-        tile,
-        quads,
-        capture.as_deref_mut(),
-    )?;
-    if let Some(output) = capture {
-        populate_hit_regions(output, context.viewport, context.scale, tile)?;
-    }
+    populate_projected_slots(context, scope, slots, capture)?;
+    append_layout_result(context, scope, slots, &layout, tile, quads, capture)?;
+    hit::populate_hit_regions(capture, context.viewport, context.scale, tile)?;
     Ok(())
 }
 
@@ -208,9 +202,8 @@ fn append_layout_result(
     layout: &LayoutResult,
     tile: TileGeometry,
     quads: &mut Vec<kpui_scene::QuadInstance>,
-    capture: Option<&mut ProjectionCapture<'_>>,
+    capture: &mut ProjectionCapture<'_>,
 ) -> Result<(), RuntimeError> {
-    let mut capture = capture;
     for slot_index in 0..layout.physical_bounds().len().saturating_sub(1) {
         let layout_index = slot_index.saturating_add(1);
         let bounds = *layout
@@ -231,24 +224,41 @@ fn append_layout_result(
             )
             .map_err(RuntimeError::Style)?;
         let snapped = translate_bounds(bounds, tile);
-        let style_color = if SlotKind::from_raw(slot.kind) == Some(SlotKind::Text) {
+        let is_text = SlotKind::from_raw(slot.kind) == Some(SlotKind::Text);
+        let style_color = if is_text {
             resolved.foreground()
         } else {
             resolved.background()
         };
-        quads.push(project_quad(snapped, style_color));
-        if let Some(output) = capture.as_deref_mut() {
-            let projected = output
-                .slot_scratch
-                .get_mut(slot_index)
-                .ok_or(RuntimeError::InvalidBinding)?;
-            projected.bounds = snapped;
+        let has_dynamic_binding = has_dynamic_binding(context.kernel, scope, slot_index);
+        let visible_ink = !is_text && resolved.opacity() > 0.0 && style_color.alpha() > 0;
+        let quad_index = if visible_ink || has_dynamic_binding {
+            let color = if resolved.opacity() > 0.0 && !is_text {
+                style_color
+            } else {
+                Color::TRANSPARENT
+            };
+            let index = quads.len();
+            quads.push(project_quad(snapped, color));
+            Some(index)
+        } else {
+            None
+        };
+        let projected = capture
+            .slot_scratch
+            .get_mut(slot_index)
+            .ok_or(RuntimeError::InvalidBinding)?;
+        projected.bounds = snapped;
+        projected.quad_index = quad_index;
+        if let Some(layout_boxes) = capture.layout_boxes.as_deref_mut() {
             let layout_box = *layout
                 .boxes()
                 .get(layout_index)
                 .ok_or(RuntimeError::InvalidBinding)?;
-            output.layout_boxes.push((node_id, layout_box));
-            output.snapped_bounds.push((node_id, snapped));
+            layout_boxes.push((node_id, layout_box));
+        }
+        if let Some(snapped_bounds) = capture.snapped_bounds.as_deref_mut() {
+            snapped_bounds.push((node_id, snapped));
         }
     }
     Ok(())
@@ -294,7 +304,9 @@ fn populate_projected_slots(
             parent_index,
             first_child: slot.first_child,
             next_sibling: slot.next_sibling,
-            is_visible: resolved.opacity() > 0.0 && slot.flags & SlotFlags::OVERSCAN == 0,
+            quad_index: None,
+            is_visible: resolved.opacity() > 0.0
+                || has_dynamic_binding(context.kernel, scope, slot_index),
             is_interactive: slot.binding != Slot::NONE_INDEX
                 || slot.flags & SlotFlags::FOCUSABLE != 0,
             is_scroll: resolved.layout().display() == DisplayMode::Scroll,
@@ -304,6 +316,17 @@ fn populate_projected_slots(
         });
     }
     Ok(())
+}
+
+/// Reports whether one committed slot owns a dormant or active presentation signal target.
+fn has_dynamic_binding(kernel: &Kernel, scope: kpui_types::ScopeId, slot_index: usize) -> bool {
+    kernel
+        .committed_scope_prop_bindings(scope)
+        .is_some_and(|bindings| {
+            bindings
+                .iter()
+                .any(|binding| binding.target_slot as usize == slot_index)
+        })
 }
 
 /// Resolves a committed node's parent slot index and rejects malformed preorder links.
@@ -361,47 +384,6 @@ fn translate_bounds(bounds: Rect<DevicePx>, tile: TileGeometry) -> Rect<DevicePx
         ),
         size: bounds.size,
     }
-}
-
-/// Computes visible, clipped hit regions while preserving each slot's declaration identity.
-fn populate_hit_regions(
-    output: &mut ProjectionCapture<'_>,
-    viewport: Size<Px>,
-    scale: ScaleFactor,
-    tile: TileGeometry,
-) -> Result<(), RuntimeError> {
-    let viewport_rect = physical_viewport(viewport, scale)?;
-    let tile_rect = Rect {
-        origin: Point::new(DevicePx(tile.origin_x), DevicePx(tile.origin_y)),
-        size: Size::new(DevicePx(tile.width), DevicePx(tile.height)),
-    };
-    let base_clip = intersect_rect(viewport_rect, tile_rect);
-    output.clip_scratch.clear();
-    for index in 0..output.slot_scratch.len() {
-        let parent = output.slot_scratch[index].parent_index;
-        let inherited_clip =
-            parent.map_or(base_clip, |parent_index| output.clip_scratch[parent_index]);
-        let inherited_visible =
-            parent.is_none_or(|parent_index| output.slot_scratch[parent_index].is_visible);
-        let mut clip = inherited_clip;
-        if let Some(parent_index) =
-            parent.filter(|parent_index| output.slot_scratch[*parent_index].is_scroll)
-        {
-            clip = intersect_rect(clip, output.slot_scratch[parent_index].bounds);
-        }
-        let slot = &mut output.slot_scratch[index];
-        slot.is_visible &= inherited_visible && !is_empty(clip);
-        slot.clip_bounds = clip;
-        slot.clipped_bounds = intersect_rect(slot.bounds, clip);
-        output.clip_scratch.push(clip);
-        output.hit_regions.push(super::pipeline::HitRegion {
-            node_id: slot.node_id,
-            bounds: slot.clipped_bounds,
-            is_visible: slot.is_visible && !is_empty(slot.clipped_bounds),
-            is_interactive: slot.is_interactive,
-        });
-    }
-    Ok(())
 }
 
 /// Snaps the full logical viewport to its shared physical extent.

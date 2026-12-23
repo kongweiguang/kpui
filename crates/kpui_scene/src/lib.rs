@@ -31,10 +31,11 @@ pub use ops::{
 };
 pub use planner::ClipRecord as ExecutableClipRecord;
 pub use planner::{
-    BatchKey, BatchPlan, BatchPrimitive, Bounds, BoundsHit, BoundsTree, CommitDelta, FramePlan,
-    GLYPH_FLAG_CLEARTYPE, InkChange, PlannedBatch, SceneBarrier, SceneDelta, SceneError,
-    SceneInput, SceneItem, ScenePrimitive, SceneStore, barrier_free_regions, plan_batches,
-    plan_batches_reference,
+    BatchKey, BatchPlan, BatchPrimitive, Bounds, BoundsHit, BoundsTree, CommitDelta, DamageKind,
+    FramePlan, GLYPH_FLAG_CLEARTYPE, HIT_BLOCK_CAPACITY, HitBlock, HitEntry, HitIndex, InkChange,
+    PaintRole, PlannedBatch, PresentationTargetId, PrimitiveSpan, SceneBarrier, SceneDelta,
+    SceneError, SceneInput, SceneItem, ScenePrimitive, SceneStore, barrier_free_regions,
+    plan_batches, plan_batches_reference,
 };
 pub use retained::{
     BlendMode, ClipRecord, ClipTable, OpaqueCore, RetainedGlyph, RetainedQuad, RetainedSprite,

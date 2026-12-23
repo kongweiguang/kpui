@@ -100,7 +100,12 @@ impl ChunkDiff {
     /// Reports exact identity across slots and all payload categories.
     #[must_use]
     pub const fn is_identical(self) -> bool {
-        !self.slots_changed && !self.payload_changed && !self.component_props_changed
+        !self.slots_changed
+            && !self.payload_changed
+            && !self.mounts_changed
+            && !self.bindings_changed
+            && !self.resources_changed
+            && !self.component_props_changed
     }
 }
 

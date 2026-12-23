@@ -6,7 +6,7 @@ mod components;
 mod transaction;
 
 pub use components::ComponentCommit;
-pub use transaction::{TransactionOutcome, TxBatch};
+pub use transaction::{PendingTransaction, TransactionOutcome, TxBatch};
 
 use crate::context::ReduceError;
 use crate::driver::{

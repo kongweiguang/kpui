@@ -19,8 +19,6 @@ use crate::quantiles::{Quantiles, nearest_rank_quantiles};
 
 const SCOPE_COUNT: usize = 250;
 const SLOTS_PER_SCOPE: usize = 40;
-// Temporary pre-PD-02 regression guard; PD-02 must tighten back to STRUCTURAL_HEAP_BUDGET_BYTES (1,572,864 B).
-const PRE_PD02_STRUCTURAL_CEILING_BYTES: usize = 2_359_296;
 const TOTAL_SLOTS: usize = SCOPE_COUNT * SLOTS_PER_SCOPE;
 const ROOT_KEY: NodeKey = NodeKey::from_str("stress_10k/root");
 
@@ -124,8 +122,9 @@ fn prepare_fixture(allocator: &CountingAlloc) -> Result<StressFixture, ScenarioE
     let scale = ScaleFactor::new(1.25)
         .map_err(|error| internal_error(format!("invalid stress scale factor: {error:?}")))?;
     let host = HeadlessHost::new(viewport).with_scale_factor(scale);
-    let mut runtime =
-        AppRuntime::new(StressApp, host).map_err(|error| internal_error(error.to_string()))?;
+    let mut runtime = AppRuntime::new(StressApp, host)
+        .map_err(|error| internal_error(error.to_string()))?
+        .with_scope_grid(25);
     for _ in 0..SCOPE_COUNT {
         runtime
             .create_scope()
@@ -220,9 +219,6 @@ fn report_window(measured: MeasuredWindow) -> Result<ScenarioReport, ScenarioErr
     }
     verify_latency(quantiles)?;
     let buckets = heap_buckets(&measured)?;
-    let over_target = buckets
-        .structural_bytes
-        .saturating_sub(STRUCTURAL_HEAP_BUDGET_BYTES);
     Ok(ScenarioReport {
         name: "stress_10k_240hz".to_owned(),
         iterations: SAMPLE_COUNT,
@@ -235,11 +231,11 @@ fn report_window(measured: MeasuredWindow) -> Result<ScenarioReport, ScenarioErr
         committed_pool_bytes: Some(buckets.committed_pool_bytes),
         text_heap_bytes: Some(buckets.text_bytes as u64),
         peak_live_bytes: Some(buckets.total_live_peak_bytes as u64),
-        measurement_notes: Some(format!(
-            "Structural bytes are the CountingAlloc live heap after subtracting measured shaped-text bytes; this fixture has no text slots, so text is zero by verified slot inventory. Scratch is peak live heap above final live heap. The slot pool is separately reported from committed regular pages and oversize block capacities. Temporary pre-PD-02 structural over-target debt: {over_target} B; PD-02 must return to the authoritative 1,572,864 B target."
-        )),
+        measurement_notes: Some(
+            "Structural bytes use CountingAlloc live bytes after subtracting verified shaped-text bytes. This layout-only fixture contains no text slots, so text bytes are zero by slot inventory. Scratch is the observed peak live heap above final live heap; committed slot-pool page capacity is reported separately.".to_owned(),
+        ),
         percentiles_us: Some(quantiles),
-        measurement_boundary: "10,000 committed kpui::AppRuntime slots in 250 scopes; 8 observed 64 KiB slot pages; 60 warmup frames; 1,000 AppRuntime::tick_signal mutations of retained FramePlan quads; no text slots or text shaping".to_owned(),
+        measurement_boundary: "10,000 committed AppRuntime slots in 250 benchmark scopes using the opt-in 25-column grid; 8 observed 64 KiB slot pages; 60 warmup frames; 1,000 allocation-free signal updates through the production SceneStore".to_owned(),
     })
 }
 
@@ -269,18 +265,24 @@ fn heap_buckets(measured: &MeasuredWindow) -> Result<HeapBuckets, ScenarioError>
             "stress heap accounting mismatch: structural={structural_bytes}B text={text_bytes}B scratch={scratch_bytes}B peak={total_live_peak_bytes}B"
         )));
     }
-    verify_budget("stress_10k_total_heap", accounted, MAX_10K_NODE_HEAP_BYTES)?;
+    if accounted > MAX_10K_NODE_HEAP_BYTES {
+        return Err(internal_error(format!(
+            "budget violation [stress_10k_total_heap]: measured {accounted}B exceeds cap {}B (structural={structural_bytes}B text={text_bytes}B scratch={scratch_bytes}B committed_pool={}B final_live={final_live_bytes}B peak_live={total_live_peak_bytes}B)",
+            MAX_10K_NODE_HEAP_BYTES, measured.committed_pool_bytes
+        )));
+    }
     verify_budget(
-        "stress_10k_structural_heap_pre_pd02",
+        "stress_10k_structural_heap",
         structural_bytes,
-        PRE_PD02_STRUCTURAL_CEILING_BYTES,
+        STRUCTURAL_HEAP_BUDGET_BYTES,
     )?;
     verify_budget("stress_10k_text_cache", text_bytes, TEXT_CACHE_BUDGET_BYTES)?;
-    verify_budget(
-        "stress_10k_scratch_heap",
-        scratch_bytes,
-        SCRATCH_BUDGET_BYTES,
-    )?;
+    if scratch_bytes > SCRATCH_BUDGET_BYTES {
+        return Err(internal_error(format!(
+            "budget violation [stress_10k_scratch_heap]: measured {scratch_bytes}B exceeds cap {}B (structural={structural_bytes}B text={text_bytes}B scratch={scratch_bytes}B committed_pool={}B final_live={final_live_bytes}B peak_live={total_live_peak_bytes}B)",
+            SCRATCH_BUDGET_BYTES, measured.committed_pool_bytes
+        )));
+    }
     Ok(HeapBuckets {
         structural_bytes,
         text_bytes,

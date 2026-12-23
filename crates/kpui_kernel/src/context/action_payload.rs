@@ -169,6 +169,8 @@ pub enum ReduceError {
     ForeignRegistry,
     /// Target `DomainHandle` does not exist or its generation has expired.
     StaleDomain,
+    /// The bounded logical transaction journal exhausted its quota before publication.
+    JournalBudgetExhausted,
     /// Internal type-erased storage does not match the handle type.
     TypeMismatch,
 }
@@ -180,6 +182,7 @@ impl fmt::Display for ReduceError {
             Self::InvariantViolation(msg) => write!(f, "domain invariant violation: {msg}"),
             Self::ForeignRegistry => write!(f, "domain handle belongs to a foreign registry"),
             Self::StaleDomain => write!(f, "domain handle is stale or unregistered"),
+            Self::JournalBudgetExhausted => write!(f, "transaction journal budget exhausted"),
             Self::TypeMismatch => write!(f, "domain state or message type mismatch"),
         }
     }

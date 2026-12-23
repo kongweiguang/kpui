@@ -253,7 +253,6 @@ mod enabled {
         let scale = runtime.host().scale_factor().value() as f32;
         let projection = SnapshotProjection { runtime, scale };
         let mut nodes = Vec::with_capacity(runtime.frame_metrics().slots);
-        let mut quad_index = 0_usize;
         for scope in runtime.kernel().committed_scopes() {
             let Some(slots) = runtime.kernel().committed_scope_slots(scope) else {
                 continue;
@@ -263,8 +262,7 @@ mod enabled {
                 else {
                     continue;
                 };
-                projection.append(scope, slot_index, slot, node_id, quad_index, &mut nodes);
-                quad_index = quad_index.saturating_add(1);
+                projection.append(scope, slot_index, slot, node_id, &mut nodes);
             }
         }
         let metrics = runtime.frame_metrics();
@@ -295,7 +293,6 @@ mod enabled {
             slot_index: usize,
             slot: &Slot,
             node_id: NodeId,
-            quad_index: usize,
             nodes: &mut Vec<SemanticNode>,
         ) {
             let runtime = self.runtime;
@@ -309,11 +306,7 @@ mod enabled {
                 .map(str::to_owned);
             let is_secret_demo = text.as_deref() == Some("secret_demo_token");
             let role = semantic_role(slot, is_secret_demo);
-            let bounds = runtime
-                .frame_plan()
-                .quads()
-                .get(quad_index)
-                .map_or([0.0; 4], |quad| quad.bounds);
+            let bounds = runtime.projected_node_bounds(node_id).unwrap_or([0.0; 4]);
             let rect = Rect::from_xywh(
                 bounds[0] / self.scale,
                 bounds[1] / self.scale,

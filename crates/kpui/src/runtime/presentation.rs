@@ -2,8 +2,10 @@
 
 //! Runtime-owned signal values and reverse presentation-property indexes.
 
-use kpui_kernel::{Phase, PropBinding, RegisterError, Registry};
-use kpui_scene::{DamageRect, FramePlan};
+use kpui_kernel::{Kernel, Phase, PropBinding, RegisterError, Registry};
+use kpui_scene::{
+    DamageRect, FramePlan, PaintRole, PresentationTargetId, PrimitiveKind, PrimitiveSpan,
+};
 use kpui_types::{DirtyFlags, ScopeId, SignalId};
 use std::time::Instant;
 
@@ -42,6 +44,14 @@ impl SignalValues {
         Ok(id)
     }
 
+    /// Copies live signal values into the immutable snapshot consumed by scene projection.
+    pub(crate) fn snapshot(&self) -> Vec<(SignalId, f32)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.id, entry.value))
+            .collect()
+    }
+
     /// Replaces a live signal value and reports whether presentation data changed.
     fn set(&mut self, id: SignalId, value: f32) -> bool {
         let Some(signal) = self.entries.iter_mut().find(|signal| signal.id == id) else {
@@ -67,7 +77,8 @@ impl SignalValues {
 pub(super) struct BindingEntry {
     pub(super) scope: ScopeId,
     pub(super) binding: PropBinding,
-    pub(super) quad_index: usize,
+    pub(super) target: Option<PresentationTargetId>,
+    pub(super) span: Option<PrimitiveSpan>,
     pub(super) base_bounds: [f32; 4],
 }
 
@@ -77,38 +88,78 @@ pub(super) struct BindingIndex {
     entries: Vec<BindingEntry>,
     staging: Vec<BindingEntry>,
     derived_valid: bool,
+    scene_generation: u64,
 }
 
 impl BindingIndex {
-    /// Clears the temporary range used by one scope emit.
-    pub(super) fn begin_scope_emit(&mut self) {
+    /// Starts staging reverse bindings for an atomic multi-scope emit.
+    pub(super) fn begin_batch_emit(&mut self) {
         self.staging.clear();
     }
 
-    /// Stages a property record until its containing scope commit succeeds.
+    /// Discards all candidate reverse bindings after one scope rejects the batch.
+    pub(super) fn abort_batch_emit(&mut self) {
+        self.staging.clear();
+    }
+
+    /// Replaces reverse edges for every scope in one successful logical publication.
+    pub(super) fn commit_batch_emit(&mut self, scopes: &[ScopeId]) {
+        self.entries.retain(|entry| !scopes.contains(&entry.scope));
+        self.entries.append(&mut self.staging);
+    }
+
+    /// Rebinds signal edges through stable owners into the current typed scene spans.
+    /// Stages a property record until the full scope batch commits.
     pub(super) fn stage(&mut self, scope: ScopeId, binding: PropBinding) {
         self.staging.push(BindingEntry {
             scope,
             binding,
-            quad_index: 0,
+            target: None,
+            span: None,
             base_bounds: [0.0; 4],
         });
     }
 
-    /// Replaces one scope's prior reverse edges after reconciliation succeeds.
-    pub(super) fn commit_scope_emit(&mut self, scope: ScopeId) {
-        self.entries.retain(|entry| entry.scope != scope);
-        self.entries.append(&mut self.staging);
-    }
-
-    /// Returns entries whose quad offsets are being recomputed for this scope.
-    pub(super) fn entries_mut_for_scope(
+    /// Rebinds signal edges through stable owners into the current typed scene spans.
+    pub(super) fn rebind(
         &mut self,
-        scope: ScopeId,
-    ) -> impl Iterator<Item = &mut BindingEntry> {
-        self.entries
-            .iter_mut()
-            .filter(move |entry| entry.scope == scope)
+        kernel: &Kernel,
+        targets: &[PresentationTargetId],
+        spans: &[PrimitiveSpan],
+        pipeline: &super::FramePipeline,
+        plan: &FramePlan,
+        scene_generation: u64,
+    ) -> Result<(), RuntimeError> {
+        self.scene_generation = scene_generation;
+        for entry in &mut self.entries {
+            let node = kernel
+                .committed_scope_node_id(entry.scope, entry.binding.target_slot as usize)
+                .ok_or(RuntimeError::InvalidBinding)?;
+            let target = targets
+                .iter()
+                .copied()
+                .find(|target| target.scope() == entry.scope && target.owner() == node)
+                .ok_or(RuntimeError::InvalidBinding)?;
+            let span_index =
+                usize::try_from(target.first_span()).map_err(|_| RuntimeError::InvalidBinding)?;
+            let span = *spans.get(span_index).ok_or(RuntimeError::InvalidBinding)?;
+            let first = usize::try_from(span.first()).map_err(|_| RuntimeError::InvalidBinding)?;
+            if span.kind() != PrimitiveKind::Quad
+                || span.role() != PaintRole::Dynamic
+                || span.count() == 0
+                || first >= plan.quads().len()
+            {
+                return Err(RuntimeError::InvalidBinding);
+            }
+            entry.target = Some(target);
+            entry.span = Some(span);
+            entry.base_bounds = pipeline
+                .presentation_base_bounds(entry.scope, node, entry.binding.signal)
+                .ok_or(RuntimeError::InvalidBinding)?;
+            self.scene_generation = target.scene_generation();
+        }
+        self.derived_valid = true;
+        Ok(())
     }
 
     /// Marks the reverse offsets valid after a complete scene rebuild.
@@ -120,13 +171,6 @@ impl BindingIndex {
     fn is_derived_valid(&self) -> bool {
         self.derived_valid
     }
-}
-
-/// Chooses whether the shared signal projection advances an incremental frame revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SignalApplyMode {
-    Rebuild,
-    Incremental,
 }
 
 /// Result of a presentation-only signal update.
@@ -193,7 +237,6 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
             &mut self.frame_plan,
             &self.bindings,
             &self.signals,
-            SignalApplyMode::Incremental,
             Some(signal),
         )?;
         if update.quads_changed > 0 {
@@ -211,45 +254,66 @@ pub(super) fn apply_runtime_signals_to_plan(
     plan: &mut FramePlan,
     bindings: &BindingIndex,
     signals: &SignalValues,
-    mode: SignalApplyMode,
     only_signal: Option<SignalId>,
 ) -> Result<PresentationUpdate, RuntimeError> {
     apply_signal_bindings_to_plan(
         plan,
         bindings.entries.iter().copied(),
         |signal| signals.get(signal),
-        mode,
         only_signal,
+        Some(bindings.scene_generation),
     )
 }
 
-/// Applies projected committed bindings using the same quad mutation logic as `tick_signal`.
-pub(super) fn apply_projected_signals_to_plan(
-    plan: &mut FramePlan,
+/// Applies current signal values to the newly projected quad table without a frame-plan allocation.
+pub(super) fn apply_projected_signals_to_quads(
+    quads: &mut [kpui_scene::QuadInstance],
     bindings: &[BindingEntry],
     signals: &[(SignalId, f32)],
-) -> Result<PresentationUpdate, RuntimeError> {
-    apply_signal_bindings_to_plan(
-        plan,
-        bindings.iter().copied(),
-        |signal| {
-            signals
-                .iter()
-                .find(|(candidate, _)| *candidate == signal)
-                .map(|(_, value)| *value)
-        },
-        SignalApplyMode::Rebuild,
-        None,
-    )
+) -> Result<(), RuntimeError> {
+    for entry in bindings {
+        let Some((_, value)) = signals
+            .iter()
+            .find(|(candidate, _)| *candidate == entry.binding.signal)
+        else {
+            continue;
+        };
+        if !value.is_finite() {
+            return Err(RuntimeError::InvalidBinding);
+        }
+        let target = entry.target.ok_or(RuntimeError::InvalidBinding)?;
+        let span = entry.span.ok_or(RuntimeError::InvalidBinding)?;
+        if target.scope() != entry.scope
+            || !target.owner().is_defined()
+            || span.kind() != PrimitiveKind::Quad
+            || span.count() == 0
+        {
+            return Err(RuntimeError::InvalidBinding);
+        }
+        let index = usize::try_from(span.first()).map_err(|_| RuntimeError::InvalidBinding)?;
+        let quad = quads.get_mut(index).ok_or(RuntimeError::InvalidBinding)?;
+        match entry.binding.prop_kind {
+            PROP_COLOR => {
+                let color = super::frame::animated_color(*value);
+                quad.bg_color_a = color.0;
+                quad.bg_color_b = color.0;
+            }
+            PROP_OFFSET_X => {
+                quad.bounds[0] = entry.base_bounds[0] + value.rem_euclid(1.0) * 18.0;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
-/// Mutates colors and offsets from their immutable base bounds, then records exact damage.
+/// Mutates colors and offsets from immutable base geometry, then records damage.
 fn apply_signal_bindings_to_plan(
     plan: &mut FramePlan,
     bindings: impl IntoIterator<Item = BindingEntry>,
     signal_value: impl Fn(SignalId) -> Option<f32>,
-    mode: SignalApplyMode,
     only_signal: Option<SignalId>,
+    expected_scene_generation: Option<u64>,
 ) -> Result<PresentationUpdate, RuntimeError> {
     let mut damage = None;
     let mut updates = 0_usize;
@@ -264,7 +328,19 @@ fn apply_signal_bindings_to_plan(
         if !value.is_finite() {
             return Err(RuntimeError::InvalidBinding);
         }
-        let Some(mut quad) = plan.quads().get(entry.quad_index).copied() else {
+        let target = entry.target.ok_or(RuntimeError::InvalidBinding)?;
+        let span = entry.span.ok_or(RuntimeError::InvalidBinding)?;
+        if expected_scene_generation
+            .is_some_and(|generation| target.scene_generation() != generation)
+            || target.scope() != entry.scope
+            || !target.owner().is_defined()
+            || span.kind() != PrimitiveKind::Quad
+            || span.count() == 0
+        {
+            return Err(RuntimeError::InvalidBinding);
+        }
+        let quad_index = usize::try_from(span.first()).map_err(|_| RuntimeError::InvalidBinding)?;
+        let Some(mut quad) = plan.quads().get(quad_index).copied() else {
             return Err(RuntimeError::InvalidBinding);
         };
         let before = quad;
@@ -286,13 +362,13 @@ fn apply_signal_bindings_to_plan(
         }
         let next_damage = super::frame::bounds_damage(before.bounds, quad.bounds);
         damage = Some(damage.map_or(next_damage, |prior: DamageRect| prior.union(&next_damage)));
-        if !plan.update_quad_in_place(entry.quad_index, quad) {
+        if !plan.update_quad_in_place(quad_index, quad) {
             return Err(RuntimeError::InvalidBinding);
         }
         updates = updates.saturating_add(1);
         dirty_flags |= binding_dirty;
     }
-    if updates > 0 && mode == SignalApplyMode::Incremental {
+    if updates > 0 {
         if let Some(rect) = damage {
             plan.set_damage_in_place(rect);
         }

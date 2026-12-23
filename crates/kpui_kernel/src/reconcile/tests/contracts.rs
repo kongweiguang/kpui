@@ -3,14 +3,13 @@
 //! ABI, depth, payload-diff, binding-range, and no-ABA arena contracts.
 
 use crate::diff::ChunkDiff;
-use crate::node_arena::{NodeArena, NodeMeta, ScopeArena, ScopeRecord};
+use crate::node_arena::{NodeArena, NodeLocator, ScopeArena, ScopeRecord};
 use crate::payload::{MAX_TREE_DEPTH, ScopePayloadBank};
 use crate::reconcile::SlotWriter;
 use crate::slot::{BoundAction, Slot, SlotFlags, SlotKind};
+use core::mem::size_of;
 use core::num::{NonZeroU32, NonZeroU64};
-use kpui_types::{
-    LocalNodeKey, NodeId, NodeKey, Revision, RouteId, RowKey, ScopeId, SourceSite, StyleId,
-};
+use kpui_types::{NodeId, NodeKey, Revision, RouteId, RowKey, ScopeId, SourceSite, StyleId};
 
 #[test]
 fn maximum_depth_is_accepted_and_the_next_level_is_rejected() {
@@ -83,31 +82,13 @@ fn chunk_diff_detects_dynamic_payload_and_resource_revision_changes() {
 
 #[test]
 fn no_aba_arenas_permanently_retire_slots_at_u32_max() {
-    let scope = ScopeId::new(8, NonZeroU32::MIN);
+    assert_eq!(size_of::<NodeLocator>(), 12);
     let mut nodes = NodeArena::new();
-    let node = nodes
-        .allocate(NodeMeta {
-            scope,
-            parent: NodeId::INVALID,
-            local_key: LocalNodeKey::semantic(NodeKey::from_str("first")),
-            slot_index: 0,
-            kind: SlotKind::Container,
-            mounted_scope: None,
-        })
-        .unwrap();
+    let node = nodes.allocate(8, 0, 1).unwrap();
     nodes.force_generation(node, u32::MAX);
     let max_node = NodeId::new(node.index(), NonZeroU32::MAX);
     assert!(nodes.free(max_node));
-    let replacement = nodes
-        .allocate(NodeMeta {
-            scope,
-            parent: NodeId::INVALID,
-            local_key: LocalNodeKey::semantic(NodeKey::from_str("second")),
-            slot_index: 0,
-            kind: SlotKind::Container,
-            mounted_scope: None,
-        })
-        .unwrap();
+    let replacement = nodes.allocate(8, 0, 1).unwrap();
     assert_ne!(replacement.index(), node.index());
 
     let mut scopes = ScopeArena::new();

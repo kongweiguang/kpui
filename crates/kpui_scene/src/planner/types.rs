@@ -3,11 +3,12 @@
 //! Compact public planning records shared by batch, scene, and frame modules.
 
 use super::error::SceneError;
+use super::targets::{PresentationTargetId, PrimitiveSpan};
 use crate::ops::{PrimitiveKind, RenderOp};
 use crate::retained::{
     BlendMode, ClipTable, RetainedGlyph, RetainedQuad, RetainedSprite, TransformTable,
 };
-use kpui_types::{ClipId, DevicePx, Rect, Revision, SurfaceId, TransformId};
+use kpui_types::{ClipId, DevicePx, NodeId, Rect, Revision, SurfaceId, TransformId};
 
 /// Executable clip geometry with its local transform and optional parent clip.
 #[non_exhaustive]
@@ -190,6 +191,7 @@ pub struct SceneItem {
     pub primitive: ScenePrimitive,
     pub kind: PrimitiveKind,
     pub blend_mode: BlendMode,
+    pub owner: Option<NodeId>,
 }
 
 impl SceneItem {
@@ -201,6 +203,7 @@ impl SceneItem {
             primitive: ScenePrimitive::Quad(quad),
             kind: PrimitiveKind::Quad,
             blend_mode: quad.blend_mode,
+            owner: None,
         }
     }
 
@@ -217,6 +220,7 @@ impl SceneItem {
             primitive: ScenePrimitive::Glyph(glyph),
             kind,
             blend_mode: BlendMode::SrcOver,
+            owner: None,
         }
     }
 
@@ -228,7 +232,21 @@ impl SceneItem {
             primitive: ScenePrimitive::Sprite(sprite),
             kind: PrimitiveKind::ColorSprite,
             blend_mode: sprite.blend_mode,
+            owner: None,
         }
+    }
+
+    /// Associates a primitive with its persistent node owner for post-batch target remapping.
+    #[must_use]
+    pub const fn with_owner(mut self, owner: NodeId) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// Returns the persistent node owner, when this item came from a committed UI node.
+    #[must_use]
+    pub const fn owner(self) -> Option<NodeId> {
+        self.owner
     }
 
     pub(crate) fn transform(self) -> TransformId {
@@ -264,6 +282,8 @@ pub struct SceneInput<'a> {
     pub(crate) transforms: &'a TransformTable,
     pub(crate) clips: &'a ClipTable,
     pub(crate) barriers: &'a [SceneBarrier],
+    pub(crate) targets: &'a [PresentationTargetId],
+    pub(crate) spans: &'a [PrimitiveSpan],
 }
 
 impl<'a> SceneInput<'a> {
@@ -283,7 +303,27 @@ impl<'a> SceneInput<'a> {
             transforms,
             clips,
             barriers: &[],
+            targets: &[],
+            spans: &[],
         }
+    }
+
+    /// Attaches presentation target identities and the primitive span table they address.
+    #[must_use]
+    pub const fn with_presentation_targets(
+        mut self,
+        targets: &'a [PresentationTargetId],
+        spans: &'a [PrimitiveSpan],
+    ) -> Self {
+        self.targets = targets;
+        self.spans = spans;
+        self
+    }
+
+    /// Returns target identities and their referenced span table.
+    #[must_use]
+    pub const fn presentation_targets(&self) -> &'a [PresentationTargetId] {
+        self.targets
     }
 
     /// Adds hard operations at source positions; positions must be nondecreasing.
@@ -306,6 +346,7 @@ pub struct InkChange {
 pub struct CommitDelta {
     pub ink_changes: Vec<InkChange>,
     pub revision: Option<Revision>,
+    pub full_damage: bool,
 }
 
 impl CommitDelta {
@@ -330,6 +371,27 @@ impl CommitDelta {
         self.revision = Some(revision);
         self
     }
+
+    /// Marks the complete surface as damaged for a structural scene rebuild.
+    #[must_use]
+    pub const fn with_full_damage(mut self) -> Self {
+        self.full_damage = true;
+        self
+    }
+}
+
+/// Damage severity after one atomic scene update.
+#[repr(u8)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DamageKind {
+    /// Scene contents and viewport are unchanged.
+    #[default]
+    NoDamage,
+    /// Only recorded old/new ink bounds require redraw.
+    Partial,
+    /// The viewport or all surface contents require redraw.
+    Full,
 }
 
 /// Result of committing a scene snapshot and its old/new ink damage.
@@ -338,4 +400,5 @@ pub struct SceneDelta {
     pub revision: Revision,
     pub damage: Vec<crate::DamageRect>,
     pub retained_item_count: usize,
+    pub damage_kind: DamageKind,
 }

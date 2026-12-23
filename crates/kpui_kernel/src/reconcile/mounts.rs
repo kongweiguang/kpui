@@ -50,8 +50,10 @@ impl Kernel {
         if record.parent_mount.is_defined() {
             return Some(record.parent_mount);
         }
-        self.nodes
-            .iter()
-            .find_map(|(node, meta)| (meta.mounted_scope() == Some(child)).then_some(node))
+        self.nodes.iter().find_map(|(node, _)| {
+            self.node(node)
+                .filter(|view| view.mounted_scope() == Some(child))
+                .map(|_| node)
+        })
     }
 }

@@ -15,14 +15,15 @@ pub use pipeline::{
 pub(crate) use presentation::SignalValues;
 pub use presentation::{PROP_COLOR, PROP_OFFSET_X, PresentationUpdate};
 
-use kpui_kernel::{Kernel, PhaseGuard, Registry};
+use kpui_kernel::{Effect, Kernel, PhaseGuard, Registry};
 use kpui_scene::FramePlan;
 use kpui_style::{Palette, StyleTable};
+#[cfg(feature = "inspect")]
+use kpui_types::NodeId;
 use kpui_types::ScopeId;
 
 use crate::application::{AppSetup, Application};
 use crate::host::RuntimeHost;
-use frame::LayoutEngineState;
 use presentation::BindingIndex;
 
 /// Shared desktop and headless runtime owning authoritative and derived UI state.
@@ -41,7 +42,9 @@ pub struct AppRuntime<A: Application, H: RuntimeHost> {
     scopes: Vec<ScopeId>,
     writer: kpui_kernel::SlotWriter,
     candidate: kpui_kernel::StagedChunk,
-    layout: LayoutEngineState,
+    pending_effects: Vec<Effect>,
+    frame_pipeline: FramePipeline,
+    scope_grid_columns: usize,
     frame_plan: FramePlan,
     metrics: FrameMetrics,
     frame_index: u64,
@@ -91,11 +94,20 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
             scopes: Vec::new(),
             writer: kpui_kernel::SlotWriter::for_registry(registry_id),
             candidate: kpui_kernel::StagedChunk::with_capacity(64, 1024),
-            layout: LayoutEngineState::default(),
+            pending_effects: Vec::new(),
+            frame_pipeline: FramePipeline::default(),
+            scope_grid_columns: 0,
             frame_plan: FramePlan::default(),
             metrics: FrameMetrics::default(),
             frame_index: 0,
         })
+    }
+
+    /// Enables an opt-in scope tile grid for controlled benchmark fixtures.
+    #[must_use]
+    pub const fn with_scope_grid(mut self, columns: usize) -> Self {
+        self.scope_grid_columns = columns;
+        self
     }
 
     /// Creates a registry-owned root scope for one independently emitted application region.
@@ -111,6 +123,11 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
     /// Rebuilds all mounted scopes, then runs layout and scene planning.
     pub fn rebuild_frame(&mut self) -> Result<&FramePlan, RuntimeError> {
         frame::rebuild_frame(self)
+    }
+
+    /// Drains effects whose logical transaction committed but has not reached a successful Effects phase.
+    pub fn take_pending_effects(&mut self) -> Vec<Effect> {
+        core::mem::take(&mut self.pending_effects)
     }
 
     /// Returns the application-owned route bundle.
@@ -148,6 +165,18 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
     #[must_use]
     pub const fn frame_plan(&self) -> &FramePlan {
         &self.frame_plan
+    }
+
+    /// Returns current sparse projected geometry for one live persistent node.
+    #[cfg(feature = "inspect")]
+    pub(crate) fn projected_node_bounds(&self, node: NodeId) -> Option<[f32; 4]> {
+        let bounds = self.frame_pipeline.node_bounds(node)?;
+        Some([
+            bounds.origin.x.0 as f32,
+            bounds.origin.y.0 as f32,
+            bounds.size.width.0 as f32,
+            bounds.size.height.0 as f32,
+        ])
     }
 
     /// Returns painter order directly from the canonical frame plan.

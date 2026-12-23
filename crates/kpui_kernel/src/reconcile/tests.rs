@@ -12,6 +12,7 @@ mod committed_state;
 mod contracts;
 mod kernel;
 mod page_pool;
+mod transaction_batch;
 
 #[track_caller]
 fn helper_emit_label(ui: &mut SlotWriter, key: NodeKey, label: &str) {

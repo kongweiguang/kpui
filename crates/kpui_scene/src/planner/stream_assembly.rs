@@ -8,6 +8,7 @@ use super::types::{BatchKey, BatchPrimitive, SceneBarrier, SceneItem, ScenePrimi
 use crate::DamageRect;
 use crate::gpu_abi::{FrameRemapper, QuadInstance};
 use crate::ops::{DrawStream, PrimitiveKind, PrimitiveRange, RenderOp};
+use crate::planner::targets::{PaintRole, PrimitiveSpan};
 use crate::retained::{ClipRecord, ClipTable, RetainedGlyph, RetainedSprite, TransformTable};
 use kpui_types::SurfaceId;
 
@@ -18,6 +19,7 @@ pub(super) struct FrameStreams {
     pub(super) ops: Vec<RenderOp>,
     pub(super) draw_streams: Vec<DrawStream>,
     pub(super) segments: Vec<crate::DrawSegment>,
+    pub(super) source_spans: Vec<Option<PrimitiveSpan>>,
 }
 
 /// Builds isolated typed primitive ranges while preserving every hard barrier position.
@@ -29,7 +31,7 @@ pub(super) fn assemble_streams(
     clips: &ClipTable,
     barriers: &[SceneBarrier],
 ) -> Result<FrameStreams, SceneError> {
-    let mut output = SceneOutput::new(legacy_quads)?;
+    let mut output = SceneOutput::new(legacy_quads, items.len())?;
     let mut start = 0;
     for barrier in barriers {
         append_region(
@@ -58,11 +60,12 @@ struct SceneOutput {
     streams: Vec<DrawStream>,
     remapper: FrameRemapper,
     sequence: u32,
+    source_spans: Vec<Option<PrimitiveSpan>>,
 }
 
 impl SceneOutput {
     /// Seeds compatibility quads before the retained typed streams.
-    fn new(legacy_quads: &[QuadInstance]) -> Result<Self, SceneError> {
+    fn new(legacy_quads: &[QuadInstance], item_count: usize) -> Result<Self, SceneError> {
         let mut output = Self {
             quads: legacy_quads.to_vec(),
             glyphs: Vec::new(),
@@ -71,6 +74,7 @@ impl SceneOutput {
             streams: Vec::new(),
             remapper: FrameRemapper::new(),
             sequence: 0,
+            source_spans: vec![None; item_count],
         };
         if !legacy_quads.is_empty() {
             let range = primitive_range(0, legacy_quads.len())?;
@@ -96,6 +100,7 @@ impl SceneOutput {
             ops: self.ops,
             draw_streams: self.streams,
             segments: self.remapper.segments().to_vec(),
+            source_spans: self.source_spans,
         }
     }
 }
@@ -144,6 +149,13 @@ fn append_batch(
             .remapper
             .map(item.transform(), item.clip(), transforms, clips)?;
         let index = append_item(item, mapped.packed, output)?;
+        let source_span =
+            PrimitiveSpan::new(index, 1, mapped.segment, item.kind, paint_role(item.kind));
+        let source_slot = output
+            .source_spans
+            .get_mut(*source_index)
+            .ok_or(SceneError::InvalidHitIndex)?;
+        *source_slot = Some(source_span);
         if active.is_some_and(|chunk: StreamChunk| chunk.segment != mapped.segment) {
             close_stream(active.take(), output)?;
             output.sequence = output
@@ -199,6 +211,14 @@ fn close_stream(chunk: Option<StreamChunk>, output: &mut SceneOutput) -> Result<
         output.ops.push(RenderOp::Draw(range));
     }
     Ok(())
+}
+
+fn paint_role(kind: PrimitiveKind) -> PaintRole {
+    match kind {
+        PrimitiveKind::Quad => PaintRole::Fill,
+        PrimitiveKind::MonoGlyph | PrimitiveKind::ClearTypeGlyph => PaintRole::Text,
+        PrimitiveKind::ColorSprite => PaintRole::Fill,
+    }
 }
 
 fn append_item(item: SceneItem, packed: u32, output: &mut SceneOutput) -> Result<u32, SceneError> {

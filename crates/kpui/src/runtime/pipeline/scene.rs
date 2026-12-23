@@ -4,33 +4,32 @@
 
 use kpui_kernel::Slot;
 use kpui_scene::{
-    ClipRecord, ClipTable, FramePlan, LayerId, PrimitiveRange, RenderOp, RetainedQuad,
-    SceneBarrier, SceneItem,
+    ClipRecord, ClipTable, LayerId, PrimitiveRange, RenderOp, RetainedQuad, SceneBarrier, SceneItem,
 };
 use kpui_types::{Color, DevicePx, Point, Rect, Size};
 
-use super::{FramePipeline, ScopeProjectionRange};
+use super::FramePipeline;
 use crate::runtime::RuntimeError;
 use crate::runtime::projection::{ProjectedSlot, TileGeometry};
 
 struct SceneBuild<'a> {
     items: &'a mut Vec<SceneItem>,
     barriers: &'a mut Vec<SceneBarrier>,
-    painter_ops: &'a mut Vec<RenderOp>,
+    painter_ops: Option<&'a mut Vec<RenderOp>>,
     layer_opacities: &'a mut Vec<(LayerId, f32)>,
     clips: &'a mut ClipTable,
 }
 
-/// Produces the strict painter order and records matching scene barriers for one scope.
+/// Produces one scope's painter order using only its reusable local projection buffer.
 pub(super) fn append_scope_scene(
     pipeline: &mut FramePipeline,
-    range: ScopeProjectionRange,
     tile: TileGeometry,
     viewport: Rect<DevicePx>,
-    painter_plan: &FramePlan,
+    quads: &[kpui_scene::QuadInstance],
+    capture_painter_ops: bool,
 ) -> Result<(), RuntimeError> {
     let FramePipeline {
-        projected_slots,
+        slot_scratch,
         scene_items,
         barriers,
         painter_ops,
@@ -41,7 +40,7 @@ pub(super) fn append_scope_scene(
     let mut build = SceneBuild {
         items: scene_items,
         barriers,
-        painter_ops,
+        painter_ops: capture_painter_ops.then_some(painter_ops),
         layer_opacities,
         clips,
     };
@@ -55,19 +54,9 @@ pub(super) fn append_scope_scene(
         active_clip = insert_clip(build.clips, scope_clip)?;
         push_barrier(&mut build, RenderOp::PushClip(active_clip));
     }
-    let local_slots = projected_slots
-        .get(range.slot_start..range.slot_start.saturating_add(range.slot_count))
-        .ok_or(RuntimeError::InvalidBinding)?;
-    for (index, slot) in local_slots.iter().enumerate() {
+    for (index, slot) in slot_scratch.iter().enumerate() {
         if slot.parent_index.is_none() {
-            append_slot_scene(
-                &mut build,
-                local_slots,
-                index,
-                range.first_quad,
-                active_clip,
-                painter_plan,
-            )?;
+            append_slot_scene(&mut build, slot_scratch, index, active_clip, quads)?;
         }
     }
     if active_clip != kpui_types::ClipId::NONE {
@@ -81,57 +70,46 @@ fn append_slot_scene(
     build: &mut SceneBuild<'_>,
     slots: &[ProjectedSlot],
     index: usize,
-    first_quad: usize,
     parent_clip: kpui_types::ClipId,
-    painter_plan: &FramePlan,
+    quads: &[kpui_scene::QuadInstance],
 ) -> Result<(), RuntimeError> {
     let slot = *slots.get(index).ok_or(RuntimeError::InvalidBinding)?;
     if !slot.is_visible || is_empty(slot.clipped_bounds) {
         return Ok(());
     }
-    let quad_index = first_quad.saturating_add(index);
-    let quad = painter_plan
-        .quads()
-        .get(quad_index)
-        .ok_or(RuntimeError::InvalidBinding)?;
     let layer = if slot.opacity < 1.0 {
-        let id = u32::try_from(quad_index).map_err(|_| RuntimeError::InvalidBinding)?;
-        let layer = LayerId(id);
+        let layer = LayerId(slot.node_id.index());
         push_barrier(build, RenderOp::BeginLayer(layer));
         build.layer_opacities.push((layer, slot.opacity));
         Some(layer)
     } else {
         None
     };
-    let bounds = kpui_scene::Bounds::from_xywh(
-        quad.bounds[0],
-        quad.bounds[1],
-        quad.bounds[2],
-        quad.bounds[3],
-    )
-    .ok_or(RuntimeError::InvalidBinding)?;
-    build.items.push(SceneItem::quad(
-        bounds,
-        retained_quad(quad, parent_clip, slot.opacity),
-    ));
-    let start = u32::try_from(quad_index).map_err(|_| RuntimeError::InvalidBinding)?;
-    build
-        .painter_ops
-        .push(RenderOp::Draw(PrimitiveRange { start, count: 1 }));
+    if let Some(quad_index) = slot.quad_index {
+        let quad = quads.get(quad_index).ok_or(RuntimeError::InvalidBinding)?;
+        let bounds = kpui_scene::Bounds::from_xywh(
+            quad.bounds[0],
+            quad.bounds[1],
+            quad.bounds[2],
+            quad.bounds[3],
+        )
+        .ok_or(RuntimeError::InvalidBinding)?;
+        build.items.push(
+            SceneItem::quad(bounds, retained_quad(quad, parent_clip, slot.opacity))
+                .with_owner(slot.node_id),
+        );
+        if let Some(painter_ops) = build.painter_ops.as_deref_mut() {
+            let start = u32::try_from(quad_index).map_err(|_| RuntimeError::InvalidBinding)?;
+            painter_ops.push(RenderOp::Draw(PrimitiveRange { start, count: 1 }));
+        }
+    }
 
     let mut child_clip = parent_clip;
     if slot.is_scroll {
         child_clip = insert_clip(build.clips, slot.clipped_bounds)?;
         push_barrier(build, RenderOp::PushClip(child_clip));
     }
-    append_slot_children(
-        build,
-        slots,
-        slot.first_child,
-        first_quad,
-        child_clip,
-        painter_plan,
-    )?;
+    append_slot_children(build, slots, slot.first_child, child_clip, quads)?;
     if slot.is_scroll {
         push_barrier(build, RenderOp::PopClip);
     }
@@ -147,27 +125,28 @@ fn append_slot_children(
     build: &mut SceneBuild<'_>,
     slots: &[ProjectedSlot],
     first_child: u32,
-    first_quad: usize,
     parent_clip: kpui_types::ClipId,
-    painter_plan: &FramePlan,
+    quads: &[kpui_scene::QuadInstance],
 ) -> Result<(), RuntimeError> {
     let mut current = first_child;
     while current != Slot::NONE_INDEX {
         let index = usize::try_from(current).map_err(|_| RuntimeError::InvalidBinding)?;
         let child = slots.get(index).ok_or(RuntimeError::InvalidBinding)?;
-        append_slot_scene(build, slots, index, first_quad, parent_clip, painter_plan)?;
+        append_slot_scene(build, slots, index, parent_clip, quads)?;
         current = child.next_sibling;
     }
     Ok(())
 }
 
-/// Appends a scene barrier at the current item boundary to both frame plans.
+/// Appends a scene barrier and its snapshot-only compatibility operation.
 fn push_barrier(build: &mut SceneBuild<'_>, op: RenderOp) {
     build.barriers.push(SceneBarrier {
         before_item: build.items.len(),
         op,
     });
-    build.painter_ops.push(op);
+    if let Some(painter_ops) = build.painter_ops.as_deref_mut() {
+        painter_ops.push(op);
+    }
 }
 
 /// Inserts a checked axis-aligned physical clip and returns its full-width identity.

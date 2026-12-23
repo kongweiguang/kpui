@@ -41,6 +41,8 @@ pub enum SceneError {
     TooManyDrawSegments,
     /// Primitive or draw range count exceeded `u32` indexing.
     PrimitiveCountOverflow,
+    /// Hit entries, target spans, or paint order do not match their scene geometry.
+    InvalidHitIndex,
 }
 
 impl fmt::Display for SceneError {
@@ -64,6 +66,7 @@ impl fmt::Display for SceneError {
             Self::ClipSegmentOverflow => write!(f, "clip segment capacity was exceeded"),
             Self::TooManyDrawSegments => write!(f, "draw segment count exceeded u32 indexing"),
             Self::PrimitiveCountOverflow => write!(f, "primitive range exceeded u32 indexing"),
+            Self::InvalidHitIndex => write!(f, "scene hit or presentation index is invalid"),
         }
     }
 }

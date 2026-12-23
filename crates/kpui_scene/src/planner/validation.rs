@@ -12,6 +12,7 @@ pub(super) fn validate_input(input: &SceneInput<'_>) -> Result<(), SceneError> {
         return Err(SceneError::InvalidViewport);
     }
     validate_barriers(input)?;
+    validate_targets(input)?;
     for clip in input.clips.records() {
         validate_clip(*clip)?;
     }
@@ -26,6 +27,38 @@ pub(super) fn validate_input(input: &SceneInput<'_>) -> Result<(), SceneError> {
             return Err(SceneError::InvalidClipId(item.clip()));
         }
         validate_primitive(*item)?;
+    }
+    Ok(())
+}
+
+fn validate_targets(input: &SceneInput<'_>) -> Result<(), SceneError> {
+    for target in input.targets {
+        let first =
+            usize::try_from(target.first_span()).map_err(|_| SceneError::InvalidHitIndex)?;
+        let count = usize::from(target.span_count());
+        let end = first
+            .checked_add(count)
+            .ok_or(SceneError::InvalidHitIndex)?;
+        if !target.scope().is_defined()
+            || !target.owner().is_defined()
+            || target.span_count() == 0
+            || input.spans.get(first..end).is_none()
+        {
+            return Err(SceneError::InvalidHitIndex);
+        }
+        for span in input
+            .spans
+            .get(first..end)
+            .ok_or(SceneError::InvalidHitIndex)?
+        {
+            let primitive_end = span
+                .first()
+                .checked_add(span.count())
+                .ok_or(SceneError::InvalidHitIndex)?;
+            if span.count() == 0 || primitive_end == 0 {
+                return Err(SceneError::InvalidHitIndex);
+            }
+        }
     }
     Ok(())
 }

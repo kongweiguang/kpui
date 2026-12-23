@@ -8,6 +8,7 @@ use crate::driver::DomainHandle;
 use crate::reconcile::Kernel;
 use crate::store::StoreState;
 use crate::subscription::DomainId;
+use crate::transaction_journal::{JournalOwner, TransactionJournal};
 use crate::tx::{CommittedDomainSnapshot, Tx};
 use core::any::Any;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -90,6 +91,12 @@ impl TransactionOutcome {
         &self.effects
     }
 
+    /// Replaces the returned effect list after a committed runtime frame drains its delivery queue.
+    pub fn with_effects(mut self, effects: Vec<Effect>) -> Self {
+        self.effects = effects;
+        self
+    }
+
     /// Reports whether a topic subscriber is invalidated by this commit.
     #[must_use]
     pub fn invalidates_subscription(&self, domain_index: u32, sub_topic: TopicId) -> bool {
@@ -109,6 +116,30 @@ impl TransactionOutcome {
     }
 }
 
+/// Reducer state and effects held until all logical scope candidates pass validation.
+pub struct PendingTransaction {
+    registry_id: NonZeroU64,
+    tx: Tx,
+    journal: TransactionJournal,
+}
+
+impl core::fmt::Debug for PendingTransaction {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PendingTransaction")
+            .field("registry_id", &self.registry_id)
+            .field("journal", &self.journal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingTransaction {
+    /// Returns the shared bounded journal for additional candidate scope records.
+    pub fn journal_mut(&mut self) -> &mut TransactionJournal {
+        &mut self.journal
+    }
+}
+
 impl Registry {
     /// Executes one typed message as an atomic transaction.
     pub fn dispatch<S: StoreState, M: 'static>(
@@ -121,11 +152,7 @@ impl Registry {
         self.execute_transaction(batch)
     }
 
-    /// Dispatches one binding from a slot in the committed scope and runs its typed reducer transactionally.
-    ///
-    /// `binding_index` is zero based within the selected slot's committed action range. The bridge
-    /// checks scope ownership, route generation, domain generation, and typed payload validity before
-    /// handing the decoded message to the same rollback-safe transaction path as `dispatch`.
+    /// Dispatches one committed slot binding and publishes its reducer transaction immediately.
     pub fn dispatch_committed_slot(
         &mut self,
         kernel: &Kernel,
@@ -133,6 +160,19 @@ impl Registry {
         slot_index: usize,
         binding_index: usize,
     ) -> Result<TransactionOutcome, ActionDispatchError> {
+        let pending = self.prepare_committed_slot(kernel, scope, slot_index, binding_index)?;
+        self.commit_transaction(pending)
+            .map_err(ActionDispatchError::Reduce)
+    }
+
+    /// Prepares one committed slot binding while retaining its rollback checkpoints.
+    pub fn prepare_committed_slot(
+        &mut self,
+        kernel: &Kernel,
+        scope: ScopeId,
+        slot_index: usize,
+        binding_index: usize,
+    ) -> Result<PendingTransaction, ActionDispatchError> {
         let slots = kernel
             .committed_scope_slots(scope)
             .ok_or(ActionDispatchError::StaleScope)?;
@@ -167,15 +207,24 @@ impl Registry {
 
         let mut batch = TxBatch::new();
         batch.push_erased(self.registry_id, domain_index, domain_generation, message);
-        self.execute_transaction(batch)
+        self.prepare_transaction(batch)
             .map_err(ActionDispatchError::Reduce)
     }
 
-    /// Runs ordered reducers and restores each touched domain once on any failure.
+    /// Executes a reducer batch and commits it immediately when no scope transaction follows.
     pub fn execute_transaction(
         &mut self,
         batch: TxBatch,
     ) -> Result<TransactionOutcome, ReduceError> {
+        let pending = self.prepare_transaction(batch)?;
+        self.commit_transaction(pending)
+    }
+
+    /// Runs reducers while retaining checkpoints and effects for a later cross-scope commit.
+    pub fn prepare_transaction(
+        &mut self,
+        batch: TxBatch,
+    ) -> Result<PendingTransaction, ReduceError> {
         self.validate_batch(&batch)?;
         let snapshots = self
             .domains
@@ -187,35 +236,74 @@ impl Registry {
             })
             .collect();
         let mut tx = Tx::with_committed_snapshots(self.registry_id, snapshots);
-        let mut checkpoints: Vec<(usize, Box<dyn Any>)> = Vec::new();
+        let mut journal = TransactionJournal::new();
 
         for command in batch.commands {
             let index = command.domain_index as usize;
-            if !checkpoints.iter().any(|(saved, _)| *saved == index) {
+            if !journal.has_domain_checkpoint(command.domain_index) {
                 let Some(model) = self.domains[index].model.as_deref() else {
-                    self.rollback_checkpoints(checkpoints);
+                    self.rollback_checkpoints(journal.take_domain_checkpoints());
                     return Err(ReduceError::StaleDomain);
                 };
-                checkpoints.push((index, model.take_checkpoint()));
+                let checkpoint = model.take_checkpoint();
+                let owner = JournalOwner::Domain {
+                    index: command.domain_index,
+                    generation: command.domain_generation.get(),
+                };
+                if journal.record_checkpoint(owner, checkpoint).is_err() {
+                    self.rollback_checkpoints(journal.take_domain_checkpoints());
+                    return Err(ReduceError::JournalBudgetExhausted);
+                }
             }
             let Some(mut model) = self.domains[index].model.take() else {
-                self.rollback_checkpoints(checkpoints);
+                self.rollback_checkpoints(journal.take_domain_checkpoints());
                 return Err(ReduceError::StaleDomain);
             };
             tx.begin_invocation(command.domain_index);
             let result = model.reduce_boxed(command.msg, &mut tx);
             self.domains[index].model = Some(model);
             if let Err(error) = result {
-                self.rollback_checkpoints(checkpoints);
+                self.rollback_checkpoints(journal.take_domain_checkpoints());
                 return Err(error);
             }
             tx.finish_invocation();
         }
 
-        self.publish_domain_snapshots(&checkpoints);
-        self.mark_subscription_changes(&tx);
         let effects = tx.take_effects();
-        Ok(TransactionOutcome { tx, effects })
+        if journal.stage_effects(&effects).is_err() {
+            self.rollback_checkpoints(journal.take_domain_checkpoints());
+            return Err(ReduceError::JournalBudgetExhausted);
+        }
+        Ok(PendingTransaction {
+            registry_id: self.registry_id,
+            tx,
+            journal,
+        })
+    }
+
+    /// Publishes a prepared transaction after the associated scope candidates commit.
+    pub fn commit_transaction(
+        &mut self,
+        mut pending: PendingTransaction,
+    ) -> Result<TransactionOutcome, ReduceError> {
+        if pending.registry_id != self.registry_id {
+            self.rollback_transaction(pending);
+            return Err(ReduceError::ForeignRegistry);
+        }
+        let checkpoints = pending.journal.take_domain_checkpoints();
+        self.publish_domain_snapshots(&checkpoints);
+        self.mark_subscription_changes(&pending.tx);
+        let effects = pending.journal.take_effects();
+        Ok(TransactionOutcome {
+            tx: pending.tx,
+            effects,
+        })
+    }
+
+    /// Restores every prepared domain checkpoint and drops staged effects.
+    pub fn rollback_transaction(&mut self, mut pending: PendingTransaction) {
+        let checkpoints = pending.journal.take_domain_checkpoints();
+        self.rollback_checkpoints(checkpoints);
     }
 
     fn validate_batch(&self, batch: &TxBatch) -> Result<(), ReduceError> {
@@ -234,10 +322,14 @@ impl Registry {
         Ok(())
     }
 
-    fn publish_domain_snapshots(&mut self, checkpoints: &[(usize, Box<dyn Any>)]) {
-        for (index, _) in checkpoints {
+    fn publish_domain_snapshots(&mut self, checkpoints: &[(JournalOwner, Box<dyn Any>)]) {
+        for (owner, _) in checkpoints {
+            let JournalOwner::Domain { index, .. } = owner else {
+                continue;
+            };
+            let index = *index as usize;
             let snapshot = {
-                let domain = &mut self.domains[*index];
+                let domain = &mut self.domains[index];
                 if let Some(model) = domain.model.as_deref_mut() {
                     let _ = model.bump_revision();
                     Some(model.committed_snapshot())
@@ -246,7 +338,7 @@ impl Registry {
                 }
             };
             if let Some(snapshot) = snapshot {
-                self.domains[*index].committed_arc = snapshot;
+                self.domains[index].committed_arc = snapshot;
             }
         }
     }
@@ -269,9 +361,12 @@ impl Registry {
         }
     }
 
-    fn rollback_checkpoints(&mut self, mut checkpoints: Vec<(usize, Box<dyn Any>)>) {
-        while let Some((index, checkpoint)) = checkpoints.pop() {
-            if let Some(model) = self.domains[index].model.as_deref_mut() {
+    fn rollback_checkpoints(&mut self, mut checkpoints: Vec<(JournalOwner, Box<dyn Any>)>) {
+        while let Some((owner, checkpoint)) = checkpoints.pop() {
+            let JournalOwner::Domain { index, .. } = owner else {
+                continue;
+            };
+            if let Some(model) = self.domains[index as usize].model.as_deref_mut() {
                 model.rollback_boxed(checkpoint);
             }
         }
