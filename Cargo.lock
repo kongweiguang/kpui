@@ -109,6 +109,7 @@ dependencies = [
  "kpui",
  "kpui_ext",
  "kpui_kernel",
+ "kpui_kit",
  "kpui_layout",
  "kpui_render",
  "kpui_renderer_cpu",
