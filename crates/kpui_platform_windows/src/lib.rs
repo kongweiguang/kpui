@@ -6,6 +6,7 @@
 
 pub mod dib_surface;
 pub mod ime_win32;
+pub mod uia_bridge;
 
 #[cfg(not(windows))]
 use kpui_platform::MockPlatformHost;
