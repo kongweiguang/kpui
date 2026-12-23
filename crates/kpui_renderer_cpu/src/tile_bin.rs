@@ -1,56 +1,71 @@
 // @author kongweiguang
 
-//! Safe 64x64 primitive bins and barrier-local conservative occlusion analysis.
+//! Reusable 64x64 primitive bins and barrier-local conservative occlusion analysis.
 
 use kpui_scene::{DamageRect, FramePlan, PrimitiveRange, QuadInstance, RenderOp};
 
 use crate::kernel_simd::{self, SimdIsa};
 use crate::{L1_TILE_DIM, RgbaBuffer, ScalarRenderError};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct DrawItem {
     quad: QuadInstance,
     barrier_epoch: usize,
     opaque_core: Option<DamageRect>,
 }
 
-/// Per-tile primitive lists in original painter order.
+#[derive(Debug, Default)]
+struct Tile {
+    items: Vec<DrawItem>,
+}
+
+/// Per-tile primitive lists retained by one CPU renderer across frames.
+#[derive(Debug, Default)]
 pub(crate) struct TileBins {
     columns: usize,
+    rows: usize,
     width: usize,
     height: usize,
-    tiles: Vec<Vec<DrawItem>>,
+    tiles: Vec<Tile>,
     fast_path: bool,
 }
 
 impl TileBins {
-    /// Builds bins for frames whose ordered operations can be represented by legacy quad draws.
-    pub(crate) fn build(plan: &FramePlan) -> Result<Option<Self>, ScalarRenderError> {
-        if !plan.draw_streams().is_empty() || !plan.draw_segments().is_empty() {
-            return Ok(None);
-        }
+    /// Rebuilds bins in retained vectors and reports whether the operation stream is representable.
+    pub(crate) fn prepare(&mut self, plan: &FramePlan) -> Result<bool, ScalarRenderError> {
         let width = usize::try_from(plan.viewport().width.0)
             .map_err(|_| ScalarRenderError::InvalidViewport)?;
         let height = usize::try_from(plan.viewport().height.0)
             .map_err(|_| ScalarRenderError::InvalidViewport)?;
-        if width == 0 || height == 0 {
+        if width == 0
+            || height == 0
+            || width > crate::MAX_RASTER_DIM as usize
+            || height > crate::MAX_RASTER_DIM as usize
+        {
             return Err(ScalarRenderError::InvalidViewport);
         }
-        if width > crate::MAX_RASTER_DIM as usize || height > crate::MAX_RASTER_DIM as usize {
-            return Err(ScalarRenderError::InvalidViewport);
-        }
-        let columns = width.div_ceil(L1_TILE_DIM);
-        let rows = height.div_ceil(L1_TILE_DIM);
-        let count = columns
-            .checked_mul(rows)
+        self.width = width;
+        self.height = height;
+        self.columns = width.div_ceil(L1_TILE_DIM);
+        self.rows = height.div_ceil(L1_TILE_DIM);
+        let count = self
+            .columns
+            .checked_mul(self.rows)
             .ok_or(ScalarRenderError::Overflow)?;
-        let mut tiles = Vec::new();
-        tiles
-            .try_reserve_exact(count)
-            .map_err(|_| ScalarRenderError::Overflow)?;
-        tiles.resize_with(count, Vec::new);
+        if count > self.tiles.len() {
+            self.tiles
+                .try_reserve(count - self.tiles.len())
+                .map_err(|_| ScalarRenderError::Overflow)?;
+            self.tiles.resize_with(count, Tile::default);
+        }
+        for tile in &mut self.tiles {
+            tile.items.clear();
+        }
+        self.fast_path = true;
+        if !plan.draw_streams().is_empty() || !plan.draw_segments().is_empty() {
+            return Ok(false);
+        }
         let mut epoch = 0usize;
-        let mut fast_path = true;
         for op in plan.ops() {
             match *op {
                 RenderOp::Barrier => {
@@ -59,21 +74,23 @@ impl TileBins {
                 RenderOp::Draw(range) => {
                     let quads = checked_quads(plan.quads(), range)?;
                     for quad in quads {
-                        fast_path &= is_integer_solid_quad(quad);
+                        self.fast_path &= is_integer_solid_quad(quad);
                         let core = opaque_core(*quad);
-                        bin_quad(quad, epoch, core, width, height, columns, &mut tiles)?;
+                        bin_quad(
+                            quad,
+                            epoch,
+                            core,
+                            width,
+                            height,
+                            self.columns,
+                            &mut self.tiles,
+                        )?;
                     }
                 }
-                _ => return Ok(None),
+                _ => return Ok(false),
             }
         }
-        Ok(Some(Self {
-            columns,
-            width,
-            height,
-            tiles,
-            fast_path,
-        }))
+        Ok(true)
     }
 
     /// Returns whether every referenced quad satisfies the current vector fill kernel contract.
@@ -84,15 +101,9 @@ impl TileBins {
     /// Returns the number of tile-local primitive references hidden by opaque early-out.
     pub(crate) fn culled_primitive_count(&self) -> usize {
         let mut culled = 0usize;
-        for (tile_index, items) in self.tiles.iter().enumerate() {
-            let tile_x = (tile_index % self.columns) * L1_TILE_DIM;
-            let tile_y = (tile_index / self.columns) * L1_TILE_DIM;
-            let rect = DamageRect::new(
-                tile_x as i32,
-                tile_y as i32,
-                (tile_x + L1_TILE_DIM).min(self.width) as i32,
-                (tile_y + L1_TILE_DIM).min(self.height) as i32,
-            );
+        for tile_index in 0..self.active_tile_count() {
+            let items = &self.tiles[tile_index].items;
+            let rect = self.tile_rect(tile_index);
             let mut start = 0;
             while start < items.len() {
                 let epoch = items[start].barrier_epoch;
@@ -115,13 +126,22 @@ impl TileBins {
         culled
     }
 
-    /// Rasterizes ordered simple fills and counts tile-local work hidden by complete opaque cores.
-    pub(crate) fn rasterize(&self, buffer: &mut RgbaBuffer, isa: SimdIsa) -> usize {
+    /// Rasterizes visible primitive references only where a tile intersects requested damage.
+    pub(crate) fn rasterize(
+        &self,
+        buffer: &mut RgbaBuffer,
+        isa: SimdIsa,
+        damage: &[DamageRect],
+    ) -> usize {
         let mut culled = 0usize;
-        for (tile_index, items) in self.tiles.iter().enumerate() {
+        for tile_index in 0..self.active_tile_count() {
+            let tile_rect = self.tile_rect(tile_index);
+            if !damage.iter().any(|rect| tile_rect.intersects(rect)) {
+                continue;
+            }
+            let items = &self.tiles[tile_index].items;
             let tile_x = (tile_index % self.columns) * L1_TILE_DIM;
             let tile_y = (tile_index / self.columns) * L1_TILE_DIM;
-            let tile_rect = tile_rect(buffer, tile_x, tile_y);
             let mut start = 0;
             while start < items.len() {
                 let epoch = items[start].barrier_epoch;
@@ -129,25 +149,28 @@ impl TileBins {
                 while end < items.len() && items[end].barrier_epoch == epoch {
                     end += 1;
                 }
-                let mut visible_start = start;
-                for index in (start..end).rev() {
-                    if items[index]
-                        .opaque_core
-                        .is_some_and(|core| contains_rect(core, tile_rect))
-                    {
-                        visible_start = index;
-                        break;
-                    }
-                }
+                let visible_start = (start..end)
+                    .rev()
+                    .find(|index| {
+                        items[*index]
+                            .opaque_core
+                            .is_some_and(|core| contains_rect(core, tile_rect))
+                    })
+                    .unwrap_or(start);
                 culled = culled.saturating_add(visible_start - start);
                 for item in &items[visible_start..end] {
-                    kernel_simd::rasterize_tile(
-                        buffer,
-                        tile_x as u32,
-                        tile_y as u32,
-                        &item.quad,
-                        isa,
-                    );
+                    for rect in damage {
+                        if tile_rect.intersects(rect) {
+                            kernel_simd::rasterize_tile_damage(
+                                buffer,
+                                tile_x as u32,
+                                tile_y as u32,
+                                &item.quad,
+                                isa,
+                                *rect,
+                            );
+                        }
+                    }
                 }
                 start = end;
             }
@@ -155,10 +178,76 @@ impl TileBins {
         culled
     }
 
-    /// Returns the number of 64x64 bins in each axis for diagnostics and tests.
+    /// Counts unique 64x64 tiles touched by one or two damage rectangles.
+    pub(crate) fn dirty_tile_count(
+        &self,
+        plan: &FramePlan,
+        damage: &[DamageRect],
+    ) -> Result<usize, ScalarRenderError> {
+        let width = usize::try_from(plan.viewport().width.0)
+            .map_err(|_| ScalarRenderError::InvalidViewport)?;
+        let height = usize::try_from(plan.viewport().height.0)
+            .map_err(|_| ScalarRenderError::InvalidViewport)?;
+        if width == 0 || height == 0 {
+            return Err(ScalarRenderError::InvalidViewport);
+        }
+        let columns = width.div_ceil(L1_TILE_DIM);
+        let rows = height.div_ceil(L1_TILE_DIM);
+        let mut count = 0;
+        for tile_y in 0..rows {
+            for tile_x in 0..columns {
+                let rect = DamageRect::new(
+                    (tile_x * L1_TILE_DIM) as i32,
+                    (tile_y * L1_TILE_DIM) as i32,
+                    ((tile_x + 1) * L1_TILE_DIM).min(width) as i32,
+                    ((tile_y + 1) * L1_TILE_DIM).min(height) as i32,
+                );
+                count += usize::from(
+                    damage
+                        .iter()
+                        .any(|damage_rect| rect.intersects(damage_rect)),
+                );
+            }
+        }
+        Ok(count)
+    }
+
+    /// Returns tile-grid dimensions for renderer diagnostics and tests.
     #[cfg(test)]
     pub(crate) const fn dimensions(&self) -> (usize, usize) {
-        (self.columns, self.tiles.len() / self.columns)
+        (self.columns, self.rows)
+    }
+
+    /// Hashes every bin vector address and capacity for stable-pool regression checks.
+    #[cfg(test)]
+    pub(crate) fn pool_fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        hash_word(&mut hash, self.tiles.as_ptr() as usize as u64);
+        hash_word(&mut hash, self.tiles.capacity() as u64);
+        hash_word(&mut hash, self.columns as u64);
+        hash_word(&mut hash, self.rows as u64);
+        for tile in &self.tiles {
+            hash_word(&mut hash, tile.items.as_ptr() as usize as u64);
+            hash_word(&mut hash, tile.items.capacity() as u64);
+        }
+        hash
+    }
+
+    /// Returns the number of tile slots sized for the most recently prepared frame.
+    fn active_tile_count(&self) -> usize {
+        self.columns.saturating_mul(self.rows)
+    }
+
+    /// Returns one clipped edge-tile rectangle in viewport coordinates.
+    fn tile_rect(&self, index: usize) -> DamageRect {
+        let x = (index % self.columns) * L1_TILE_DIM;
+        let y = (index / self.columns) * L1_TILE_DIM;
+        DamageRect::new(
+            x as i32,
+            y as i32,
+            (x + L1_TILE_DIM).min(self.width) as i32,
+            (y + L1_TILE_DIM).min(self.height) as i32,
+        )
     }
 }
 
@@ -187,7 +276,7 @@ fn bin_quad(
     width: usize,
     height: usize,
     columns: usize,
-    tiles: &mut [Vec<DrawItem>],
+    tiles: &mut [Tile],
 ) -> Result<(), ScalarRenderError> {
     let [x, y, quad_width, quad_height] = quad.bounds;
     if quad_width <= 0.0 || quad_height <= 0.0 {
@@ -207,7 +296,7 @@ fn bin_quad(
     };
     for tile_y in (y0 / L1_TILE_DIM)..=(y1.saturating_sub(1) / L1_TILE_DIM) {
         for tile_x in (x0 / L1_TILE_DIM)..=(x1.saturating_sub(1) / L1_TILE_DIM) {
-            let tile = &mut tiles[tile_y * columns + tile_x];
+            let tile = &mut tiles[tile_y * columns + tile_x].items;
             tile.try_reserve(1)
                 .map_err(|_| ScalarRenderError::Overflow)?;
             tile.push(item);
@@ -274,16 +363,6 @@ fn is_integer_solid_quad(quad: &QuadInstance) -> bool {
         && quad.xform_and_clip == 0
 }
 
-/// Computes the visible part of a 64x64 edge tile in viewport coordinates.
-fn tile_rect(buffer: &RgbaBuffer, x: usize, y: usize) -> DamageRect {
-    DamageRect::new(
-        x as i32,
-        y as i32,
-        (x + L1_TILE_DIM).min(buffer.width() as usize) as i32,
-        (y + L1_TILE_DIM).min(buffer.height() as usize) as i32,
-    )
-}
-
 /// Tests full containment without relying on rectangle intersection alone.
 fn contains_rect(outer: DamageRect, inner: DamageRect) -> bool {
     !inner.is_empty()
@@ -291,6 +370,13 @@ fn contains_rect(outer: DamageRect, inner: DamageRect) -> bool {
         && outer.y0 <= inner.y0
         && outer.x1 >= inner.x1
         && outer.y1 >= inner.y1
+}
+
+/// Extends a small FNV hash with one stable pointer or capacity value.
+#[cfg(test)]
+fn hash_word(hash: &mut u64, word: u64) {
+    *hash ^= word;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
 }
 
 #[cfg(test)]
@@ -315,7 +401,8 @@ mod tests {
             RenderOp::Barrier,
             RenderOp::Draw(PrimitiveRange { start: 1, count: 1 }),
         ]);
-        let bins = TileBins::build(&plan).unwrap().unwrap();
+        let mut bins = TileBins::default();
+        assert!(bins.prepare(&plan).unwrap());
         assert_eq!(bins.dimensions(), (2, 1));
         assert!(bins.supports_vector_fill());
     }

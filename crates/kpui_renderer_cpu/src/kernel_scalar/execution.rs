@@ -1,82 +1,163 @@
 // @author kongweiguang
 
-//! Ordered frame execution, strict clip/layer validation, and isolated compositing.
+//! Ordered frame execution with reusable clip, operation, and isolated-layer storage.
 
-use kpui_render::color_pipe::round_div_255;
-use kpui_scene::{FramePlan, LayerId, PrimitiveKind, RenderOp};
-use kpui_types::Color;
+mod layers;
+
+use kpui_scene::{DrawStream, FramePlan, LayerId, PrimitiveKind, RenderOp};
+use kpui_types::ClipId;
 
 use super::ScalarRenderError;
-use super::geometry::{ClipShape, blend_at, clip_coverage, coverage_byte, scale_premultiplied};
+use super::geometry::ClipShape;
 use super::resources::ScalarReferenceResources;
-use super::typed::{draw_quad_range, draw_stream, resolve_clip};
+use super::typed::{RasterScratch, draw_quad_range, draw_stream, resolve_clip_into};
 use crate::RgbaBuffer;
+use layers::{active_target, begin_layer, composite, end_layer};
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ClipEntry {
     token: u64,
-    shapes: Vec<ClipShape>,
+    first_shape: usize,
+    shape_count: usize,
 }
 
-struct ActiveLayer {
-    id: LayerId,
-    buffer: RgbaBuffer,
+#[derive(Debug, Default)]
+struct LayerSlot {
+    id: Option<LayerId>,
+    buffer: Option<RgbaBuffer>,
     clip_depth: usize,
     clip_tokens: Vec<u64>,
     composite_clips: Vec<ClipShape>,
 }
 
-struct RenderState {
+#[derive(Clone, Copy, Debug)]
+struct OrderedStream {
+    original_index: usize,
+    stream: DrawStream,
+}
+
+/// Reusable scratch state for one scalar renderer; frame reset retains every vector capacity.
+#[derive(Debug, Default)]
+pub(crate) struct RenderState {
     clips: Vec<ClipEntry>,
+    clip_shapes: Vec<ClipShape>,
     next_clip_token: u64,
-    active_layers: Vec<ActiveLayer>,
-    finished_layers: Vec<ActiveLayer>,
+    active_layers: Vec<usize>,
+    finished_layers: Vec<usize>,
+    layer_pool: Vec<LayerSlot>,
+    next_layer_slot: usize,
+    sorted_streams: Vec<OrderedStream>,
+    draw_clip_scratch: Vec<ClipShape>,
+    primitive_clip_scratch: Vec<ClipShape>,
+    clip_id_scratch: Vec<ClipId>,
 }
 
 impl RenderState {
-    /// Creates empty operation stacks and reserves the first stable clip-stack token.
-    fn new() -> Self {
-        Self {
-            clips: Vec::new(),
-            next_clip_token: 1,
-            active_layers: Vec::new(),
-            finished_layers: Vec::new(),
-        }
+    /// Clears logical frame state while retaining buffers and allocation capacity for reuse.
+    fn reset(&mut self) {
+        self.clips.clear();
+        self.clip_shapes.clear();
+        self.next_clip_token = 1;
+        self.active_layers.clear();
+        self.finished_layers.clear();
+        self.next_layer_slot = 0;
+        self.sorted_streams.clear();
+        self.draw_clip_scratch.clear();
+        self.primitive_clip_scratch.clear();
+        self.clip_id_scratch.clear();
     }
 
-    /// Pushes a clip with a unique token so layer composition can avoid multiplying it twice.
-    fn push_clip(&mut self, shapes: Vec<ClipShape>) -> Result<(), ScalarRenderError> {
+    /// Resolves one pushed clip into reusable scratch before appending its flattened shapes.
+    fn push_clip(
+        &mut self,
+        plan: &FramePlan,
+        resources: &ScalarReferenceResources<'_>,
+        id: ClipId,
+    ) -> Result<(), ScalarRenderError> {
+        self.primitive_clip_scratch.clear();
+        resolve_clip_into(
+            plan,
+            resources,
+            id,
+            &mut self.primitive_clip_scratch,
+            &mut self.clip_id_scratch,
+        )?;
         let token = self.next_clip_token;
         self.next_clip_token = token.checked_add(1).ok_or(ScalarRenderError::Overflow)?;
-        self.clips.push(ClipEntry { token, shapes });
+        self.clips
+            .try_reserve(1)
+            .map_err(|_| ScalarRenderError::Overflow)?;
+        self.clip_shapes
+            .try_reserve(self.primitive_clip_scratch.len())
+            .map_err(|_| ScalarRenderError::Overflow)?;
+        let first_shape = self.clip_shapes.len();
+        self.clip_shapes
+            .extend_from_slice(&self.primitive_clip_scratch);
+        self.clips.push(ClipEntry {
+            token,
+            first_shape,
+            shape_count: self.primitive_clip_scratch.len(),
+        });
+        self.primitive_clip_scratch.clear();
         Ok(())
     }
 
-    /// Returns hard inherited rectangles and only the clip suffix owned by the active layer.
-    fn draw_clip_shapes(&self) -> Vec<ClipShape> {
-        let Some(layer) = self.active_layers.last() else {
-            return self
-                .clips
-                .iter()
-                .flat_map(|entry| entry.shapes.iter().copied())
-                .collect();
-        };
-        let mut shapes = self.clips[..layer.clip_depth]
-            .iter()
-            .flat_map(|entry| entry.shapes.iter().copied())
-            .map(ClipShape::rectangle_only)
-            .filter(|shape| shape.rect.is_some())
-            .collect::<Vec<_>>();
-        shapes.extend(
-            self.clips[layer.clip_depth..]
-                .iter()
-                .flat_map(|entry| entry.shapes.iter().copied()),
-        );
-        shapes
+    /// Builds the effective clip stack in retained scratch, deferring inherited complex masks.
+    fn build_draw_clip_shapes(&mut self) -> Result<(), ScalarRenderError> {
+        self.draw_clip_scratch.clear();
+        let inherited_depth = self
+            .active_layers
+            .last()
+            .map_or(0, |index| self.layer_pool[*index].clip_depth);
+        let shape_count = self.clips.iter().map(|entry| entry.shape_count).sum();
+        self.draw_clip_scratch
+            .try_reserve(shape_count)
+            .map_err(|_| ScalarRenderError::Overflow)?;
+        for (index, entry) in self.clips.iter().enumerate() {
+            let end = entry
+                .first_shape
+                .checked_add(entry.shape_count)
+                .ok_or(ScalarRenderError::Overflow)?;
+            let shapes = self
+                .clip_shapes
+                .get(entry.first_shape..end)
+                .ok_or(ScalarRenderError::Overflow)?;
+            if index < inherited_depth {
+                self.draw_clip_scratch
+                    .extend(shapes.iter().copied().map(ClipShape::rectangle_only));
+            } else {
+                self.draw_clip_scratch.extend_from_slice(shapes);
+            }
+        }
+        Ok(())
     }
 
-    /// Verifies that a layer still owns the exact clip stack prefix captured at entry.
-    fn clip_stack_matches(&self, layer: &ActiveLayer) -> bool {
+    /// Hashes every retained scalar scratch pointer and capacity for allocation stability checks.
+    #[cfg(test)]
+    pub(crate) fn pool_fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        hash_vec(&mut hash, &self.clips);
+        hash_vec(&mut hash, &self.clip_shapes);
+        hash_vec(&mut hash, &self.active_layers);
+        hash_vec(&mut hash, &self.finished_layers);
+        hash_vec(&mut hash, &self.layer_pool);
+        hash_vec(&mut hash, &self.sorted_streams);
+        hash_vec(&mut hash, &self.draw_clip_scratch);
+        hash_vec(&mut hash, &self.primitive_clip_scratch);
+        hash_vec(&mut hash, &self.clip_id_scratch);
+        for layer in &self.layer_pool {
+            hash_vec(&mut hash, &layer.clip_tokens);
+            hash_vec(&mut hash, &layer.composite_clips);
+            if let Some(buffer) = &layer.buffer {
+                hash_word(&mut hash, buffer.bytes.as_ptr() as usize as u64);
+                hash_word(&mut hash, buffer.bytes.capacity() as u64);
+            }
+        }
+        hash
+    }
+
+    /// Checks the current clip tokens against the exact stack captured by a layer.
+    fn clip_stack_matches(&self, layer: &LayerSlot) -> bool {
         self.clips.len() == layer.clip_depth
             && self
                 .clips
@@ -86,18 +167,41 @@ impl RenderState {
     }
 }
 
-/// Validates the viewport, initializes the clear buffer, and executes the complete frame.
+/// Allocates a standalone reference image and executes the complete frame into it.
 pub(super) fn render(
     plan: &FramePlan,
     resources: &ScalarReferenceResources<'_>,
 ) -> Result<RgbaBuffer, ScalarRenderError> {
-    let viewport = plan.viewport();
-    let width = u32::try_from(viewport.width.0).map_err(|_| ScalarRenderError::InvalidViewport)?;
-    let height =
-        u32::try_from(viewport.height.0).map_err(|_| ScalarRenderError::InvalidViewport)?;
+    let (width, height) = checked_viewport(plan)?;
     let mut root = RgbaBuffer::try_new(width, height, plan.clear_color())?;
-    let mut state = RenderState::new();
-    execute_frame(plan, resources, &mut root, &mut state)?;
+    let mut state = RenderState::default();
+    let damage = [kpui_scene::DamageRect::new(
+        0,
+        0,
+        width as i32,
+        height as i32,
+    )];
+    render_into(plan, resources, &mut root, &mut state, &damage)?;
+    Ok(root)
+}
+
+/// Executes a frame into a caller-owned buffer while touching only the requested damage strips.
+pub(super) fn render_into(
+    plan: &FramePlan,
+    resources: &ScalarReferenceResources<'_>,
+    root: &mut RgbaBuffer,
+    state: &mut RenderState,
+    damage: &[kpui_scene::DamageRect],
+) -> Result<(), ScalarRenderError> {
+    let (width, height) = checked_viewport(plan)?;
+    if root.width() != width || root.height() != height {
+        return Err(ScalarRenderError::InvalidViewport);
+    }
+    state.reset();
+    for rect in damage {
+        root.clear_rect(*rect, plan.clear_color());
+    }
+    execute_frame(plan, resources, root, state, damage)?;
     if !state.clips.is_empty() {
         return Err(ScalarRenderError::UnclosedClipStack);
     }
@@ -107,41 +211,81 @@ pub(super) fn render(
     if !state.finished_layers.is_empty() {
         return Err(ScalarRenderError::MissingFinishedLayer);
     }
-    Ok(root)
+    Ok(())
 }
 
-/// Interleaves typed stream records with operations by their declared operation index and sequence.
+/// Converts a frame viewport to checked CPU raster dimensions.
+fn checked_viewport(plan: &FramePlan) -> Result<(u32, u32), ScalarRenderError> {
+    let viewport = plan.viewport();
+    let width = u32::try_from(viewport.width.0).map_err(|_| ScalarRenderError::InvalidViewport)?;
+    let height =
+        u32::try_from(viewport.height.0).map_err(|_| ScalarRenderError::InvalidViewport)?;
+    if width == 0 || height == 0 || width > crate::MAX_RASTER_DIM || height > crate::MAX_RASTER_DIM
+    {
+        return Err(ScalarRenderError::InvalidViewport);
+    }
+    Ok((width, height))
+}
+
+/// Interleaves typed stream records with operations in declared operation and sequence order.
 fn execute_frame(
     plan: &FramePlan,
     resources: &ScalarReferenceResources<'_>,
     root: &mut RgbaBuffer,
     state: &mut RenderState,
+    damage: &[kpui_scene::DamageRect],
 ) -> Result<(), ScalarRenderError> {
-    let mut streams = plan.draw_streams().to_vec();
-    if streams
+    state
+        .sorted_streams
+        .try_reserve(plan.draw_streams().len())
+        .map_err(|_| ScalarRenderError::Overflow)?;
+    for (original_index, stream) in plan.draw_streams().iter().copied().enumerate() {
+        state.sorted_streams.push(OrderedStream {
+            original_index,
+            stream,
+        });
+    }
+    if state
+        .sorted_streams
         .iter()
-        .any(|stream| stream.op_index as usize > plan.ops().len())
+        .any(|entry| entry.stream.op_index as usize > plan.ops().len())
     {
         return Err(ScalarRenderError::InvalidPrimitiveRange);
     }
-    streams.sort_by_key(|stream| (stream.op_index, stream.sequence));
+    state.sorted_streams.sort_unstable_by_key(|entry| {
+        (
+            entry.stream.op_index,
+            entry.stream.sequence,
+            entry.original_index,
+        )
+    });
     let mut cursor = 0;
     for index in 0..=plan.ops().len() {
         let op_index = u32::try_from(index).map_err(|_| ScalarRenderError::Overflow)?;
         let mut matching_quad_draw = false;
-        while streams
+        while state
+            .sorted_streams
             .get(cursor)
-            .is_some_and(|stream| stream.op_index == op_index)
+            .is_some_and(|entry| entry.stream.op_index == op_index)
         {
-            let stream = streams[cursor];
-            let clips = state.draw_clip_shapes();
-            draw_stream(
-                active_target(root, &mut state.active_layers),
-                plan,
-                resources,
-                stream,
-                &clips,
-            )?;
+            let stream = state.sorted_streams[cursor].stream;
+            state.build_draw_clip_shapes()?;
+            let RenderState {
+                layer_pool,
+                active_layers,
+                draw_clip_scratch,
+                primitive_clip_scratch,
+                clip_id_scratch,
+                ..
+            } = state;
+            let target = active_target(root, layer_pool, active_layers)?;
+            let mut scratch = RasterScratch {
+                clip_stack: draw_clip_scratch,
+                primitive_clips: primitive_clip_scratch,
+                clip_ids: clip_id_scratch,
+                damage,
+            };
+            draw_stream(target, plan, resources, stream, &mut scratch)?;
             if stream.kind == PrimitiveKind::Quad
                 && matches!(plan.ops().get(index), Some(RenderOp::Draw(range)) if *range == stream.range)
             {
@@ -150,16 +294,16 @@ fn execute_frame(
             cursor += 1;
         }
         if let Some(op) = plan.ops().get(index).copied() {
-            execute_op(plan, resources, root, state, op, matching_quad_draw)?;
+            execute_op(plan, resources, root, state, op, matching_quad_draw, damage)?;
         }
     }
-    if cursor != streams.len() {
+    if cursor != state.sorted_streams.len() {
         return Err(ScalarRenderError::InvalidPrimitiveRange);
     }
     Ok(())
 }
 
-/// Applies one explicit painter operation without reordering it around barriers or draw streams.
+/// Applies one painter operation without reordering it around clips or isolated layers.
 fn execute_op(
     plan: &FramePlan,
     resources: &ScalarReferenceResources<'_>,
@@ -167,29 +311,34 @@ fn execute_op(
     state: &mut RenderState,
     op: RenderOp,
     matching_quad_draw: bool,
+    damage: &[kpui_scene::DamageRect],
 ) -> Result<(), ScalarRenderError> {
     match op {
         RenderOp::Draw(_) if matching_quad_draw => Ok(()),
         RenderOp::Draw(range) => {
-            let clips = state.draw_clip_shapes();
-            draw_quad_range(
-                active_target(root, &mut state.active_layers),
-                plan,
-                resources,
-                range,
-                0,
-                &clips,
-            )
+            state.build_draw_clip_shapes()?;
+            let RenderState {
+                layer_pool,
+                active_layers,
+                draw_clip_scratch,
+                primitive_clip_scratch,
+                clip_id_scratch,
+                ..
+            } = state;
+            let target = active_target(root, layer_pool, active_layers)?;
+            let mut scratch = RasterScratch {
+                clip_stack: draw_clip_scratch,
+                primitive_clips: primitive_clip_scratch,
+                clip_ids: clip_id_scratch,
+                damage,
+            };
+            draw_quad_range(target, plan, resources, range, 0, &mut scratch)
         }
-        RenderOp::PushClip(id) => state.push_clip(resolve_clip(plan, resources, id)?),
-        RenderOp::PopClip => state
-            .clips
-            .pop()
-            .map(|_| ())
-            .ok_or(ScalarRenderError::ClipStackUnderflow),
-        RenderOp::BeginLayer(id) => begin_layer(state, id, root.width(), root.height()),
+        RenderOp::PushClip(id) => state.push_clip(plan, resources, id),
+        RenderOp::PopClip => pop_clip(state),
+        RenderOp::BeginLayer(id) => begin_layer(state, id, root.width(), root.height(), damage),
         RenderOp::EndLayer(id) => end_layer(state, id),
-        RenderOp::Composite(id) => composite(state, root, id, plan.layer_opacity(id)),
+        RenderOp::Composite(id) => composite(state, root, id, plan.layer_opacity(id), damage),
         RenderOp::Barrier => Ok(()),
         RenderOp::CustomPass(_) | RenderOp::ExternalSurface(_) => {
             Err(ScalarRenderError::UnsupportedRenderOp)
@@ -198,112 +347,26 @@ fn execute_op(
     }
 }
 
-fn begin_layer(
-    state: &mut RenderState,
-    id: LayerId,
-    width: u32,
-    height: u32,
-) -> Result<(), ScalarRenderError> {
-    if state.active_layers.iter().any(|layer| layer.id == id) {
-        return Err(ScalarRenderError::LayerStackMismatch);
-    }
-    let parent_depth = state
-        .active_layers
-        .last()
-        .map_or(0, |layer| layer.clip_depth);
-    let clip_depth = state.clips.len();
-    let composite_clips = state.clips[parent_depth..clip_depth]
-        .iter()
-        .flat_map(|entry| entry.shapes.iter().copied())
-        .filter(|shape| shape.is_complex())
-        .collect();
-    let clip_tokens = state.clips.iter().map(|entry| entry.token).collect();
-    let buffer = RgbaBuffer::try_new(width, height, Color::TRANSPARENT)?;
-    state.active_layers.push(ActiveLayer {
-        id,
-        buffer,
-        clip_depth,
-        clip_tokens,
-        composite_clips,
-    });
-    Ok(())
-}
-
-/// Closes the matching layer only when its inherited clip stack is still paired.
-fn end_layer(state: &mut RenderState, id: LayerId) -> Result<(), ScalarRenderError> {
-    let Some(layer) = state.active_layers.last() else {
-        return Err(ScalarRenderError::LayerStackMismatch);
-    };
-    if layer.id != id || !state.clip_stack_matches(layer) {
-        return Err(ScalarRenderError::LayerStackMismatch);
-    }
-    let layer = state
-        .active_layers
+/// Removes one clip record and its flattened shapes while retaining both capacities.
+fn pop_clip(state: &mut RenderState) -> Result<(), ScalarRenderError> {
+    let entry = state
+        .clips
         .pop()
-        .ok_or(ScalarRenderError::LayerStackMismatch)?;
-    state.finished_layers.push(layer);
+        .ok_or(ScalarRenderError::ClipStackUnderflow)?;
+    state.clip_shapes.truncate(entry.first_shape);
     Ok(())
 }
 
-/// Composites and consumes the most recently finished layer with the requested identifier.
-fn composite(
-    state: &mut RenderState,
-    root: &mut RgbaBuffer,
-    id: LayerId,
-    opacity: f32,
-) -> Result<(), ScalarRenderError> {
-    if state.active_layers.iter().any(|layer| layer.id == id) {
-        return Err(ScalarRenderError::MissingFinishedLayer);
-    }
-    let index = state
-        .finished_layers
-        .iter()
-        .rposition(|layer| layer.id == id)
-        .ok_or(ScalarRenderError::MissingFinishedLayer)?;
-    if !state.clip_stack_matches(&state.finished_layers[index]) {
-        return Err(ScalarRenderError::LayerStackMismatch);
-    }
-    let layer = state.finished_layers.remove(index);
-    let target = active_target(root, &mut state.active_layers);
-    composite_layer(target, &layer.buffer, opacity, &layer.composite_clips)
+/// Hashes a vector's address and capacity without allocating.
+#[cfg(test)]
+fn hash_vec<T>(hash: &mut u64, values: &Vec<T>) {
+    hash_word(hash, values.as_ptr() as usize as u64);
+    hash_word(hash, values.capacity() as u64);
 }
 
-/// Applies group opacity and its captured complex clip prefix once to the finished layer.
-fn composite_layer(
-    target: &mut RgbaBuffer,
-    layer: &RgbaBuffer,
-    opacity: f32,
-    clip_stack: &[ClipShape],
-) -> Result<(), ScalarRenderError> {
-    let opacity = coverage_byte(opacity);
-    if opacity == 0 {
-        return Ok(());
-    }
-    let stride = target.width() as usize * 4;
-    for y in 0..target.height() as usize {
-        for x in 0..target.width() as usize {
-            let mask = coverage_byte(clip_coverage(x as u32, y as u32, clip_stack, &[])?);
-            let factor = round_div_255(u32::from(opacity) * u32::from(mask));
-            if factor == 0 {
-                continue;
-            }
-            let index = y * stride + x * 4;
-            let source = [
-                layer.bytes()[index],
-                layer.bytes()[index + 1],
-                layer.bytes()[index + 2],
-                layer.bytes()[index + 3],
-            ];
-            blend_at(target, index, scale_premultiplied(source, factor));
-        }
-    }
-    Ok(())
-}
-
-/// Selects the innermost active offscreen buffer or the root framebuffer.
-fn active_target<'a>(
-    root: &'a mut RgbaBuffer,
-    layers: &'a mut [ActiveLayer],
-) -> &'a mut RgbaBuffer {
-    layers.last_mut().map_or(root, |layer| &mut layer.buffer)
+/// Extends the pool fingerprint with one pointer or capacity value.
+#[cfg(test)]
+fn hash_word(hash: &mut u64, word: u64) {
+    *hash ^= word;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
 }

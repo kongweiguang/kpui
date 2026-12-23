@@ -15,7 +15,9 @@ pub use resources::{ScalarReferenceResources, ScalarSpriteRgba8};
 use super::RgbaBuffer;
 use core::fmt;
 use kpui_render::RenderError;
-use kpui_scene::FramePlan;
+use kpui_scene::{DamageRect, FramePlan};
+
+pub(super) use execution::RenderState;
 
 /// Failure returned when a frame cannot be rendered faithfully by the scalar reference path.
 #[non_exhaustive]
@@ -118,4 +120,15 @@ pub fn render_scalar_reference_detailed(
     resources: &ScalarReferenceResources<'_>,
 ) -> Result<RgbaBuffer, ScalarRenderError> {
     execution::render(plan, resources)
+}
+
+/// Renders into reusable caller-owned CPU storage and touches only the supplied damage strips.
+pub(crate) fn render_into(
+    plan: &FramePlan,
+    resources: &ScalarReferenceResources<'_>,
+    buffer: &mut RgbaBuffer,
+    state: &mut RenderState,
+    damage: &[DamageRect],
+) -> Result<(), ScalarRenderError> {
+    execution::render_into(plan, resources, buffer, state, damage)
 }

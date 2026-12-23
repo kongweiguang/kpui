@@ -146,6 +146,7 @@ pub(super) fn draw_quad(
     clip_stack: &[ClipShape],
     primitive_clips: &[ClipShape],
     transform: TransformRecord,
+    damage: &[DamageRect],
 ) -> Result<(), ScalarRenderError> {
     let bounds = checked_bounds(quad.bounds)?;
     validate_transform(transform)?;
@@ -162,31 +163,38 @@ pub(super) fn draw_quad(
     let top = bounds[1];
     let height = bounds[3];
     let stride = target.width() as usize * 4;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let mask = clip_coverage(x as u32, y as u32, clip_stack, primitive_clips)?;
-            if mask <= 0.0 {
-                continue;
+    for rect in damage {
+        let clipped_x0 = x0.max(rect.x0.max(0) as usize);
+        let clipped_y0 = y0.max(rect.y0.max(0) as usize);
+        let clipped_x1 = x1.min(rect.x1.max(0).min(target.width() as i32) as usize);
+        let clipped_y1 = y1.min(rect.y1.max(0).min(target.height() as i32) as usize);
+        for y in clipped_y0..clipped_y1 {
+            for x in clipped_x0..clipped_x1 {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let mask = clip_coverage(x as u32, y as u32, clip_stack, primitive_clips)?;
+                if mask <= 0.0 {
+                    continue;
+                }
+                let local = local_point(px, py, transform);
+                let gradient = ((local[1] - top) / height).clamp(0.0, 1.0);
+                let fill_color = interpolate_color(
+                    kpui_types::Color(quad.bg_color_a).to_rgba8_premul(),
+                    kpui_types::Color(quad.bg_color_b).to_rgba8_premul(),
+                    gradient,
+                );
+                let outer = transformed_sdf_coverage(bounds, radii, transform, px, py)? * mask;
+                let inner =
+                    (transformed_sdf_coverage(inner_bounds, inner_radii, transform, px, py)?
+                        * mask)
+                        .min(outer);
+                let source = compose_border_fill(fill_color, outer_color, inner, outer);
+                if source[3] == 0 {
+                    continue;
+                }
+                let index = y * stride + x * 4;
+                blend_at(target, index, source);
             }
-            let local = local_point(px, py, transform);
-            let gradient = ((local[1] - top) / height).clamp(0.0, 1.0);
-            let fill_color = interpolate_color(
-                kpui_types::Color(quad.bg_color_a).to_rgba8_premul(),
-                kpui_types::Color(quad.bg_color_b).to_rgba8_premul(),
-                gradient,
-            );
-            let outer = transformed_sdf_coverage(bounds, radii, transform, px, py)? * mask;
-            let inner = (transformed_sdf_coverage(inner_bounds, inner_radii, transform, px, py)?
-                * mask)
-                .min(outer);
-            let source = compose_border_fill(fill_color, outer_color, inner, outer);
-            if source[3] == 0 {
-                continue;
-            }
-            let index = y * stride + x * 4;
-            blend_at(target, index, source);
         }
     }
     Ok(())

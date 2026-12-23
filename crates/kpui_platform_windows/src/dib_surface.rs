@@ -77,6 +77,9 @@ impl DibSurface {
     /// Resizes the DIB transactionally; a zero axis releases all native backing resources.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), DibSurfaceError> {
         let byte_len = checked_byte_len(width, height)?;
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
         let mut bgra = Vec::new();
         bgra.try_reserve_exact(byte_len)
             .map_err(|_| DibSurfaceError::DimensionOverflow)?;
@@ -418,15 +421,61 @@ mod tests {
         );
     }
 
-    /// Exercises a real offscreen DIB section and memory DC on Windows.
+    /// Presents upload, steady-size reuse, resize, and `BitBlt` through a disposable hidden window.
     #[cfg(windows)]
     #[test]
-    fn win32_offscreen_memory_dc_dib_smoke_test() {
+    fn win32_create_upload_resize_and_present_smoke_test() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+
+        let class = [83_u16, 84, 65, 84, 73, 67, 0];
+        let title = [0_u16];
+        // SAFETY: the built-in STATIC class and nul-terminated strings remain valid during creation.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                3,
+                2,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            // A null HWND means this Windows session has no desktop DC for a presentation smoke test.
+            return;
+        }
+
         let mut surface = DibSurface::new(2, 2).unwrap();
-        let mut pixels = Vec::new();
-        pixels.extend_from_slice(&[255, 0, 0, 255].repeat(4));
-        surface.upload_rgba(&pixels).unwrap();
-        assert!(surface.native.is_some());
-        assert_eq!(surface.bgra_bytes()[..4], [0, 0, 255, 255]);
+        let original_bits = surface.native.as_ref().map(|native| native.bits);
+        surface
+            .upload_rgba(&[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ])
+            .unwrap();
+        surface.present(hwnd as isize).unwrap();
+        surface.resize(2, 2).unwrap();
+        assert_eq!(
+            surface.native.as_ref().map(|native| native.bits),
+            original_bits
+        );
+        surface.resize(3, 2).unwrap();
+        surface
+            .upload_rgba(&[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 16, 32, 48,
+                255, 64, 80, 96, 255,
+            ])
+            .unwrap();
+        surface.present(hwnd as isize).unwrap();
+        // SAFETY: hwnd is the live window created above and is destroyed exactly once here.
+        let destroyed = unsafe { DestroyWindow(hwnd) };
+        assert_ne!(destroyed, 0);
     }
 }

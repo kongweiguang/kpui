@@ -10,7 +10,7 @@
 use kpui_render::color_pipe::{
     apply_mono_coverage, cleartype_blend_opaque, round_div_255, src_over_premultiplied,
 };
-use kpui_scene::QuadInstance;
+use kpui_scene::{DamageRect, QuadInstance};
 
 use crate::RgbaBuffer;
 
@@ -41,24 +41,31 @@ pub fn detect_simd_isa() -> SimdIsa {
     SimdIsa::Scalar
 }
 
-/// Rasterizes one analytic quad intersection inside a 64x64 tile.
-///
-/// Integer aligned fills and gradients use the vector source-over span. Fractional bounds, rounded
-/// corners, and borders evaluate the same SDF coverage equations as the scalar oracle per pixel.
-pub(crate) fn rasterize_tile(
+/// Rasterizes one analytic quad intersection in a tile and a physical damage rectangle.
+pub(crate) fn rasterize_tile_damage(
     buffer: &mut RgbaBuffer,
     tile_x: u32,
     tile_y: u32,
     quad: &QuadInstance,
     isa: SimdIsa,
+    damage: DamageRect,
 ) {
     if !quad_is_finite(quad) || quad.bounds[2] <= 0.0 || quad.bounds[3] <= 0.0 {
         return;
     }
-    if rasterize_integer_fill(buffer, tile_x, tile_y, quad, isa) {
+    let tile = DamageRect::new(
+        tile_x as i32,
+        tile_y as i32,
+        (tile_x + 64).min(buffer.width()) as i32,
+        (tile_y + 64).min(buffer.height()) as i32,
+    );
+    if !tile.intersects(&damage) {
         return;
     }
-    rasterize_analytic_quad(buffer, tile_x, tile_y, quad);
+    if rasterize_integer_fill(buffer, tile_x, tile_y, quad, isa, damage) {
+        return;
+    }
+    rasterize_analytic_quad(buffer, tile_x, tile_y, quad, damage);
 }
 
 /// Validates finite geometry before float-to-pixel conversions are performed.
@@ -76,6 +83,7 @@ fn rasterize_integer_fill(
     tile_y: u32,
     quad: &QuadInstance,
     isa: SimdIsa,
+    damage: DamageRect,
 ) -> bool {
     if quad.bounds.iter().any(|value| value.fract() != 0.0)
         || quad.corner_radii_q2 != [0; 4]
@@ -84,14 +92,22 @@ fn rasterize_integer_fill(
         return false;
     }
     let [left, top, width, height] = quad.bounds;
-    let x0 = (left as i64).max(i64::from(tile_x)).max(0) as u32;
-    let y0 = (top as i64).max(i64::from(tile_y)).max(0) as u32;
+    let x0 = (left as i64)
+        .max(i64::from(tile_x))
+        .max(i64::from(damage.x0))
+        .max(0) as u32;
+    let y0 = (top as i64)
+        .max(i64::from(tile_y))
+        .max(i64::from(damage.y0))
+        .max(0) as u32;
     let x1 = ((left + width) as i64)
         .min(i64::from(tile_x + 64))
+        .min(i64::from(damage.x1))
         .min(i64::from(buffer.width()))
         .max(0) as u32;
     let y1 = ((top + height) as i64)
         .min(i64::from(tile_y + 64))
+        .min(i64::from(damage.y1))
         .min(i64::from(buffer.height()))
         .max(0) as u32;
     if x0 >= x1 || y0 >= y1 {
@@ -111,13 +127,23 @@ fn rasterize_integer_fill(
 }
 
 /// Evaluates one rounded, bordered, or fractional quad with the scalar oracle's exact coverage order.
-fn rasterize_analytic_quad(buffer: &mut RgbaBuffer, tile_x: u32, tile_y: u32, quad: &QuadInstance) {
+fn rasterize_analytic_quad(
+    buffer: &mut RgbaBuffer,
+    tile_x: u32,
+    tile_y: u32,
+    quad: &QuadInstance,
+    damage: DamageRect,
+) {
     let (mut x0, mut y0, mut x1, mut y1) =
         pixel_range(quad.bounds, buffer.width(), buffer.height());
-    x0 = x0.max(tile_x as usize);
-    y0 = y0.max(tile_y as usize);
-    x1 = x1.min((tile_x + 64).min(buffer.width()) as usize);
-    y1 = y1.min((tile_y + 64).min(buffer.height()) as usize);
+    x0 = x0.max(tile_x as usize).max(damage.x0.max(0) as usize);
+    y0 = y0.max(tile_y as usize).max(damage.y0.max(0) as usize);
+    x1 = x1
+        .min((tile_x + 64).min(buffer.width()) as usize)
+        .min(damage.x1.max(0).min(buffer.width() as i32) as usize);
+    y1 = y1
+        .min((tile_y + 64).min(buffer.height()) as usize)
+        .min(damage.y1.max(0).min(buffer.height() as i32) as usize);
     let radii = quad.corner_radii_q2.map(|value| f32::from(value) * 0.25);
     let borders = quad.border_widths_q2.map(|value| f32::from(value) * 0.25);
     let outer_color = kpui_types::Color(quad.border_color).to_rgba8_premul();

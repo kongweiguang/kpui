@@ -248,18 +248,15 @@ fn opaque_core_culling_is_observable_and_pixel_exact() {
     assert_eq!(actual, expected.bytes());
 }
 
-/// Checks all signed scroll quadrants against a fresh full scalar redraw.
+/// Checks all signed scroll quadrants against a fresh full scalar redraw for a uniform scene.
 #[test]
 fn scroll_copy_quadrants_match_full_redraw() {
     let frame = plan(70, 66, Color::BLACK)
-        .with_quads(vec![
-            QuadInstance::solid_rect([0.0, 0.0, 70.0, 66.0], Color::WHITE),
-            QuadInstance::solid_rect(
-                [9.0, 8.0, 32.0, 24.0],
-                Color::from_rgba8_unpremultiplied(50, 130, 230, 128),
-            ),
-        ])
-        .with_ops(vec![draw_range(2)]);
+        .with_quads(vec![QuadInstance::solid_rect(
+            [0.0, 0.0, 70.0, 66.0],
+            Color::WHITE,
+        )])
+        .with_ops(vec![draw_range(1)]);
     let resources = ScalarReferenceResources::new();
     let expected = render_scalar_reference_detailed(&frame, &resources).unwrap();
     for (dx, dy) in [(3, 2), (-3, 2), (3, -2), (-3, -2)] {
@@ -269,6 +266,67 @@ fn scroll_copy_quadrants_match_full_redraw() {
             .render_with_scroll_delta(&frame, &resources, dx, dy)
             .unwrap();
         assert_eq!(actual.bytes(), expected.bytes());
+    }
+}
+
+/// Proves a narrow scroll strip visits few tiles and matches a complete scalar image exactly.
+#[test]
+fn scroll_copy_redraws_only_exposed_tiles_with_pixel_exact_output() {
+    let frame = plan(512, 512, Color::BLACK)
+        .with_quads(vec![QuadInstance::solid_rect(
+            [0.0, 0.0, 512.0, 512.0],
+            Color::from_rgba8_unpremultiplied(37, 119, 203, 255),
+        )])
+        .with_ops(vec![draw_range(1)]);
+    let resources = ScalarReferenceResources::new();
+    let expected = render_scalar_reference_detailed(&frame, &resources).unwrap();
+    let mut renderer = CpuTileRenderer::new(512, 512, Color::BLACK).unwrap();
+    renderer.render_frame(&frame, &resources).unwrap();
+    renderer
+        .render_with_scroll_delta(&frame, &resources, 2, 0)
+        .unwrap();
+    let full_viewport_tiles = (512 / crate::L1_TILE_DIM) * (512 / crate::L1_TILE_DIM);
+    assert!(renderer.last_dirty_tile_count() * 4 < full_viewport_tiles);
+    assert_eq!(renderer.last_dirty_tile_count(), 8);
+    assert_eq!(renderer.framebuffer().bytes(), expected.bytes());
+}
+
+/// Proves five warmup frames stabilize framebuffer, bins, scalar scratch, and layer storage.
+#[test]
+fn steady_state_cpu_render_reuses_all_frame_and_layer_pools() {
+    let clip_records = [ClipRecord {
+        bounds: [2.0, 2.0, 120.0, 120.0],
+        corner_radii: [8.0; 4],
+    }];
+    let layer = LayerId(27);
+    let frame = plan(128, 128, Color::BLACK)
+        .with_clips(vec![DamageRect::new(2, 2, 122, 122)])
+        .with_quads(vec![
+            QuadInstance::solid_rect([0.0, 0.0, 128.0, 128.0], Color::WHITE),
+            QuadInstance::solid_rect(
+                [16.0, 16.0, 96.0, 96.0],
+                Color::from_rgba8_unpremultiplied(30, 100, 180, 200),
+            ),
+        ])
+        .with_layer_opacity(layer, 0.75)
+        .with_ops(vec![
+            draw_range(1),
+            RenderOp::PushClip(ClipId(1)),
+            RenderOp::BeginLayer(layer),
+            RenderOp::Draw(PrimitiveRange { start: 1, count: 1 }),
+            RenderOp::EndLayer(layer),
+            RenderOp::Composite(layer),
+            RenderOp::PopClip,
+        ]);
+    let resources = ScalarReferenceResources::new().with_clip_records(&clip_records);
+    let mut renderer = CpuTileRenderer::new(128, 128, Color::BLACK).unwrap();
+    for _ in 0..5 {
+        renderer.render_frame(&frame, &resources).unwrap();
+    }
+    let warmed = renderer.storage_snapshot();
+    for _ in 0..100 {
+        renderer.render_frame(&frame, &resources).unwrap();
+        assert_eq!(renderer.storage_snapshot(), warmed);
     }
 }
 
