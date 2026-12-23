@@ -136,9 +136,9 @@ fn push_mock_line(
 #[test]
 fn external_consumer_implements_plugin_transport_and_validates_complete_spec_node_records() {
     use kpui::ext::{
-        CapabilityPolicy, PluginSession, PluginTransport, ReceiveStatus, SPEC_CHUNK_MAGIC,
-        SPEC_CHUNK_VERSION, SpecActionRecordV1, SpecChunkHeader, SpecNodeRecordV1, SpecPrimKind,
-        TransportError, encode_spec_chunk_v1, validate_spec_chunk,
+        CapabilityPolicy, PluginSession, PluginTransport, ReceiveStatus, SpecActionRecordV1,
+        SpecChunkHeader, SpecNodeRecordV1, SpecPrimKind, TransportError, encode_spec_chunk_v1,
+        validate_spec_chunk,
     };
 
     #[derive(Debug, Default)]
@@ -170,23 +170,12 @@ fn external_consumer_implements_plugin_transport_and_validates_complete_spec_nod
         }
     }
 
-    let root = SpecNodeRecordV1::root_container(NodeKey::from_str("ext/root"));
-    let btn = SpecNodeRecordV1::child(NodeKey::from_str("ext/btn"), 0, SpecPrimKind::Button)
+    let root = SpecNodeRecordV1::root_container(1);
+    let btn = SpecNodeRecordV1::child(2, 0, SpecPrimKind::Button)
         .with_text_slice(0, 4)
         .with_action_slot(0);
-    let act = SpecActionRecordV1::new(1, 99);
-    let hdr = SpecChunkHeader {
-        magic: SPEC_CHUNK_MAGIC,
-        version: SPEC_CHUNK_VERSION,
-        flags: 0,
-        plugin_generation: 1,
-        node_count: 2,
-        base_revision: Revision(0),
-        new_revision: Revision(1),
-        string_bytes: 4,
-        action_count: 1,
-        reserved: 0,
-    };
+    let act = SpecActionRecordV1::new(1, 2, 99);
+    let hdr = SpecChunkHeader::full_snapshot(1, 2, 0, 1, 4, 1);
     let frame = encode_spec_chunk_v1(&hdr, &[root, btn], &[act], b"ok!!");
 
     let mut transport = LoopbackTransport::default();
@@ -198,7 +187,8 @@ fn external_consumer_implements_plugin_transport_and_validates_complete_spec_nod
     );
 
     let session = PluginSession::new(1, Revision(0));
-    let validated = validate_spec_chunk(&recv_buf, &session, &CapabilityPolicy::new()).unwrap();
+    let policy = CapabilityPolicy::new().with_allowed_action_kinds_mask(1 << 2);
+    let validated = validate_spec_chunk(&recv_buf, &session, &policy).unwrap();
     assert_eq!(validated.nodes().len(), 2);
     assert_eq!(validated.actions().len(), 1);
     assert_eq!(validated.string_pool(), "ok!!");
