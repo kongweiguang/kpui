@@ -30,6 +30,13 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
+    /// Palette slot used for secondary text and subdued icons.
+    pub const MUTED_TOKEN: ThemeTokenId = ThemeTokenId(7);
+    /// Palette slot used for warnings and caution indicators.
+    pub const WARNING_TOKEN: ThemeTokenId = ThemeTokenId(8);
+    /// Palette slot used for selected text and rows.
+    pub const SELECTION_BACKGROUND_TOKEN: ThemeTokenId = ThemeTokenId(9);
+
     /// Builds the dark productivity theme with every semantic palette slot populated.
     #[must_use]
     pub const fn dark() -> Self {
@@ -209,10 +216,8 @@ impl ThemeTokens {
         self.selection_bg
     }
 
-    /// Maps every semantic token into the shared palette without rebuilding the style table.
-    #[must_use]
-    pub fn to_palette(&self) -> Palette {
-        let mut palette = Palette::new();
+    /// Applies every semantic color to an existing palette, preserving its revision history.
+    pub fn apply_to_palette(&self, palette: &mut Palette) -> Result<(), crate::StyleError> {
         let entries = [
             (ThemeTokenId::BACKGROUND, self.background),
             (ThemeTokenId::SURFACE, self.surface),
@@ -221,13 +226,21 @@ impl ThemeTokens {
             (ThemeTokenId::BORDER, self.border),
             (ThemeTokenId::ACCENT, self.accent),
             (ThemeTokenId::DANGER, self.danger),
-            (ThemeTokenId(7), self.muted),
-            (ThemeTokenId(8), self.warning),
-            (ThemeTokenId(9), self.selection_bg),
+            (Self::MUTED_TOKEN, self.muted),
+            (Self::WARNING_TOKEN, self.warning),
+            (Self::SELECTION_BACKGROUND_TOKEN, self.selection_bg),
         ];
         for (token, color) in entries {
-            let _ = palette.set(token, color);
+            palette.set(token, color)?;
         }
+        Ok(())
+    }
+
+    /// Maps every semantic token into a new shared palette.
+    #[must_use]
+    pub fn to_palette(&self) -> Palette {
+        let mut palette = Palette::new();
+        let _ = self.apply_to_palette(&mut palette);
         palette
     }
 }

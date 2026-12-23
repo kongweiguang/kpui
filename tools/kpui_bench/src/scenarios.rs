@@ -5,6 +5,7 @@
 
 mod contract_baseline;
 mod stress_10k;
+mod theme_switch;
 mod virtual_1m;
 mod virtual_1m_init;
 mod warm_emit_commit;
@@ -62,10 +63,11 @@ pub(crate) fn run_named_scenario(
         "stress_10k_240hz" => stress_10k::run(allocator),
         "virtual_1m_init" => virtual_1m_init::run(),
         "virtual_1m_splice" => virtual_1m::run(),
+        "theme_switch_10k" => theme_switch::run(allocator),
         other => Err(ScenarioError {
             code: "scenario_not_active",
             message: format!(
-                "scenario '{other}' is not active in this work package (active: contract_baseline, warm_emit_commit, virtual_1m_init, virtual_1m_splice, stress_10k_240hz)"
+                "scenario '{other}' is not active in this work package (active: contract_baseline, warm_emit_commit, virtual_1m_init, virtual_1m_splice, stress_10k_240hz, theme_switch_10k)"
             ),
         }),
     }
