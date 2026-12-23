@@ -25,9 +25,12 @@ fn committed_scope_accessors_read_published_slots_payloads_and_bindings() {
         .create_scope_for_registry(Some(registry.registry_id()))
         .unwrap();
     let text = "committed λ";
+    let row = RowKey::new(4).unwrap();
+    let bound = route.bind(row);
+    let expected_action = Some((Some(registry.registry_id()), route.id(), bound.payload()));
     let mut writer = SlotWriter::for_registry(registry.registry_id());
     writer.text(NodeKey::from_str("oracle/text"), text);
-    writer.on_click(route.bind(RowKey::new(4).unwrap()));
+    writer.on_click(bound);
     kernel.reconcile(scope, writer.finish().unwrap()).unwrap();
 
     let slots = kernel.committed_scope_slots(scope).unwrap();
@@ -40,6 +43,14 @@ fn committed_scope_accessors_read_published_slots_payloads_and_bindings() {
     );
     assert_eq!(kernel.committed_text(scope, &slot), Some(text));
     assert_eq!(kernel.committed_scope_revision(scope), Some(Revision(1)));
+    assert_eq!(
+        kernel.committed_action_binding(scope, 0, 0),
+        expected_action
+    );
+    assert_eq!(kernel.committed_action_binding(scope, 0, 1), None);
+    assert_eq!(kernel.committed_action_binding(scope, 1, 0), None);
+    assert!(kernel.committed_scope_node_id(scope, 0).is_some());
+    assert_eq!(kernel.committed_scope_node_id(scope, 1), None);
     assert_eq!(
         kernel
             .committed_binding_routes(scope, &slot)
@@ -88,4 +99,6 @@ fn committed_binding_accessor_distinguishes_an_unbound_slot_from_an_invalid_scop
             .map(|routes| routes.collect::<Vec<_>>()),
         Some(Vec::new())
     );
+    assert_eq!(kernel.committed_action_binding(scope, 0, 0), None);
+    assert_eq!(kernel.committed_action_binding(scope, 1, 0), None);
 }

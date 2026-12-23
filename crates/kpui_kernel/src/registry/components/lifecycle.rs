@@ -121,6 +121,20 @@ impl Registry {
         self.restore_component_state_at::<D>(node, state)
     }
 
+    /// Rebuilds the mounted state at one exact node without running lifecycle hooks.
+    ///
+    /// Targeting the node identity avoids scope-level ambiguity when one driver has multiple mounts.
+    pub fn reconstruct_component_at<D: ComponentDriver>(
+        &mut self,
+        driver: ComponentId<D>,
+        node: NodeId,
+        checkpoint: &<D::State as StoreState>::Checkpoint,
+    ) -> Result<(), ComponentError> {
+        self.component_instance(driver, node)?;
+        let state = <D::State as StoreState>::reconstruct(checkpoint);
+        self.restore_component_state_at::<D>(node, state)
+    }
+
     /// Finds one driver state in its owner scope and rejects missing or ambiguous matches.
     fn component_node_for_scope<D: ComponentDriver>(
         &self,

@@ -97,3 +97,64 @@ fn component_state_restore_and_reconstruct_are_side_effect_free() {
         vec![scope, other_scope]
     );
 }
+
+/// Reconstructs two driver instances by node identity without replacing their sibling state.
+#[test]
+fn reconstruct_component_at_targets_one_of_multiple_same_driver_instances() {
+    let mut registry = Registry::new();
+    let editor = registry.component::<DummyEditor>().unwrap();
+    let alternate = registry.component::<AlternateEditor>().unwrap();
+    let mut kernel = Kernel::new();
+    let scope = kernel
+        .create_scope_for_registry(Some(registry.registry_id()))
+        .unwrap();
+    let mut writer = SlotWriter::for_registry(registry.registry_id());
+    writer.component(NodeKey::from_str("oracle/first"), editor, 1);
+    writer.component(NodeKey::from_str("oracle/second"), editor, 2);
+    registry
+        .reconcile_components(&mut kernel, scope, writer.finish().unwrap())
+        .unwrap();
+
+    let first = kernel.committed_scope_node_id(scope, 0).unwrap();
+    let second = kernel.committed_scope_node_id(scope, 1).unwrap();
+    let first_checkpoint = registry
+        .component_state(editor, first)
+        .unwrap()
+        .checkpoint();
+    let second_checkpoint = registry
+        .component_state(editor, second)
+        .unwrap()
+        .checkpoint();
+    registry.update_component(editor, first, "-first").unwrap();
+    registry
+        .update_component(editor, second, "-second")
+        .unwrap();
+
+    registry
+        .reconstruct_component_at(editor, first, &first_checkpoint)
+        .unwrap();
+    assert_eq!(registry.component_state(editor, first).unwrap().0, "doc-1");
+    assert_eq!(
+        registry.component_state(editor, second).unwrap().0,
+        "doc-2-second"
+    );
+    registry
+        .reconstruct_component_at(editor, second, &second_checkpoint)
+        .unwrap();
+    assert_eq!(registry.component_state(editor, second).unwrap().0, "doc-2");
+
+    let alternate_checkpoint = ValueState(99_u32).checkpoint();
+    assert_eq!(
+        registry.reconstruct_component_at(alternate, first, &alternate_checkpoint),
+        Err(ComponentError::TypeMismatch)
+    );
+
+    let empty = SlotWriter::for_registry(registry.registry_id());
+    registry
+        .reconcile_components(&mut kernel, scope, empty.finish().unwrap())
+        .unwrap();
+    assert_eq!(
+        registry.reconstruct_component_at(editor, first, &first_checkpoint),
+        Err(ComponentError::TypeMismatch)
+    );
+}

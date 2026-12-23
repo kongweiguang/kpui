@@ -3,6 +3,7 @@
 //! Runtime-owned signal values and reverse presentation-property indexes.
 
 use kpui_kernel::{Phase, PropBinding, RegisterError, Registry};
+use kpui_scene::{DamageRect, FramePlan};
 use kpui_types::{DirtyFlags, ScopeId, SignalId};
 use std::time::Instant;
 
@@ -121,6 +122,13 @@ impl BindingIndex {
     }
 }
 
+/// Chooses whether the shared signal projection advances an incremental frame revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignalApplyMode {
+    Rebuild,
+    Incremental,
+}
+
 /// Result of a presentation-only signal update.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -172,67 +180,127 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         self.metrics
     }
 
-    /// Applies supported property kinds to warmed frame-plan storage.
+    /// Applies one signal mutation through the shared deterministic binding projection.
     fn apply_signal_value(
         &mut self,
         signal: SignalId,
         value: f32,
     ) -> Result<PresentationUpdate, RuntimeError> {
-        if !self.bindings.is_derived_valid() || !self.signals.set(signal, value) {
+        if !self.signals.set(signal, value) || !self.bindings.is_derived_valid() {
             return Ok(PresentationUpdate::default());
         }
-        let Some(value) = self.signals.get(signal) else {
+        let update = apply_runtime_signals_to_plan(
+            &mut self.frame_plan,
+            &self.bindings,
+            &self.signals,
+            SignalApplyMode::Incremental,
+            Some(signal),
+        )?;
+        if update.quads_changed > 0 {
+            self.frame_index = self.frame_index.saturating_add(1);
+            self.metrics.frame_index = self.frame_index;
+            self.metrics.presentation_updates = update.quads_changed;
+            self.metrics.last_dirty_flags = update.dirty_flags;
+        }
+        Ok(update)
+    }
+}
+
+/// Reapplies every retained runtime signal after base frame quads have been rebuilt.
+pub(super) fn apply_runtime_signals_to_plan(
+    plan: &mut FramePlan,
+    bindings: &BindingIndex,
+    signals: &SignalValues,
+    mode: SignalApplyMode,
+    only_signal: Option<SignalId>,
+) -> Result<PresentationUpdate, RuntimeError> {
+    apply_signal_bindings_to_plan(
+        plan,
+        bindings.entries.iter().copied(),
+        |signal| signals.get(signal),
+        mode,
+        only_signal,
+    )
+}
+
+/// Applies projected committed bindings using the same quad mutation logic as `tick_signal`.
+pub(super) fn apply_projected_signals_to_plan(
+    plan: &mut FramePlan,
+    bindings: &[BindingEntry],
+    signals: &[(SignalId, f32)],
+) -> Result<PresentationUpdate, RuntimeError> {
+    apply_signal_bindings_to_plan(
+        plan,
+        bindings.iter().copied(),
+        |signal| {
+            signals
+                .iter()
+                .find(|(candidate, _)| *candidate == signal)
+                .map(|(_, value)| *value)
+        },
+        SignalApplyMode::Rebuild,
+        None,
+    )
+}
+
+/// Mutates colors and offsets from their immutable base bounds, then records exact damage.
+fn apply_signal_bindings_to_plan(
+    plan: &mut FramePlan,
+    bindings: impl IntoIterator<Item = BindingEntry>,
+    signal_value: impl Fn(SignalId) -> Option<f32>,
+    mode: SignalApplyMode,
+    only_signal: Option<SignalId>,
+) -> Result<PresentationUpdate, RuntimeError> {
+    let mut damage = None;
+    let mut updates = 0_usize;
+    let mut dirty_flags = DirtyFlags::NONE;
+    for entry in bindings {
+        if only_signal.is_some_and(|signal| signal != entry.binding.signal) {
+            continue;
+        }
+        let Some(value) = signal_value(entry.binding.signal) else {
+            continue;
+        };
+        if !value.is_finite() {
+            return Err(RuntimeError::InvalidBinding);
+        }
+        let Some(mut quad) = plan.quads().get(entry.quad_index).copied() else {
             return Err(RuntimeError::InvalidBinding);
         };
-        let mut damage = None;
-        let mut updates = 0_usize;
-        let mut dirty_flags = DirtyFlags::NONE;
-        for index in 0..self.bindings.entries.len() {
-            let entry = self.bindings.entries[index];
-            if entry.binding.signal != signal {
-                continue;
+        let before = quad;
+        let binding_dirty = match entry.binding.prop_kind {
+            PROP_COLOR => {
+                let color = super::frame::animated_color(value);
+                quad.bg_color_a = color.0;
+                quad.bg_color_b = color.0;
+                DirtyFlags::PAINT | DirtyFlags::DAMAGE
             }
-            let Some(mut quad) = self.frame_plan.quads().get(entry.quad_index).copied() else {
-                return Err(RuntimeError::InvalidBinding);
-            };
-            let old_bounds = quad.bounds;
-            match entry.binding.prop_kind {
-                PROP_COLOR => {
-                    let color = super::frame::animated_color(value);
-                    quad.bg_color_a = color.0;
-                    quad.bg_color_b = color.0;
-                    dirty_flags |= DirtyFlags::PAINT | DirtyFlags::DAMAGE;
-                }
-                PROP_OFFSET_X => {
-                    quad.bounds[0] = entry.base_bounds[0] + value.rem_euclid(1.0) * 18.0;
-                    dirty_flags |= DirtyFlags::COMPOSITE | DirtyFlags::DAMAGE;
-                }
-                _ => continue,
+            PROP_OFFSET_X => {
+                quad.bounds[0] = entry.base_bounds[0] + value.rem_euclid(1.0) * 18.0;
+                DirtyFlags::COMPOSITE | DirtyFlags::DAMAGE
             }
-            let next_damage = super::frame::bounds_damage(old_bounds, quad.bounds);
-            damage = Some(damage.map_or(next_damage, |prior: kpui_scene::DamageRect| {
-                prior.union(&next_damage)
-            }));
-            if !self.frame_plan.update_quad_in_place(entry.quad_index, quad) {
-                return Err(RuntimeError::InvalidBinding);
-            }
-            updates = updates.saturating_add(1);
+            _ => continue,
+        };
+        if quad == before {
+            continue;
         }
-        if updates == 0 {
-            return Ok(PresentationUpdate::default());
+        let next_damage = super::frame::bounds_damage(before.bounds, quad.bounds);
+        damage = Some(damage.map_or(next_damage, |prior: DamageRect| prior.union(&next_damage)));
+        if !plan.update_quad_in_place(entry.quad_index, quad) {
+            return Err(RuntimeError::InvalidBinding);
         }
-        if let Some(rect) = damage {
-            self.frame_plan.set_damage_in_place(rect);
-        }
-        self.frame_plan.advance_revision_in_place();
-        self.frame_index = self.frame_index.saturating_add(1);
-        self.metrics.frame_index = self.frame_index;
-        self.metrics.presentation_updates = updates;
-        self.metrics.last_dirty_flags = dirty_flags;
-        Ok(PresentationUpdate {
-            quads_changed: updates,
-            dirty_flags,
-            elapsed_us: 0,
-        })
+        updates = updates.saturating_add(1);
+        dirty_flags |= binding_dirty;
     }
+    if updates > 0 && mode == SignalApplyMode::Incremental {
+        if let Some(rect) = damage {
+            plan.set_damage_in_place(rect);
+        }
+        plan.advance_revision_in_place();
+    }
+    Ok(PresentationUpdate {
+        quads_changed: updates,
+        dirty_flags,
+        elapsed_us: 0,
+    })
 }
