@@ -2,6 +2,8 @@
 
 //! Generational window lifecycle transitions, independent of native window APIs.
 
+#[cfg(windows)]
+use kpui_platform::{PlatformError, PlatformHost, WindowConfig};
 use kpui_types::{SurfaceId, WindowId};
 use std::num::NonZeroU32;
 
@@ -284,6 +286,23 @@ impl WindowArena {
     }
 }
 
+/// Recreates a native window through the existing arena to preserve monotonic generations.
+#[cfg(windows)]
+impl crate::Win32PlatformHost {
+    /// Closes and recreates `window` under a new surface style without replacing its arena.
+    pub fn recreate_window_for_surface_path(
+        &mut self,
+        window: WindowId,
+        surface_path: crate::WindowSurfacePath,
+        config: WindowConfig,
+    ) -> Result<WindowId, PlatformError> {
+        config.validate()?;
+        self.close_window(window)?;
+        self.surface_path = surface_path;
+        self.create_window(config)
+    }
+}
+
 /// Returns the only legal successor for the supplied lifecycle state.
 fn next_state(state: WindowLifecycleState) -> Option<WindowLifecycleState> {
     match state {
@@ -308,6 +327,27 @@ fn id_for(index: u32, generation: u32) -> Result<WindowId, ArenaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retained native id is rejected after a same-arena HWND and surface-path recreation.
+    #[cfg(windows)]
+    #[test]
+    fn host_surface_path_recreation_advances_generation_and_rejects_stale_id() {
+        use kpui_types::{Px, Size};
+
+        let mut host = crate::Win32PlatformHost::new_with_surface_path(
+            crate::WindowSurfacePath::GpuComposition,
+        );
+        let config = WindowConfig::new("KPUI generation recreation", Size::new(Px(96.0), Px(72.0)));
+        let old_window = host.create_window(config.clone()).unwrap();
+        let new_window = host
+            .recreate_window_for_surface_path(old_window, crate::WindowSurfacePath::CpuDib, config)
+            .unwrap();
+        assert_eq!(old_window.index(), new_window.index());
+        assert_eq!(new_window.generation(), old_window.generation() + 1);
+        assert!(host.window_raw_handle(old_window).is_err());
+        assert!(host.window_raw_handle(new_window).is_ok());
+        host.close_window(new_window).unwrap();
+    }
 
     /// A retained native message token cannot cross HWND recreation or surface reassignment.
     #[test]

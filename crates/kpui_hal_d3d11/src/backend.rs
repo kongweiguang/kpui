@@ -18,6 +18,7 @@ use std::time::Instant;
 #[cfg(windows)]
 mod native;
 mod preparation;
+mod surface_api;
 
 use std::collections::VecDeque;
 
@@ -434,20 +435,19 @@ impl RenderBackend for D3D11Backend {
         }
         #[cfg(windows)]
         {
-            let rebuilt = self
-                .surfaces
-                .iter()
-                .map(|surface| {
-                    SurfaceEntry::create(surface.id, surface.width, surface.height, surface.hwnd)
-                })
-                .collect::<Result<Vec<_>, _>>();
-            match rebuilt {
-                Ok(surfaces) => {
-                    self.surfaces = surfaces;
+            let mut rebuild_error = None;
+            for surface in &mut self.surfaces {
+                if let Err(error) = surface.rebuild_after_device_loss() {
+                    rebuild_error = Some(error);
+                    break;
+                }
+            }
+            match rebuild_error {
+                None => {
                     let _ = self.recovery.timer_fired(now, true);
                     Ok(())
                 }
-                Err(_) => {
+                Some(_) => {
                     if self.recovery.timer_fired(now, false) == RecoveryStep::Exhausted {
                         return Err(RenderError::DeviceLost);
                     }

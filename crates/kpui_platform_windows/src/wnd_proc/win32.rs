@@ -7,15 +7,16 @@ use super::{
     is_synchronous_snapshot_query,
 };
 use crate::bootstrap::WAKE_MESSAGE;
-use crate::lifecycle::WindowLifecycleState;
-use crate::modal_pump::{MODAL_PUMP_PERIOD_MS, TIMER_MODAL_PUMP};
+use crate::modal_pump::{
+    MODAL_PUMP_PERIOD_MS, TIMER_MODAL_PUMP, queue_dpi, queue_extent_with_scale, queue_window_close,
+    scale_factor_for_window,
+};
 use crate::{modal_pump::ModalTick, timers};
 use kpui_platform::{PlatformEvent, PointerButton};
-use kpui_types::{DevicePx, Point, ScaleFactor, WindowId};
+use kpui_types::{DevicePx, Point, WindowId};
 use std::ptr;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, SetLastError, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HTCLIENT, KillTimer,
     SIZE_MINIMIZED, SetTimer, SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
@@ -166,18 +167,19 @@ fn route_message(
     window: WindowId,
 ) -> Option<LRESULT> {
     match message {
-        WM_CLOSE => {
-            if let Ok(mut arena) = context.arena.try_lock() {
-                let _ = arena.transition(window, WindowLifecycleState::Closing);
-            }
-            context.queue_event(PlatformEvent::CloseRequested { window });
-            Some(0)
-        }
+        WM_CLOSE => Some(queue_window_close(context, &context.arena, window)),
         WM_ENTERSIZEMOVE => Some(enter_size_move(context, hwnd)),
         WM_EXITSIZEMOVE => Some(exit_size_move(context, hwnd, window)),
         WM_SIZE => Some(queue_size(context, hwnd, window, wparam, lparam)),
         WM_TIMER => route_timer(context, hwnd, wparam),
-        WM_DPICHANGED => Some(queue_dpi(context, window, wparam)),
+        WM_DPICHANGED => Some(queue_dpi(
+            context,
+            hwnd,
+            window,
+            wparam,
+            lparam,
+            &context.modal_pump,
+        )),
         WM_MOVE => Some(queue_move(context, window, lparam)),
         WM_MOUSEMOVE => {
             arm_caret_timer(context, hwnd);
@@ -259,13 +261,28 @@ fn enter_size_move(context: &WndProcContext, hwnd: HWND) -> LRESULT {
 fn exit_size_move(context: &WndProcContext, hwnd: HWND, window: WindowId) -> LRESULT {
     // SAFETY: this callback owns the modal timer ID and immediately cancels it on exit.
     let _ = unsafe { KillTimer(hwnd, TIMER_MODAL_PUMP) };
-    let extent = context
+    let target = context
         .modal_pump
         .try_lock()
         .ok()
         .and_then(|mut pump| pump.exit_size_move());
-    if let Some((width, height)) = extent {
-        queue_extent(context, hwnd, window, width, height);
+    if let Some(target) = target {
+        match (target.extent, target.scale_factor) {
+            (Some((width, height)), scale_factor) => queue_extent_with_scale(
+                context,
+                window,
+                width,
+                height,
+                scale_factor.unwrap_or_else(|| scale_factor_for_window(hwnd)),
+            ),
+            (None, Some(scale_factor)) => {
+                context.queue_event(PlatformEvent::ScaleFactorChanged {
+                    window,
+                    scale_factor,
+                });
+            }
+            (None, None) => {}
+        }
     }
     0
 }
@@ -279,12 +296,18 @@ fn queue_size(
     lparam: LPARAM,
 ) -> LRESULT {
     if wparam as u32 == SIZE_MINIMIZED {
+        let scale_factor = scale_factor_for_window(hwnd);
         if let Ok(mut pump) = context.modal_pump.try_lock()
             && pump.is_active()
         {
             pump.observe_size(0, 0);
+            pump.observe_scale_factor(scale_factor);
             return 0;
         }
+        context.queue_event(PlatformEvent::ScaleFactorChanged {
+            window,
+            scale_factor,
+        });
         context.queue_event(PlatformEvent::Minimized { window });
         return 0;
     }
@@ -295,28 +318,17 @@ fn queue_size(
         && pump.is_active()
     {
         pump.observe_size(width, height);
+        pump.observe_scale_factor(scale_factor_for_window(hwnd));
         return 0;
     }
-    queue_extent(context, hwnd, window, width, height);
-    0
-}
-
-/// Converts a coalesced device-pixel extent into one normalized logical resize event.
-fn queue_extent(context: &WndProcContext, hwnd: HWND, window: WindowId, width: u32, height: u32) {
-    if width == 0 || height == 0 {
-        context.queue_event(PlatformEvent::Minimized { window });
-        return;
-    }
-    let scale_factor = scale_factor_for_window(hwnd);
-    let scale = scale_factor.value() as f32;
-    context.queue_event(PlatformEvent::Resized {
+    queue_extent_with_scale(
+        context,
         window,
-        size: kpui_types::Size::new(
-            kpui_types::Px(width as f32 / scale),
-            kpui_types::Px(height as f32 / scale),
-        ),
-        scale_factor,
-    });
+        width,
+        height,
+        scale_factor_for_window(hwnd),
+    );
+    0
 }
 
 /// Routes the modal repeating timer and kills one-shot timers before processing their policy.
@@ -349,25 +361,13 @@ fn arm_caret_timer(context: &WndProcContext, hwnd: HWND) {
 
 /// Requests only a presentation refresh and carries wake fallback work to the outer event loop.
 fn apply_modal_tick(context: &WndProcContext, hwnd: HWND, tick: ModalTick) {
-    if tick.extent.is_some() {
+    if tick.extent.is_some() || tick.scale_factor.is_some() {
         // SAFETY: a null rectangle invalidates the live window client area for presentation after this callback.
         let _ = unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
     }
     if tick.wake_pending {
         context.queue_event(PlatformEvent::WakeRequested);
     }
-}
-
-/// Queues a DPI snapshot without dereferencing the suggested-frame pointer.
-fn queue_dpi(context: &WndProcContext, window: WindowId, wparam: WPARAM) -> LRESULT {
-    let dpi = (wparam & 0xffff) as f64;
-    if let Ok(scale_factor) = ScaleFactor::new(dpi / 96.0) {
-        context.queue_event(PlatformEvent::ScaleFactorChanged {
-            window,
-            scale_factor,
-        });
-    }
-    0
 }
 
 /// Queues the latest move snapshot after decoding signed client coordinates.
@@ -453,13 +453,6 @@ fn queue_key(context: &WndProcContext, window: WindowId, message: u32, wparam: W
 fn queue_char(context: &WndProcContext, window: WindowId, wparam: WPARAM) -> LRESULT {
     input::queue_char(context, window, wparam);
     0
-}
-
-/// Returns the current HWND DPI with a safe standard-scale fallback.
-fn scale_factor_for_window(hwnd: HWND) -> ScaleFactor {
-    // SAFETY: hwnd is the live callback target supplied by Windows.
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    ScaleFactor::new(f64::from(dpi) / 96.0).unwrap_or(ScaleFactor::STANDARD_1X)
 }
 
 /// Decodes the signed screen-physical point packed in an `lParam` pair.
