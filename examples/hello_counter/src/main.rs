@@ -9,6 +9,7 @@ use kpui::prelude::*;
 const KEY_ROOT: NodeKey = NodeKey::from_str("counter/root");
 const KEY_VALUE: NodeKey = NodeKey::from_str("counter/value");
 const KEY_INCREMENT: NodeKey = NodeKey::from_str("counter/increment");
+const KEY_SECRET: NodeKey = NodeKey::from_str("counter/secret_demo_token");
 
 #[derive(Clone, Debug)]
 struct CounterApp {
@@ -50,6 +51,9 @@ impl Application for CounterApp {
         writer.text_static(KEY_INCREMENT, StyleId::DEFAULT, "Increment");
         writer.on_click(route.bind(1));
         writer.end();
+        if kpui::inspect_bridge::inspect_enabled() {
+            writer.text_static(KEY_SECRET, StyleId::DEFAULT, "secret_demo_token");
+        }
     }
 
     fn reducer() -> Reducer<Self::State, Self::Message> {
@@ -88,9 +92,26 @@ fn make_runtime<H: RuntimeHost>(
 
 fn main() -> Result<(), RuntimeError> {
     let desktop_requested = std::env::args().any(|argument| argument == "--desktop");
+    let inspect_requested = std::env::args().any(|argument| argument == "--inspect-serve");
     let app = CounterApp {
         theme: ThemeTokens::dark(),
     };
+    if inspect_requested && kpui::inspect_bridge::inspect_enabled() {
+        let (runtime, _) = make_runtime(app, HeadlessHost::default())?;
+        return kpui::inspect_bridge::serve_from_runtime(
+            runtime,
+            |runtime, scope, slot, action| {
+                if action != "click" && action != "activate" {
+                    return Err(format!("unsupported counter action {action}"));
+                }
+                runtime
+                    .activate(scope, slot)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .map_err(|_| RuntimeError::InvalidBinding);
+    }
     #[cfg(windows)]
     if desktop_requested {
         let config = WindowConfig::new("KPUI Counter", Size::new(Px(640.0), Px(400.0)))

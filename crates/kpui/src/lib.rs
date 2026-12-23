@@ -8,6 +8,7 @@
 
 pub mod application;
 pub mod host;
+pub mod inspect_bridge;
 pub mod realize;
 pub mod runtime;
 
