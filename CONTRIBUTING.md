@@ -6,7 +6,7 @@ KPUI is an open-source, ultra-high-performance, ultra-compact, Agent-First nativ
 ## 1. Architecture & Documentation
 
 - **Architecture Overview**: [ARCHITECTURE.md](./ARCHITECTURE.md)
-- **User & Developer Guides (`kpui-docs`)**: <https://github.com/kongweiguang/kpui-docs>
+- **User & Developer Guides (`kpui-docs`)**: <https://github.com/kpui-rs/kpui-docs>
 
 ## 2. Core Engineering Rules
 

@@ -40,9 +40,9 @@ rust-version = "1.95"
 authors = ["kongweiguang"]
 license = "Apache-2.0"
 publish = false
-repository = "https://github.com/kongweiguang/kpui"
-homepage = "https://kongweiguang.github.io/kpui-docs/"
-documentation = "https://kongweiguang.github.io/kpui-docs/"
+repository = "https://github.com/kpui-rs/kpui"
+homepage = "https://kpui-rs.github.io/kpui-docs/"
+documentation = "https://kpui-rs.github.io/kpui-docs/"
 
 [workspace.dependencies]
 kpui = { path = "crates/kpui", version = "0.1.0", default-features = false }

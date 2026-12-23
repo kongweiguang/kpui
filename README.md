@@ -6,7 +6,7 @@
 **面向 AI Agent 时代的新一代超高性能、极小体积（`<= 2.5 MB`）、强扩展 Rust 原生桌面 UI 框架。**
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
-[![Docs](https://img.shields.io/badge/docs-kpui--docs-6366f1.svg)](https://kongweiguang.github.io/kpui-docs/)
+[![Docs](https://img.shields.io/badge/docs-kpui--docs-6366f1.svg)](https://kpui-rs.github.io/kpui-docs/)
 
 ---
 
@@ -38,7 +38,7 @@ While `kpui` is in pre-release development (`publish = false`, MSRV **Rust 1.95*
 ```toml
 [dependencies]
 # Option A: Git dependency
-kpui = { git = "https://github.com/kongweiguang/kpui", package = "kpui" }
+kpui = { git = "https://github.com/kpui-rs/kpui", package = "kpui" }
 
 # Option B: Sibling checkout path dependency
 # kpui = { path = "../kpui/crates/kpui" }
@@ -56,7 +56,7 @@ kpui = { git = "https://github.com/kongweiguang/kpui", package = "kpui" }
 
 ## Documentation & Learning
 
-- **Official Documentation Site (`kpui-docs`)**: <https://kongweiguang.github.io/kpui-docs/>
+- **Official Documentation Site (`kpui-docs`)**: <https://kpui-rs.github.io/kpui-docs/>
 - **Architecture Overview**: [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Contributing & Coding Standards**: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - **Changelog**: [CHANGELOG.md](./CHANGELOG.md)
