@@ -5,6 +5,23 @@
 use core::num::NonZeroU64;
 use kpui_types::ScopeId;
 
+mod layout;
+mod snapshot;
+mod snapshot_wire;
+mod transfer;
+mod tree;
+
+pub use layout::PaneRect;
+pub use snapshot::{
+    CollapsedEdgeMemory, DockSnapshot, PanelDescriptor, SnapshotNode, SnapshotNodeKind,
+    restore_from_snapshot,
+};
+pub use snapshot_wire::{decode_snapshot, encode_snapshot};
+pub use tree::{DockEdge, DockError, DockNode, DockNodeId, DockTree};
+
+#[cfg(test)]
+mod tests;
+
 /// Persistent business identifier for a dock panel across sessions (distinct from runtime-only `ScopeId`).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
