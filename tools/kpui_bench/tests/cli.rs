@@ -104,17 +104,17 @@ fn unauthorized_unsafe_under_native_crate_tests_exits_nonzero() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("unauthorized `unsafe`"));
 }
 
-/// Rejects missing, duplicate, and short-SHA header cases through the docs CLI.
+/// Rejects missing, duplicate, and wrong-name Agent Skill frontmatter through the docs CLI.
 #[test]
-fn malformed_llms_headers_exit_nonzero() {
-    let headers = [
-        "kpui_docs_version: 1\ncompatible_kpui_rev: 0123456789abcdef0123456789abcdef01234567\npackage_inventory: 27\nactive_milestone_baseline: Wave-0\n",
-        "version: 1\nversion: 2\ncompatible_kpui_rev: 0123456789abcdef0123456789abcdef01234567\nkpui_docs_version: 1\npackage_inventory: 27\nactive_milestone_baseline: Wave-0\n",
-        "version: 1\ncompatible_kpui_rev: abc1234\nkpui_docs_version: 1\npackage_inventory: 27\nactive_milestone_baseline: Wave-0\n",
+fn malformed_skill_frontmatter_exits_nonzero() {
+    let skills = [
+        "---\nname: kpui\n---\n# Missing desc\n",
+        "---\nname: kpui\nname: other\ndescription: demo\n---\n",
+        "---\nname: wrong\ndescription: demo\n---\n",
     ];
-    for header in headers {
-        let temp = TempDir::new("header");
-        write_docs_fixture(temp.path(), header, None);
+    for skill_text in skills {
+        let temp = TempDir::new("skill");
+        write_docs_fixture(temp.path(), skill_text, None);
         let output = run_cli(&[
             "--verify-markdown",
             temp.path().to_str().expect("path is UTF-8"),
@@ -125,12 +125,12 @@ fn malformed_llms_headers_exit_nonzero() {
     }
 }
 
-/// Rejects an uncompilable active Rust fence after all unrelated route and header checks pass.
+/// Rejects an uncompilable active Rust fence after all unrelated route and skill checks pass.
 #[test]
 fn uncompilable_rust_fence_exits_nonzero() {
     let temp = TempDir::new("fence");
     let invalid = "# Broken\n```rust\ncompile_error!(\"expected fixture failure\");\n```\n";
-    write_docs_fixture(temp.path(), valid_header(), Some(invalid));
+    write_docs_fixture(temp.path(), valid_skill(), Some(invalid));
     let output = run_cli(&[
         "--verify-markdown",
         temp.path().to_str().expect("path is UTF-8"),
@@ -331,28 +331,28 @@ fn synthetic_pe() -> Vec<u8> {
     bytes
 }
 
-/// Writes all required source routes, the header, and one optional active Rust code block.
-fn write_docs_fixture(root: &Path, header: &str, replacement: Option<&str>) {
+/// Writes all required source routes, the Agent Skill bundle, and one optional active Rust fence.
+fn write_docs_fixture(root: &Path, skill_text: &str, replacement: Option<&str>) {
     let routes = [
-        "guide/what-is-kpui.md",
-        "guide/quickstart.md",
-        "guide/mental-model.md",
-        "guide/ai-skill.md",
-        "core/slot-and-state.md",
-        "core/layout-and-virtualization.md",
-        "core/text-and-ime.md",
-        "core/scene-and-rendering.md",
-        "extensions/overview.md",
-        "extensions/headless-base-and-kit.md",
-        "extensions/custom-canvas-and-shaders.md",
-        "extensions/plugin-sandbox.md",
-        "reference/testing-and-linter.md",
-        "reference/binary-size-and-perf.md",
-        "reference/crates-and-features.md",
+        "start/overview.md",
+        "start/quickstart.md",
+        "start/concepts.md",
+        "start/ai-workflow.md",
+        "ui/views-and-state.md",
+        "ui/styling-and-themes.md",
+        "ui/layout-and-lists.md",
+        "ui/text-input-and-ime.md",
+        "components/kit-controls.md",
+        "components/headless-and-interaction.md",
+        "components/dock-data-canvas.md",
+        "components/extensibility-and-plugins.md",
+        "reference/testing-and-diagnostics.md",
+        "reference/rendering-and-performance.md",
+        "reference/architecture-and-crates.md",
         "reference/changelog.md",
     ];
     for route in routes {
-        let content = if route == "guide/quickstart.md" {
+        let content = if route == "start/quickstart.md" {
             replacement.unwrap_or("# Route\n")
         } else {
             "# Route\n"
@@ -360,12 +360,12 @@ fn write_docs_fixture(root: &Path, header: &str, replacement: Option<&str>) {
         write_file(&root.join(route), content);
         write_file(&root.join("en").join(route), "# Route\n");
     }
-    write_file(&root.join("public/llms.txt"), header);
+    write_file(&root.join("skills/kpui/SKILL.md"), skill_text);
 }
 
-/// Returns the five required exact header fields with a 40-digit hexadecimal revision.
-fn valid_header() -> &'static str {
-    "# KPUI\nversion: 1\ncompatible_kpui_rev: 0123456789abcdef0123456789abcdef01234567\nkpui_docs_version: 1\npackage_inventory: 27\nactive_milestone_baseline: Wave-0\n\n"
+/// Returns a minimal valid Agent Skill frontmatter document for CLI fixtures.
+fn valid_skill() -> &'static str {
+    "---\nname: kpui\ndescription: Build and verify KPUI apps.\n---\n# KPUI\n"
 }
 
 /// Creates a minimal kpui workspace that can be scanned without invoking Cargo metadata.

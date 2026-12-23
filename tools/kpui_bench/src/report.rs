@@ -73,12 +73,12 @@ fn push_optional_sections(
     if let Some(value) = markdown {
         let _ = write!(
             out,
-            ",\"markdown\":{{\"routes_verified\":{},\"built_html_routes\":{},\"files_scanned\":{},\"rustdoc_compiled\":{},\"llms_txt_bytes\":{}}}",
+            ",\"markdown\":{{\"routes_verified\":{},\"built_html_routes\":{},\"files_scanned\":{},\"rustdoc_compiled\":{},\"skill_files_verified\":{}}}",
             value.required_routes_verified,
             value.built_html_routes_verified,
             value.markdown_files_scanned,
             value.rustdoc_files_compiled,
-            value.llms_txt_bytes
+            value.skill_files_verified
         );
     }
     if let Some(value) = binary {

@@ -90,19 +90,21 @@ fn discover_kpui_rustdoc_env() -> Option<RustdocEnv> {
         candidates.push(parent.join("deps"));
     }
     candidates.into_iter().find_map(|deps_dir| {
-        let kpui_rlib = find_newest_rlib(&deps_dir, "libkpui-")?;
+        // `kpui_test` builds a smaller subset `libkpui-*.rlib` that must stay alongside the
+        // full-feature portable `libkpui-*.rlib`, so pick the largest `libkpui-` artifact first.
+        let kpui_rlib = find_rlib(&deps_dir, "libkpui-", true)?;
         Some(RustdocEnv {
             deps_dir: deps_dir.clone(),
             kpui_rlib,
-            kpui_test_rlib: find_newest_rlib(&deps_dir, "libkpui_test-"),
+            kpui_test_rlib: find_rlib(&deps_dir, "libkpui_test-", false),
         })
     })
 }
 
-/// Selects the newest matching rlib so stale artifact directories do not win over current builds.
-fn find_newest_rlib(directory: &Path, prefix: &str) -> Option<PathBuf> {
+/// Selects a matching rlib by either largest size (breaking ties by mtime) or newest mtime.
+fn find_rlib(directory: &Path, prefix: &str, prefer_largest: bool) -> Option<PathBuf> {
     let entries = fs::read_dir(directory).ok()?;
-    let mut newest: Option<(SystemTime, u64, PathBuf)> = None;
+    let mut best: Option<(u64, SystemTime, PathBuf)> = None;
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -112,15 +114,19 @@ fn find_newest_rlib(directory: &Path, prefix: &str) -> Option<PathBuf> {
         }
         let metadata = entry.metadata().ok()?;
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let candidate = (modified, metadata.len(), entry.path());
-        if newest
-            .as_ref()
-            .is_none_or(|current| (candidate.0, candidate.1) > (current.0, current.1))
-        {
-            newest = Some(candidate);
+        let candidate = (metadata.len(), modified, entry.path());
+        let is_better = best.as_ref().is_none_or(|current| {
+            if prefer_largest {
+                (candidate.0, candidate.1) > (current.0, current.1)
+            } else {
+                (candidate.1, candidate.0) > (current.1, current.0)
+            }
+        });
+        if is_better {
+            best = Some(candidate);
         }
     }
-    newest.map(|(_, _, path)| path)
+    best.map(|(_, _, path)| path)
 }
 
 /// Paths needed to compile a Markdown fence that imports the KPUI facade.

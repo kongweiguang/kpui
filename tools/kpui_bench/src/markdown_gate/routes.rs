@@ -46,7 +46,7 @@ pub(crate) fn verify_source_routes(docs_dir: &Path, violations: &mut Vec<String>
     verified
 }
 
-/// Checks all generated HTML routes when a Fumadocs `out/` export or legacy VitePress `dist/` exists.
+/// Checks all generated HTML routes when a Fumadocs `out/` export or legacy `VitePress` `dist/` exists.
 pub(crate) fn verify_built_dist_routes(docs_dir: &Path, violations: &mut Vec<String>) -> usize {
     let fumadocs_out = docs_dir.parent().map(|parent| parent.join("out"));
     let dist = match fumadocs_out {
@@ -59,7 +59,7 @@ pub(crate) fn verify_built_dist_routes(docs_dir: &Path, violations: &mut Vec<Str
             legacy
         }
     };
-    for required in ["index.html", "en/index.html", "llms.txt"] {
+    for required in ["index.html", "en/index.html", "SKILL.md"] {
         let path = dist.join(required);
         if !path.is_file() {
             violations.push(format!(

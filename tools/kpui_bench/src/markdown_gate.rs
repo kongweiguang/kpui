@@ -4,9 +4,9 @@
 //! Documentation audit orchestration for bilingual routes, exact metadata headers, and baseline Rust fences.
 
 mod fences;
-mod headers;
 mod routes;
 mod rustdoc;
+mod skill;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,10 +18,10 @@ pub(crate) struct MarkdownReport {
     pub(crate) built_html_routes_verified: usize,
     pub(crate) markdown_files_scanned: usize,
     pub(crate) rustdoc_files_compiled: usize,
-    pub(crate) llms_txt_bytes: usize,
+    pub(crate) skill_files_verified: usize,
 }
 
-/// Verifies bilingual routes, `/llms.txt`, stale identifiers, fence shape, and real rustdoc compilation.
+/// Verifies bilingual routes, Agent Skill bundle, stale identifiers, fence shape, and rustdoc compilation.
 pub(crate) fn verify_markdown_docs(docs_dir: &Path) -> Result<MarkdownReport, Vec<String>> {
     if !docs_dir.is_dir() {
         return Err(vec![format!(
@@ -32,12 +32,11 @@ pub(crate) fn verify_markdown_docs(docs_dir: &Path) -> Result<MarkdownReport, Ve
     let mut violations = Vec::new();
     let routes_verified = routes::verify_source_routes(docs_dir, &mut violations);
     let built_html_routes_verified = routes::verify_built_dist_routes(docs_dir, &mut violations);
-    let llms_txt_bytes =
-        headers::verify_llms_file(&docs_dir.join("public").join("llms.txt"), &mut violations);
+    let (skill_files_verified, mut rustdoc_files_compiled) =
+        skill::verify_skill_bundle(docs_dir, &mut violations);
     let mut markdown_files = Vec::new();
     collect_markdown_files(docs_dir, &mut markdown_files, &mut violations);
 
-    let mut rustdoc_files_compiled = 0;
     for path in &markdown_files {
         match fs::read_to_string(path) {
             Ok(text) => {
@@ -60,7 +59,7 @@ pub(crate) fn verify_markdown_docs(docs_dir: &Path) -> Result<MarkdownReport, Ve
             built_html_routes_verified,
             markdown_files_scanned: markdown_files.len(),
             rustdoc_files_compiled,
-            llms_txt_bytes,
+            skill_files_verified,
         })
     } else {
         Err(violations)
