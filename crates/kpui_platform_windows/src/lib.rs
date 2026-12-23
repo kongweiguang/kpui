@@ -42,7 +42,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, MutexGuard};
 
 #[cfg(windows)]
-pub use dcomp_surface::DCompSurface;
+pub use dcomp_surface::{DCompContent, DCompSurface};
 #[cfg(windows)]
 pub use titlebar::{
     CommittedHitTestSnapshot, HitTestWindowState, SurfacePath as WindowSurfacePath,

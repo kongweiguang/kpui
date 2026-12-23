@@ -2,7 +2,7 @@
 
 //! Generational window lifecycle transitions, independent of native window APIs.
 
-use kpui_types::WindowId;
+use kpui_types::{SurfaceId, WindowId};
 use std::num::NonZeroU32;
 
 /// The eight ordered states for one live window generation.
@@ -26,13 +26,25 @@ pub(crate) enum ArenaError {
         requested: WindowLifecycleState,
     },
     NativeHandleAlreadyAttached,
+    NativeInstanceGenerationExhausted,
+    StaleNativeInstance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeInstanceBinding {
+    window: WindowId,
+    native_instance_generation: u64,
+    hwnd: isize,
+    surface: SurfaceId,
 }
 
 #[derive(Clone, Debug)]
 struct WindowSlot {
     generation: u32,
+    native_instance_generation: u64,
     state: WindowLifecycleState,
     native_handle: Option<isize>,
+    surface: Option<SurfaceId>,
 }
 
 /// UI-thread-owned generation arena; native callbacks store only the packed `WindowId`.
@@ -40,6 +52,7 @@ struct WindowSlot {
 pub(crate) struct WindowArena {
     slots: Vec<WindowSlot>,
     reusable: Vec<u32>,
+    next_native_instance_generation: u64,
 }
 
 impl WindowArena {
@@ -54,14 +67,18 @@ impl WindowArena {
                 });
             }
             slot.state = WindowLifecycleState::Allocated;
+            slot.native_instance_generation = 0;
             slot.native_handle = None;
+            slot.surface = None;
             return id_for(index, slot.generation);
         }
         let index = u32::try_from(self.slots.len()).map_err(|_| ArenaError::UnknownWindow)?;
         self.slots.push(WindowSlot {
             generation: 1,
+            native_instance_generation: 0,
             state: WindowLifecycleState::Allocated,
             native_handle: None,
+            surface: None,
         });
         id_for(index, 1)
     }
@@ -85,6 +102,12 @@ impl WindowArena {
 
     /// Attaches a native handle while moving `Creating` to `Attached` during `WM_NCCREATE`.
     pub(crate) fn attach(&mut self, id: WindowId, native_handle: isize) -> Result<(), ArenaError> {
+        let native_instance_generation = self
+            .next_native_instance_generation
+            .checked_add(1)
+            .ok_or(ArenaError::NativeInstanceGenerationExhausted)?;
+        let surface_generation =
+            NonZeroU32::new(id.generation()).ok_or(ArenaError::UnknownWindow)?;
         let slot = self.slot_mut(id)?;
         if slot.native_handle.is_some() {
             return Err(ArenaError::NativeHandleAlreadyAttached);
@@ -95,8 +118,11 @@ impl WindowArena {
                 requested: WindowLifecycleState::Attached,
             });
         }
+        slot.native_instance_generation = native_instance_generation;
         slot.native_handle = Some(native_handle);
+        slot.surface = Some(SurfaceId::new(id.index(), surface_generation));
         slot.state = WindowLifecycleState::Attached;
+        self.next_native_instance_generation = native_instance_generation;
         Ok(())
     }
 
@@ -110,6 +136,7 @@ impl WindowArena {
             });
         }
         slot.native_handle = None;
+        slot.surface = None;
         slot.state = WindowLifecycleState::Detached;
         Ok(())
     }
@@ -153,6 +180,7 @@ impl WindowArena {
             slot.state = next;
             if next == WindowLifecycleState::Detached {
                 slot.native_handle = None;
+                slot.surface = None;
             }
         }
     }
@@ -162,9 +190,54 @@ impl WindowArena {
         Ok(self.slot(id)?.state)
     }
 
-    /// Returns the native handle currently attached to a live generation.
+    /// Returns the current native binding for a live window generation.
+    pub(crate) fn native_instance_binding(
+        &self,
+        id: WindowId,
+    ) -> Result<NativeInstanceBinding, ArenaError> {
+        let slot = self.slot(id)?;
+        let hwnd = slot.native_handle.ok_or(ArenaError::StaleNativeInstance)?;
+        let surface = slot.surface.ok_or(ArenaError::StaleNativeInstance)?;
+        if slot.native_instance_generation == 0 || slot.state == WindowLifecycleState::Detached {
+            return Err(ArenaError::StaleNativeInstance);
+        }
+        Ok(NativeInstanceBinding {
+            window: id,
+            native_instance_generation: slot.native_instance_generation,
+            hwnd,
+            surface,
+        })
+    }
+
+    /// Rejects a callback token unless its HWND, surface, and native generation still agree.
+    pub(crate) fn validate_native_instance(
+        &self,
+        binding: NativeInstanceBinding,
+    ) -> Result<(), ArenaError> {
+        let slot = self.slot(binding.window)?;
+        if slot.native_instance_generation != binding.native_instance_generation
+            || slot.native_handle != Some(binding.hwnd)
+            || slot.surface != Some(binding.surface)
+            || slot.state == WindowLifecycleState::Detached
+        {
+            return Err(ArenaError::StaleNativeInstance);
+        }
+        Ok(())
+    }
+
+    /// Reports whether a queued window event still belongs to an attached native instance.
+    pub(crate) fn has_live_native_instance(&self, id: WindowId) -> bool {
+        self.native_instance_binding(id)
+            .is_ok_and(|binding| self.validate_native_instance(binding).is_ok())
+    }
+
+    /// Returns the native handle only while the full native instance binding remains valid.
     pub(crate) fn native_handle(&self, id: WindowId) -> Result<Option<isize>, ArenaError> {
-        Ok(self.slot(id)?.native_handle)
+        let handle = self.slot(id)?.native_handle;
+        if handle.is_some() && !self.has_live_native_instance(id) {
+            return Err(ArenaError::StaleNativeInstance);
+        }
+        Ok(handle)
     }
 
     /// Sets a vacant slot to a chosen test generation without changing its lifecycle state.
@@ -230,4 +303,43 @@ fn id_for(index: u32, generation: u32) -> Result<WindowId, ArenaError> {
     NonZeroU32::new(generation)
         .map(|generation| WindowId::new(index, generation))
         .ok_or(ArenaError::UnknownWindow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A retained native message token cannot cross HWND recreation or surface reassignment.
+    #[test]
+    fn native_instance_generation_rejects_old_messages_after_recreation() {
+        let mut arena = WindowArena::default();
+        let old_window = arena.allocate().unwrap();
+        arena
+            .transition(old_window, WindowLifecycleState::Creating)
+            .unwrap();
+        arena.attach(old_window, 0x100).unwrap();
+        let old_binding = arena.native_instance_binding(old_window).unwrap();
+
+        arena.detach_after_nc_destroy(old_window).unwrap();
+        arena.reclaim_detached(old_window).unwrap();
+        let new_window = arena.allocate().unwrap();
+        arena
+            .transition(new_window, WindowLifecycleState::Creating)
+            .unwrap();
+        arena.attach(new_window, 0x200).unwrap();
+        let new_binding = arena.native_instance_binding(new_window).unwrap();
+
+        assert_eq!(old_window.index(), new_window.index());
+        assert_ne!(
+            old_binding.native_instance_generation,
+            new_binding.native_instance_generation
+        );
+        assert_eq!(
+            arena.validate_native_instance(old_binding),
+            Err(ArenaError::UnknownWindow)
+        );
+        assert_eq!(arena.validate_native_instance(new_binding), Ok(()));
+        assert!(!arena.has_live_native_instance(old_window));
+        assert!(arena.has_live_native_instance(new_window));
+    }
 }

@@ -3,6 +3,7 @@
 //! DirectComposition visual clipping and the two-state frame wait protocol.
 
 use kpui_platform::{PlatformError, SurfaceExtent};
+use kpui_types::{DevicePx, Size};
 
 /// Native wait handles for either the idle wake state or a pending frame submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,33 +50,122 @@ impl FrameWaitSet {
     }
 }
 
-/// Owns 256-pixel overallocated extents and updates a `DComp` root visual clip.
+/// Owns the physical viewport, overallocated backing size, and committed composition Visual.
 #[derive(Debug)]
 pub struct DCompSurface {
+    #[cfg(windows)]
+    hwnd: isize,
     extent: SurfaceExtent,
+    active_physical_viewport: Size<DevicePx>,
+    backing_allocation: Size<DevicePx>,
+    #[cfg(windows)]
+    content: Option<DCompContent>,
+    #[cfg(not(windows))]
+    headless_content_present: bool,
+    pending_revision: u64,
+    dcomp_committed_revision: u64,
+    visual_rebuild_required: bool,
     #[cfg(windows)]
     root: CompositionRoot,
 }
 
 impl DCompSurface {
-    /// Creates a clipped composition root after validating physical dimensions.
+    /// Creates a composition root and commits its initial active clip.
     #[cfg(windows)]
     pub fn new(hwnd: isize, width: u32, height: u32) -> Result<Self, PlatformError> {
         let extent = SurfaceExtent::new(width, height)?;
+        let active_physical_viewport = physical_size(extent.viewport_px());
+        let backing_allocation = physical_size(extent.allocated_px());
+        validate_active_within_backing(active_physical_viewport, backing_allocation)?;
         let root = CompositionRoot::new(hwnd as *mut core::ffi::c_void)?;
-        root.set_clip(width, height)?;
-        Ok(Self { extent, root })
+        root.set_clip_rect(active_physical_viewport)?;
+        root.commit()?;
+        Ok(Self {
+            #[cfg(windows)]
+            hwnd,
+            extent,
+            active_physical_viewport,
+            backing_allocation,
+            content: None,
+            pending_revision: 1,
+            dcomp_committed_revision: 1,
+            visual_rebuild_required: false,
+            root,
+        })
     }
 
     /// Creates a headless surface model for deterministic tests and non-Windows builds.
     #[cfg(not(windows))]
     pub fn new(_hwnd: isize, width: u32, height: u32) -> Result<Self, PlatformError> {
+        let extent = SurfaceExtent::new(width, height)?;
+        let active_physical_viewport = physical_size(extent.viewport_px());
+        let backing_allocation = physical_size(extent.allocated_px());
+        validate_active_within_backing(active_physical_viewport, backing_allocation)?;
         Ok(Self {
-            extent: SurfaceExtent::new(width, height)?,
+            extent,
+            active_physical_viewport,
+            backing_allocation,
+            headless_content_present: false,
+            pending_revision: 1,
+            dcomp_committed_revision: 1,
+            visual_rebuild_required: false,
         })
     }
 
-    /// Updates logical viewport dimensions and commits only the root visual clip.
+    /// Replaces the Visual content and tracks the new uncommitted composition revision.
+    pub fn set_content(&mut self, content: Option<DCompContent>) -> Result<(), PlatformError> {
+        #[cfg(windows)]
+        {
+            let current = self
+                .content
+                .as_ref()
+                .map_or(core::ptr::null_mut::<core::ffi::c_void>(), |value| {
+                    value.reference.as_ptr::<core::ffi::c_void>()
+                });
+            let replacement = content
+                .as_ref()
+                .map_or(core::ptr::null_mut::<core::ffi::c_void>(), |value| {
+                    value.reference.as_ptr::<core::ffi::c_void>()
+                });
+            let changed = current != replacement;
+            if let Err(error) = self.root.set_content(content.as_ref()) {
+                self.visual_rebuild_required = true;
+                return Err(error);
+            }
+            if !changed {
+                return Ok(());
+            }
+            self.content = content;
+        }
+        #[cfg(not(windows))]
+        {
+            if self.headless_content_present == content.is_some() {
+                return Ok(());
+            }
+            self.headless_content_present = content.is_some();
+        }
+        self.advance_pending_revision()
+    }
+
+    /// Updates the active physical clip after proving it fits inside the backing allocation.
+    pub fn set_clip_rect(
+        &mut self,
+        active_physical_viewport: Size<DevicePx>,
+    ) -> Result<(), PlatformError> {
+        validate_active_within_backing(active_physical_viewport, self.backing_allocation)?;
+        if self.active_physical_viewport == active_physical_viewport {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if let Err(error) = self.root.set_clip_rect(active_physical_viewport) {
+            self.visual_rebuild_required = true;
+            return Err(error);
+        }
+        self.active_physical_viewport = active_physical_viewport;
+        self.advance_pending_revision()
+    }
+
+    /// Applies viewport changes while retaining the 256-pixel backing allocation hysteresis.
     pub fn resize(
         &mut self,
         width: u32,
@@ -83,11 +173,38 @@ impl DCompSurface {
         interactive_resize: bool,
     ) -> Result<bool, PlatformError> {
         let allocation_changed = self.extent.resize(width, height, interactive_resize)?;
-        #[cfg(windows)]
-        if !self.extent.is_minimized() {
-            self.root.set_clip(width, height)?;
-        }
+        let active = physical_size(self.extent.viewport_px());
+        let backing = physical_size(self.extent.allocated_px());
+        validate_active_within_backing(active, backing)?;
+        self.backing_allocation = backing;
+        self.set_clip_rect(active)?;
         Ok(allocation_changed)
+    }
+
+    /// Commits queued content and clip changes, advancing only the successful `DComp` revision.
+    pub fn commit(&mut self) -> Result<(), PlatformError> {
+        #[cfg(windows)]
+        if let Err(error) = self.root.commit() {
+            self.visual_rebuild_required = true;
+            return Err(error);
+        }
+        self.dcomp_committed_revision = self.pending_revision;
+        Ok(())
+    }
+
+    /// Recreates the Visual after a failed commit and reapplies its content and active clip.
+    pub fn rebuild_visual(&mut self) -> Result<(), PlatformError> {
+        #[cfg(windows)]
+        {
+            let replacement = CompositionRoot::new(self.hwnd as *mut core::ffi::c_void)?;
+            replacement.set_content(self.content.as_ref())?;
+            replacement.set_clip_rect(self.active_physical_viewport)?;
+            replacement.commit()?;
+            self.root = replacement;
+        }
+        self.dcomp_committed_revision = self.pending_revision;
+        self.visual_rebuild_required = false;
+        Ok(())
     }
 
     /// Returns the physical viewport and backing allocation dimensions.
@@ -95,6 +212,73 @@ impl DCompSurface {
     pub const fn extent(&self) -> SurfaceExtent {
         self.extent
     }
+
+    /// Returns the currently visible physical viewport independently from backing capacity.
+    #[must_use]
+    pub const fn active_physical_viewport(&self) -> Size<DevicePx> {
+        self.active_physical_viewport
+    }
+
+    /// Returns the allocated physical backing dimensions.
+    #[must_use]
+    pub const fn backing_allocation(&self) -> Size<DevicePx> {
+        self.backing_allocation
+    }
+
+    /// Returns the revision last committed to DirectComposition.
+    #[must_use]
+    pub const fn dcomp_committed_revision(&self) -> u64 {
+        self.dcomp_committed_revision
+    }
+
+    /// Returns whether commit failure requires a replacement Visual.
+    #[must_use]
+    pub const fn visual_rebuild_required(&self) -> bool {
+        self.visual_rebuild_required
+    }
+
+    /// Advances the pending revision without wrapping and marks rebuild on exhaustion.
+    fn advance_pending_revision(&mut self) -> Result<(), PlatformError> {
+        let Some(next) = self.pending_revision.checked_add(1) else {
+            self.visual_rebuild_required = true;
+            return Err(PlatformError::BackendFailure(
+                "DirectComposition revision exhausted",
+            ));
+        };
+        self.pending_revision = next;
+        Ok(())
+    }
+}
+
+/// Safe owner for a live composition content interface; raw construction remains an FFI boundary.
+#[derive(Debug)]
+pub struct DCompContent {
+    #[cfg(windows)]
+    reference: com::ComPtr,
+}
+
+/// Converts validated physical pixel dimensions into the shared device-pixel size type.
+fn physical_size((width, height): (u32, u32)) -> Size<DevicePx> {
+    Size::new(DevicePx(width as i32), DevicePx(height as i32))
+}
+
+/// Rejects active clip dimensions that are negative or exceed the allocated backing.
+fn validate_active_within_backing(
+    active: Size<DevicePx>,
+    backing: Size<DevicePx>,
+) -> Result<(), PlatformError> {
+    if active.width.0 < 0
+        || active.height.0 < 0
+        || backing.width.0 < 0
+        || backing.height.0 < 0
+        || active.width.0 > backing.width.0
+        || active.height.0 > backing.height.0
+    {
+        return Err(PlatformError::BackendFailure(
+            "active viewport exceeds DirectComposition backing allocation",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -102,270 +286,8 @@ impl DCompSurface {
     unsafe_code,
     reason = "This module owns the small DirectComposition COM ABI boundary"
 )]
-mod com {
-    use super::SurfaceExtent;
-    use core::ffi::c_void;
-    use core::ptr::NonNull;
-    use kpui_platform::PlatformError;
-
-    type HResult = i32;
-    type ComBool = i32;
-
-    #[repr(C)]
-    struct UnknownVTable {
-        query_interface: usize,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-    }
-
-    #[repr(C)]
-    struct DeviceVTable {
-        query_interface: usize,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-        commit: unsafe extern "system" fn(*mut DeviceInterface) -> HResult,
-        _wait_for_commit_completion: usize,
-        _get_frame_statistics: usize,
-        create_target_for_hwnd: unsafe extern "system" fn(
-            *mut DeviceInterface,
-            *mut c_void,
-            ComBool,
-            *mut *mut TargetInterface,
-        ) -> HResult,
-        create_visual:
-            unsafe extern "system" fn(*mut DeviceInterface, *mut *mut VisualInterface) -> HResult,
-        _remaining_methods: [usize; 19],
-    }
-
-    #[repr(C)]
-    struct TargetVTable {
-        query_interface: usize,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-        set_root: unsafe extern "system" fn(*mut TargetInterface, *mut VisualInterface) -> HResult,
-    }
-
-    #[repr(C)]
-    struct VisualVTable {
-        query_interface: usize,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-        _offset_x_value: usize,
-        _offset_x_animation: usize,
-        _offset_y_value: usize,
-        _offset_y_animation: usize,
-        _transform_matrix: usize,
-        _transform_object: usize,
-        _transform_parent: usize,
-        _effect: usize,
-        _bitmap_interpolation: usize,
-        _border_mode: usize,
-        _set_clip_object: usize,
-        set_clip_rect: unsafe extern "system" fn(*mut VisualInterface, *const D2dRect) -> HResult,
-        _set_content: usize,
-        _add_visual: usize,
-        _remove_visual: usize,
-        _remove_all_visuals: usize,
-        _composite_mode: usize,
-    }
-
-    // Locks IDCompositionVisual MSVC COM slot indices so rectangle clipping never hits SetClip(IDCompositionClip*).
-    const _: () = {
-        use core::mem::{offset_of, size_of};
-        const PTR: usize = size_of::<*const ()>();
-        assert!(offset_of!(VisualVTable, _border_mode) == 12 * PTR);
-        assert!(offset_of!(VisualVTable, _set_clip_object) == 13 * PTR);
-        assert!(offset_of!(VisualVTable, set_clip_rect) == 14 * PTR);
-        assert!(offset_of!(VisualVTable, _set_content) == 15 * PTR);
-    };
-
-    #[repr(C)]
-    struct DeviceInterface {
-        vtable: *const DeviceVTable,
-    }
-
-    #[repr(C)]
-    struct TargetInterface {
-        vtable: *const TargetVTable,
-    }
-
-    #[repr(C)]
-    struct VisualInterface {
-        vtable: *const VisualVTable,
-    }
-
-    #[repr(C)]
-    struct D2dRect {
-        left: f32,
-        top: f32,
-        right: f32,
-        bottom: f32,
-    }
-
-    #[repr(C)]
-    struct ComPtr(NonNull<c_void>);
-
-    impl ComPtr {
-        /// Takes ownership of one returned COM reference, rejecting a null output pointer.
-        fn from_raw(raw: *mut c_void) -> Result<Self, PlatformError> {
-            NonNull::new(raw)
-                .map(Self)
-                .ok_or(PlatformError::BackendFailure(
-                    "DirectComposition returned null",
-                ))
-        }
-
-        /// Returns a typed interface pointer while this owned COM reference remains live.
-        fn as_ptr<T>(&self) -> *mut T {
-            self.0.as_ptr().cast()
-        }
-    }
-
-    impl Drop for ComPtr {
-        fn drop(&mut self) {
-            // SAFETY: every ComPtr owns one valid COM interface reference and all interfaces begin with IUnknown.
-            let vtable = unsafe { *(self.0.as_ptr().cast::<*const UnknownVTable>()) };
-            // SAFETY: the COM reference remains owned until this one Release call completes.
-            let _ = unsafe { ((*vtable).release)(self.0.as_ptr()) };
-        }
-    }
-
-    /// Holds a device, HWND target, and root visual as independent RAII COM references.
-    #[derive(Debug)]
-    pub(super) struct CompositionRoot {
-        device: ComPtr,
-        _target: ComPtr,
-        visual: ComPtr,
-    }
-
-    impl CompositionRoot {
-        /// Creates an SDK-layout-verified device, target, and root visual for an HWND.
-        pub(super) fn new(hwnd: *mut c_void) -> Result<Self, PlatformError> {
-            let mut raw_device = core::ptr::null_mut();
-            // SAFETY: the IID and out-pointer are valid; a null DXGI device requests the DComp default device.
-            let status = unsafe {
-                DCompositionCreateDevice(
-                    core::ptr::null_mut(),
-                    &IID_IDCOMPOSITION_DEVICE,
-                    &mut raw_device,
-                )
-            };
-            check_hresult(status, "DCompositionCreateDevice failed")?;
-            let device = ComPtr::from_raw(raw_device)?;
-            let device_ptr = device.as_ptr::<DeviceInterface>();
-            // SAFETY: device_ptr is a live interface created by DCompositionCreateDevice and the out slot is writable.
-            let vtable = unsafe { &*(*device_ptr).vtable };
-            let mut raw_target = core::ptr::null_mut();
-            check_hresult(
-                // SAFETY: hwnd is the live host-owned window and the output slot accepts one COM reference.
-                unsafe { (vtable.create_target_for_hwnd)(device_ptr, hwnd, 1, &mut raw_target) },
-                "IDCompositionDevice::CreateTargetForHwnd failed",
-            )?;
-            let target = ComPtr::from_raw(raw_target.cast())?;
-            let mut raw_visual = core::ptr::null_mut();
-            check_hresult(
-                // SAFETY: device_ptr is live and the output slot accepts one COM reference.
-                unsafe { (vtable.create_visual)(device_ptr, &mut raw_visual) },
-                "IDCompositionDevice::CreateVisual failed",
-            )?;
-            let visual = ComPtr::from_raw(raw_visual.cast())?;
-            let target_ptr = target.as_ptr::<TargetInterface>();
-            let visual_ptr = visual.as_ptr::<VisualInterface>();
-            // SAFETY: the target pointer owns a live COM reference from the same device.
-            let target_vtable = unsafe { &*(*target_ptr).vtable };
-            check_hresult(
-                // SAFETY: the target and visual hold live references from this device.
-                unsafe { (target_vtable.set_root)(target_ptr, visual_ptr) },
-                "IDCompositionTarget::SetRoot failed",
-            )?;
-            let root = Self {
-                device,
-                _target: target,
-                visual,
-            };
-            root.commit()?;
-            Ok(root)
-        }
-
-        /// Sets the root visual clip to the current nonzero client viewport and commits it.
-        pub(super) fn set_clip(&self, width: u32, height: u32) -> Result<(), PlatformError> {
-            if width == 0
-                || height == 0
-                || width > SurfaceExtent::MAX_TEXTURE_DIM_PX
-                || height > SurfaceExtent::MAX_TEXTURE_DIM_PX
-            {
-                return Ok(());
-            }
-            let visual = self.visual.as_ptr::<VisualInterface>();
-            let rect = D2dRect {
-                left: 0.0,
-                top: 0.0,
-                right: width as f32,
-                bottom: height as f32,
-            };
-            // SAFETY: the visual pointer owns a live COM reference from this device.
-            let vtable = unsafe { &*(*visual).vtable };
-            check_hresult(
-                // SAFETY: SetClip reads the four-float rectangle synchronously on the live root visual.
-                unsafe { (vtable.set_clip_rect)(visual, &rect) },
-                "IDCompositionVisual::SetClip failed",
-            )?;
-            self.commit()
-        }
-
-        /// Commits pending visual changes through the device interface.
-        fn commit(&self) -> Result<(), PlatformError> {
-            let device = self.device.as_ptr::<DeviceInterface>();
-            // SAFETY: the device reference remains live for the duration of Commit.
-            let vtable = unsafe { &*(*device).vtable };
-            // SAFETY: Commit takes no borrowed arguments and the device is owned by this value.
-            check_hresult(
-                unsafe { (vtable.commit)(device) },
-                "IDCompositionDevice::Commit failed",
-            )
-        }
-    }
-
-    impl core::fmt::Debug for ComPtr {
-        fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            formatter.debug_tuple("ComPtr").field(&self.0).finish()
-        }
-    }
-
-    /// Returns a platform error when an HRESULT indicates failure.
-    fn check_hresult(status: HResult, message: &'static str) -> Result<(), PlatformError> {
-        if status < 0 {
-            Err(PlatformError::BackendFailure(message))
-        } else {
-            Ok(())
-        }
-    }
-
-    #[repr(C)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
-
-    const IID_IDCOMPOSITION_DEVICE: Guid = Guid {
-        data1: 0xc37e_a93a,
-        data2: 0xe7aa,
-        data3: 0x450d,
-        data4: [0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3],
-    };
-
-    #[link(name = "dcomp")]
-    unsafe extern "system" {
-        fn DCompositionCreateDevice(
-            dxgi_device: *mut c_void,
-            iid: *const Guid,
-            composition_device: *mut *mut c_void,
-        ) -> HResult;
-    }
-}
-
+#[path = "dcomp_surface/com.rs"]
+mod com;
 #[cfg(windows)]
 use com::CompositionRoot;
 
@@ -391,7 +313,25 @@ mod tests {
         ));
     }
 
-    /// Verifies the idle wait contains only `wake_event` and pending frames add latency with a 100ms cap.
+    /// Verifies active clip dimensions are bounded by the independent backing allocation.
+    #[test]
+    fn active_viewport_must_fit_backing_allocation() {
+        let backing = Size::new(DevicePx(512), DevicePx(256));
+        assert!(
+            validate_active_within_backing(Size::new(DevicePx(500), DevicePx(200)), backing)
+                .is_ok()
+        );
+        assert!(
+            validate_active_within_backing(Size::new(DevicePx(513), DevicePx(200)), backing)
+                .is_err()
+        );
+        assert!(
+            validate_active_within_backing(Size::new(DevicePx(500), DevicePx(-1)), backing)
+                .is_err()
+        );
+    }
+
+    /// Confirms the idle wait contains only `wake_event` and pending frames add latency with a 100ms cap.
     #[test]
     fn wait_set_uses_exactly_one_idle_handle_and_two_pending_handles() {
         let idle = FrameWaitSet::new(41, None);
@@ -402,5 +342,51 @@ mod tests {
         assert_eq!(pending.handles(), [41, 73]);
         assert!(pending.frame_pending());
         assert_eq!(pending.timeout_ms(), Some(100));
+    }
+
+    /// Exercises a real `DComp` root, rectangle clip, composition content, and fallible commit.
+    #[cfg(windows)]
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "Capability skips must be visible in the test log"
+    )]
+    fn live_dcomp_visual_clip_set_content_commit_smoke() {
+        use kpui_platform::{PlatformHost, WindowConfig};
+        use kpui_types::Px;
+
+        let mut host = crate::Win32PlatformHost::new();
+        let config = WindowConfig::new(
+            "KPUI DirectComposition smoke",
+            Size::new(Px(128.0), Px(128.0)),
+        );
+        let window = host
+            .create_window(config)
+            .unwrap_or_else(|error| panic!("native smoke window creation failed: {error:?}"));
+        let hwnd = host
+            .window_raw_handle(window)
+            .unwrap_or_else(|error| panic!("native smoke HWND lookup failed: {error:?}"));
+        let mut surface = match DCompSurface::new(hwnd, 64, 64) {
+            Ok(surface) => surface,
+            Err(PlatformError::BackendFailure("DCompositionCreateDevice failed")) => {
+                eprintln!("SKIP: this Windows session has no DirectComposition compositor");
+                let _ = host.close_window(window);
+                return;
+            }
+            Err(error) => panic!("DirectComposition Visual creation failed: {error:?}"),
+        };
+        let initial_revision = surface.dcomp_committed_revision();
+        surface
+            .set_content(None)
+            .unwrap_or_else(|error| panic!("IDCompositionVisual::SetContent failed: {error:?}"));
+        surface
+            .set_clip_rect(Size::new(DevicePx(48), DevicePx(40)))
+            .unwrap_or_else(|error| panic!("IDCompositionVisual::SetClip failed: {error:?}"));
+        surface
+            .commit()
+            .unwrap_or_else(|error| panic!("IDCompositionDevice::Commit failed: {error:?}"));
+        assert!(surface.dcomp_committed_revision() > initial_revision);
+        assert!(!surface.visual_rebuild_required());
+        let _ = host.close_window(window);
     }
 }
