@@ -7,7 +7,7 @@ use kpui_platform::Deadline;
 #[cfg(windows)]
 use kpui_render::SubmissionLease;
 use kpui_render::{
-    FrameResources, GpuResourceLedger, PinnedResourceGuard, PreparedFrame, RenderBackend,
+    FrameResources, GpuResourceLedger, PreparationPool, PreparedFrame, RenderBackend,
     RenderCapabilities, RenderError, SubmissionId,
 };
 use kpui_scene::FramePlan;
@@ -17,14 +17,14 @@ use std::time::Instant;
 
 #[cfg(windows)]
 mod native;
-#[cfg(windows)]
-use native::{SurfaceEntry, map_hresult};
+mod preparation;
 
-#[cfg(windows)]
 use std::collections::VecDeque;
 
 #[cfg(windows)]
 use crate::com::poll_event_query;
+#[cfg(windows)]
+use native::{SurfaceEntry, map_hresult};
 
 #[cfg(windows)]
 #[derive(Debug)]
@@ -36,6 +36,28 @@ struct InFlight {
     reservation: Option<BufferReservation>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceHeadState {
+    Empty,
+    Pending,
+    Complete,
+    Failed(i32),
+}
+
+fn query_fence_head<T>(
+    queue: &VecDeque<T>,
+    query: impl FnOnce(&T) -> Result<bool, i32>,
+) -> FenceHeadState {
+    let Some(head) = queue.front() else {
+        return FenceHeadState::Empty;
+    };
+    match query(head) {
+        Ok(true) => FenceHeadState::Complete,
+        Ok(false) => FenceHeadState::Pending,
+        Err(error) => FenceHeadState::Failed(error),
+    }
+}
+
 /// Native D3D11 backend with per-surface flip history and event-query fence retirement.
 #[derive(Debug)]
 pub struct D3D11Backend {
@@ -45,9 +67,9 @@ pub struct D3D11Backend {
     started: Instant,
     next_submission: u64,
     completed_submission: SubmissionId,
-    pending_plan: Option<FramePlan>,
-    pending_reservation: Option<BufferReservation>,
-    pending_guards: Vec<PinnedResourceGuard>,
+    preparation: Arc<PreparationPool>,
+    configuration_revision: u64,
+    fence_query_failed: bool,
     #[cfg(windows)]
     surfaces: Vec<SurfaceEntry>,
     #[cfg(windows)]
@@ -72,13 +94,13 @@ impl D3D11Backend {
             started: Instant::now(),
             next_submission: 1,
             completed_submission: SubmissionId(0),
-            pending_plan: None,
-            pending_reservation: None,
-            pending_guards: Vec::new(),
+            preparation: PreparationPool::new(3),
+            configuration_revision: 0,
+            fence_query_failed: false,
             #[cfg(windows)]
             surfaces: Vec::new(),
             #[cfg(windows)]
-            in_flight: VecDeque::new(),
+            in_flight: VecDeque::with_capacity(64),
         }
     }
 
@@ -135,7 +157,7 @@ impl D3D11Backend {
         #[cfg(windows)]
         {
             let entry = SurfaceEntry::create(surface, width, height, None).map_err(map_hresult)?;
-            self.install_surface(entry);
+            self.install_surface(entry)?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -159,7 +181,7 @@ impl D3D11Backend {
         {
             let entry =
                 SurfaceEntry::create(surface, width, height, Some(hwnd)).map_err(map_hresult)?;
-            self.install_surface(entry);
+            self.install_surface(entry)?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -226,7 +248,11 @@ impl D3D11Backend {
     }
 
     #[cfg(windows)]
-    fn install_surface(&mut self, entry: SurfaceEntry) {
+    fn install_surface(&mut self, mut entry: SurfaceEntry) -> Result<(), RenderError> {
+        let Some(next_revision) = self.configuration_revision.checked_add(1) else {
+            return Err(RenderError::LedgerOverflow);
+        };
+        entry.configuration_revision = next_revision;
         if let Some(current) = self
             .surfaces
             .iter_mut()
@@ -236,6 +262,8 @@ impl D3D11Backend {
         } else {
             self.surfaces.push(entry);
         }
+        self.configuration_revision = next_revision;
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -252,6 +280,7 @@ impl D3D11Backend {
                 self.buffers.complete_submission(receipt)?;
             }
             self.release_reservation(submission.reservation)?;
+            self.completed_submission = submission.id;
         }
         self.buffers
             .on_device_lost()
@@ -264,16 +293,30 @@ impl D3D11Backend {
 
     #[cfg(windows)]
     fn poll_native_fences(&mut self) -> Result<(), RenderError> {
+        if self.fence_query_failed {
+            return Err(RenderError::ExtensionFailed(
+                "D3D11 fence query is in controlled teardown",
+            ));
+        }
         loop {
-            let completion = {
-                let Some(front) = self.in_flight.front() else {
-                    break;
-                };
+            let completion = query_fence_head(&self.in_flight, |front| {
                 poll_event_query(&front.context, &front.query)
-            };
+            });
             match completion {
-                Ok(true) => {
+                FenceHeadState::Complete => {
+                    let expected = self.completed_submission.0.checked_add(1);
+                    let Some(front) = self.in_flight.front() else {
+                        self.fence_query_failed = true;
+                        return Err(RenderError::ExtensionFailed("D3D11 fence queue changed"));
+                    };
+                    if expected != Some(front.id.0) {
+                        self.fence_query_failed = true;
+                        return Err(RenderError::ExtensionFailed(
+                            "D3D11 fence completion is not contiguous",
+                        ));
+                    }
                     let Some(completed) = self.in_flight.pop_front() else {
+                        self.fence_query_failed = true;
                         return Err(RenderError::ExtensionFailed("D3D11 fence queue changed"));
                     };
                     if let Some(receipt) = completed.receipt {
@@ -282,15 +325,18 @@ impl D3D11Backend {
                     self.release_reservation(completed.reservation)?;
                     self.completed_submission = completed.id;
                 }
-                Ok(false) => break,
-                Err(hresult) => {
+                FenceHeadState::Pending | FenceHeadState::Empty => break,
+                FenceHeadState::Failed(hresult) => {
                     if hresult == crate::DXGI_ERROR_DEVICE_REMOVED
                         || hresult == crate::DXGI_ERROR_DEVICE_RESET
                     {
                         self.begin_device_loss(hresult)?;
                         return Err(RenderError::DeviceLost);
                     }
-                    return Err(RenderError::ExtensionFailed("D3D11 event query failed"));
+                    self.fence_query_failed = true;
+                    return Err(RenderError::ExtensionFailed(
+                        "D3D11 event query failed; submission ownership retained",
+                    ));
                 }
             }
         }
@@ -314,57 +360,53 @@ impl RenderBackend for D3D11Backend {
         plan: &FramePlan,
         resources: &mut FrameResources<'_>,
     ) -> Result<PreparedFrame, RenderError> {
-        if self.pending_plan.is_some() || resources.ledger().id() != self.ledger.id() {
-            return Err(RenderError::ExtensionFailed(
-                "D3D11 prepare state or ledger mismatch",
-            ));
-        }
-        let op_count = plan
-            .ops()
-            .len()
-            .checked_add(plan.draw_streams().len())
-            .and_then(|count| u32::try_from(count).ok())
-            .ok_or(RenderError::LedgerOverflow)?;
-        let reservation = self.reservation_for(plan)?;
-        if let Some(reservation) = reservation {
-            match self.buffers.pin_guard(reservation) {
-                Ok(guard) => self.pending_guards.push(guard),
-                Err(error) => {
-                    let _ = self.buffers.release(reservation);
-                    return Err(error);
-                }
-            }
-        }
-        self.pending_plan = Some(plan.clone());
-        self.pending_reservation = reservation;
-        Ok(PreparedFrame::new(plan.revision(), op_count, 0))
+        self.prepare_internal(plan, resources, None)
     }
 
     fn submit(
         &mut self,
-        frame: PreparedFrame,
+        mut frame: PreparedFrame,
         target: SurfaceId,
     ) -> Result<SubmissionId, RenderError> {
-        let Some(plan) = self.pending_plan.take() else {
+        if frame.backend_id() != Some(self.preparation.backend_id()) {
             return Err(RenderError::ExtensionFailed(
-                "D3D11 submit has no prepared frame",
+                "prepared frame belongs to another backend",
             ));
-        };
-        let reservation = self.pending_reservation.take();
-        let guards = core::mem::take(&mut self.pending_guards);
-        #[cfg(windows)]
-        {
-            drop(frame);
-            self.submit_native(target, plan, reservation, guards)
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (frame, target, plan, guards);
-            self.release_reservation(reservation)?;
-            Err(RenderError::ExtensionFailed(
-                "D3D11 is only available on Windows",
-            ))
+        let target_stamp = self.stamp_for_submit(target)?;
+        frame.validate_for(self.preparation.backend_id(), target_stamp)?;
+        if self.fence_query_failed {
+            return Err(RenderError::ExtensionFailed(
+                "D3D11 backend is in controlled teardown",
+            ));
         }
+        let mut guards = frame.take_pinned_guards();
+        let result = frame.with_plan(|plan| {
+            let reservation = self.reservation_for(plan)?;
+            if let Some(reservation) = reservation {
+                match self.buffers.pin_guard(reservation) {
+                    Ok(guard) => guards.push(guard),
+                    Err(error) => {
+                        let _ = self.release_reservation(Some(reservation));
+                        return Err(error);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                self.submit_native(target, plan, reservation, guards)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = guards;
+                self.release_reservation(reservation)?;
+                Err(RenderError::ExtensionFailed(
+                    "D3D11 is only available on Windows",
+                ))
+            }
+        })?;
+        drop(frame);
+        result
     }
 
     fn poll_completed(&mut self) -> Result<SubmissionId, RenderError> {
@@ -374,6 +416,11 @@ impl RenderBackend for D3D11Backend {
     }
 
     fn recover(&mut self) -> Result<(), RenderError> {
+        if self.fence_query_failed {
+            return Err(RenderError::ExtensionFailed(
+                "D3D11 backend is in controlled teardown",
+            ));
+        }
         if !self.recovery.is_pending() {
             return Ok(());
         }
@@ -415,3 +462,6 @@ impl RenderBackend for D3D11Backend {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

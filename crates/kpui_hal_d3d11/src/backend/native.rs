@@ -16,6 +16,7 @@ pub(super) struct SurfaceEntry {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) hwnd: Option<isize>,
+    pub(super) configuration_revision: u64,
     pub(super) target: D3D11HeadlessTarget,
     pub(super) flip: D3D11FlipSurface,
 }
@@ -44,6 +45,7 @@ impl SurfaceEntry {
             width,
             height,
             hwnd,
+            configuration_revision: 0,
             target,
             flip,
         })
@@ -63,18 +65,18 @@ impl D3D11Backend {
     pub(super) fn submit_native(
         &mut self,
         target: SurfaceId,
-        plan: FramePlan,
+        plan: &FramePlan,
         reservation: Option<BufferReservation>,
         guards: Vec<PinnedResourceGuard>,
     ) -> Result<SubmissionId, RenderError> {
-        let (id, next_id, surface_index) = match self.validate_submit_target(target, &plan) {
+        let (id, next_id, surface_index) = match self.validate_submit_target(target, plan) {
             Ok(validated) => validated,
             Err(error) => {
                 let _ = self.release_reservation(reservation);
                 return Err(error);
             }
         };
-        let preflight = match self.preflight_surface(surface_index, &plan) {
+        let preflight = match self.preflight_surface(surface_index, plan) {
             Ok(ready) => ready,
             Err(error) => {
                 let _ = self.release_reservation(reservation);
@@ -92,7 +94,7 @@ impl D3D11Backend {
             }
         };
         self.next_submission = next_id;
-        self.execute_fenced_submit(surface_index, id, &plan, preflight, receipt, reservation)
+        self.execute_fenced_submit(surface_index, id, plan, preflight, receipt, reservation)
     }
 
     fn validate_submit_target(

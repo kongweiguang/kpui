@@ -3,12 +3,10 @@
 //! Glyph resolution, cached-chunk pinning, and device-generation invalidation.
 
 use super::types::{
-    ATLAS_PAGE_SIDE, AtlasError, AtlasPageFormat, CacheEntry, GlyphLocation, GlyphMode, PageKind,
+    ATLAS_PAGE_SIDE, AtlasError, AtlasPageFormat, CacheEntry, GlyphLocation, GlyphMode, Page,
+    PageKind,
 };
-use super::{
-    GlyphAtlas,
-    packing::{collapse_cleartype, write_page_pixels},
-};
+use super::{GlyphAtlas, MAX_ATLAS_STAGING_BYTES, packing::collapse_cleartype};
 use crate::FrameResources;
 use kpui_text::{GlyphBitmap, GlyphPixelFormat};
 use kpui_types::GlyphCacheId;
@@ -32,24 +30,30 @@ impl<'a> GlyphAtlas<'a> {
         opaque_untransformed_target: bool,
         resources: &mut FrameResources<'_>,
     ) -> Result<GlyphLocation, AtlasError> {
-        let (mode, storage_width, pixels) = match bitmap.pixel_format() {
-            GlyphPixelFormat::Grayscale8 => (
-                GlyphMode::MonoGlyph,
-                bitmap.width_px(),
-                bitmap.coverage().to_vec(),
-            ),
-            GlyphPixelFormat::ClearTypeRgb8 if opaque_untransformed_target => (
+        if bitmap.pixel_format() == GlyphPixelFormat::ClearTypeRgb8 && !opaque_untransformed_target
+        {
+            let pixels = collapse_cleartype(bitmap.coverage())?;
+            return self.resolve_bytes(
+                GlyphUpload {
+                    glyph,
+                    kind: PageKind::Coverage,
+                    mode: GlyphMode::MonoGlyph,
+                    logical_width: bitmap.width_px(),
+                    height: bitmap.height_px(),
+                    storage_width: bitmap.width_px(),
+                    pixels: &pixels,
+                },
+                resources,
+            );
+        }
+        let (mode, storage_width) = match bitmap.pixel_format() {
+            GlyphPixelFormat::Grayscale8 => (GlyphMode::MonoGlyph, bitmap.width_px()),
+            GlyphPixelFormat::ClearTypeRgb8 => (
                 GlyphMode::ClearTypeGlyph,
                 bitmap
                     .width_px()
                     .checked_mul(3)
                     .ok_or(AtlasError::GlyphTooLarge)?,
-                bitmap.coverage().to_vec(),
-            ),
-            GlyphPixelFormat::ClearTypeRgb8 => (
-                GlyphMode::MonoGlyph,
-                bitmap.width_px(),
-                collapse_cleartype(bitmap.coverage())?,
             ),
             _ => return Err(AtlasError::InvalidBitmap),
         };
@@ -61,7 +65,7 @@ impl<'a> GlyphAtlas<'a> {
                 logical_width: bitmap.width_px(),
                 height: bitmap.height_px(),
                 storage_width,
-                pixels: &pixels,
+                pixels: bitmap.coverage(),
             },
             resources,
         )
@@ -121,9 +125,9 @@ impl<'a> GlyphAtlas<'a> {
             .tick
             .checked_add(1)
             .ok_or(AtlasError::IdentifierExhausted)?;
-        let mut seen = Vec::new();
+        self.seen_pages.clear();
         for location in locations {
-            if seen.contains(&location.page_id) {
+            if self.seen_pages.contains(&location.page_id) {
                 continue;
             }
             let page = self
@@ -133,8 +137,9 @@ impl<'a> GlyphAtlas<'a> {
             if let Some(page) = self.pages[location.page_id.0 as usize].page.as_mut() {
                 page.last_used = self.tick;
             }
-            seen.push(location.page_id);
+            self.seen_pages.push(location.page_id);
         }
+        self.seen_pages.clear();
         Ok(true)
     }
 
@@ -143,6 +148,12 @@ impl<'a> GlyphAtlas<'a> {
         self.glyphs.clear();
         for slot in &mut self.pages {
             if let Some(page) = slot.page.take() {
+                if let Some(next_generation) = slot.generation.checked_add(1) {
+                    slot.generation = next_generation;
+                    slot.retired = next_generation == u64::MAX;
+                } else {
+                    slot.retired = true;
+                }
                 let _ = self.ledger.retire_orphaned(page.lease);
             }
         }
@@ -193,7 +204,7 @@ impl<'a> GlyphAtlas<'a> {
         let (page_id, x, y) =
             self.find_or_create_page(upload.kind, upload.storage_width, upload.height)?;
         let page = self.page_mut(page_id).ok_or(AtlasError::InvalidBitmap)?;
-        write_page_pixels(
+        stage_glyph_pixels(
             page,
             x,
             y,
@@ -254,26 +265,85 @@ impl<'a> GlyphAtlas<'a> {
                 .page
                 .as_ref()
                 .is_some_and(|page| page.lease.device_generation() != current);
-            if stale && let Some(page) = slot.page.take() {
-                let bytes = page.bytes.len() as u64;
-                self.allocated_bytes = self
-                    .allocated_bytes
-                    .checked_sub(bytes)
-                    .ok_or(AtlasError::InvalidBitmap)?;
-                if page.kind == PageKind::Coverage {
-                    self.coverage_bytes = self
-                        .coverage_bytes
+            if stale && slot.page.is_some() {
+                let Some(next_generation) = slot.generation.checked_add(1) else {
+                    return Err(AtlasError::IdentifierExhausted);
+                };
+                if let Some(page) = slot.page.take() {
+                    let bytes = page.bytes;
+                    self.allocated_bytes = self
+                        .allocated_bytes
                         .checked_sub(bytes)
                         .ok_or(AtlasError::InvalidBitmap)?;
-                } else {
-                    self.color_bytes = self
-                        .color_bytes
-                        .checked_sub(bytes)
-                        .ok_or(AtlasError::InvalidBitmap)?;
+                    if page.kind == PageKind::Coverage {
+                        self.coverage_bytes = self
+                            .coverage_bytes
+                            .checked_sub(bytes)
+                            .ok_or(AtlasError::InvalidBitmap)?;
+                    } else {
+                        self.color_bytes = self
+                            .color_bytes
+                            .checked_sub(bytes)
+                            .ok_or(AtlasError::InvalidBitmap)?;
+                    }
+                    let _ = self.ledger.retire_orphaned(page.lease);
+                    slot.generation = next_generation;
+                    slot.retired = next_generation == u64::MAX;
                 }
-                let _ = self.ledger.retire_orphaned(page.lease);
             }
         }
         Ok(())
     }
+}
+
+fn stage_glyph_pixels(
+    page: &mut Page,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    pixels: &[u8],
+) -> Result<(), AtlasError> {
+    let format = if page.kind == PageKind::Color {
+        AtlasPageFormat::Rgba8UnormPremultipliedSrgb
+    } else {
+        AtlasPageFormat::R8Unorm
+    };
+    if page.state.dirty_regions().requires_full_page() {
+        page.state
+            .require_rebuild()
+            .ok_or(AtlasError::IdentifierExhausted)?;
+        page.staging.clear();
+        return Ok(());
+    }
+    let Some(next_len) = page.staging.len().checked_add(pixels.len()) else {
+        page.state
+            .require_rebuild()
+            .ok_or(AtlasError::IdentifierExhausted)?;
+        page.staging.clear();
+        return Ok(());
+    };
+    if next_len > MAX_ATLAS_STAGING_BYTES {
+        page.state
+            .require_rebuild()
+            .ok_or(AtlasError::IdentifierExhausted)?;
+        page.staging.clear();
+        return Ok(());
+    }
+    if page.staging.try_reserve(pixels.len()).is_err() {
+        page.state
+            .require_rebuild()
+            .ok_or(AtlasError::IdentifierExhausted)?;
+        page.staging.clear();
+        return Ok(());
+    }
+    let source_offset = page.staging.len();
+    page.staging.extend_from_slice(pixels);
+    page.state
+        .append_glyph(x, y, width, height, source_offset, format)
+        .ok_or(AtlasError::IdentifierExhausted)?;
+    if page.state.dirty_regions().requires_full_page() {
+        page.staging.clear();
+    }
+    Ok(())
 }

@@ -1,6 +1,6 @@
 // @author kongweiguang
 
-//! Safe shelf packing and coverage-layout helpers for fixed-size atlas pages.
+//! Coverage conversion used when ClearType is ineligible for its destination.
 
 use super::types::{ATLAS_PAGE_SIDE, AtlasError, Page};
 
@@ -21,50 +21,6 @@ pub(super) fn planned_pack(
         return None;
     }
     Some((x, y, x.checked_add(width)?, y, row_height.max(height)))
-}
-
-pub(super) fn write_page_pixels(
-    page: &mut Page,
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-    pixels: &[u8],
-) -> Result<(), AtlasError> {
-    let channels = if page.kind == super::types::PageKind::Color {
-        4usize
-    } else {
-        1usize
-    };
-    let page_pitch = usize::from(ATLAS_PAGE_SIDE)
-        .checked_mul(channels)
-        .ok_or(AtlasError::InvalidBitmap)?;
-    let row_len = usize::from(width)
-        .checked_mul(channels)
-        .ok_or(AtlasError::InvalidBitmap)?;
-    for row in 0..usize::from(height) {
-        let source_start = row.checked_mul(row_len).ok_or(AtlasError::InvalidBitmap)?;
-        let destination_start = usize::from(y)
-            .checked_add(row)
-            .and_then(|line| line.checked_mul(page_pitch))
-            .and_then(|base| base.checked_add(usize::from(x) * channels))
-            .ok_or(AtlasError::InvalidBitmap)?;
-        let source_end = source_start
-            .checked_add(row_len)
-            .ok_or(AtlasError::InvalidBitmap)?;
-        let destination_end = destination_start
-            .checked_add(row_len)
-            .ok_or(AtlasError::InvalidBitmap)?;
-        let source = pixels
-            .get(source_start..source_end)
-            .ok_or(AtlasError::InvalidBitmap)?;
-        let destination = page
-            .bytes
-            .get_mut(destination_start..destination_end)
-            .ok_or(AtlasError::InvalidBitmap)?;
-        destination.copy_from_slice(source);
-    }
-    Ok(())
 }
 
 pub(super) fn collapse_cleartype(bytes: &[u8]) -> Result<Vec<u8>, AtlasError> {

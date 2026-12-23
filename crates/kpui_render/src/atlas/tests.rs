@@ -39,6 +39,80 @@ fn immediate_pin_prevents_same_frame_lru_self_eviction() {
 }
 
 #[test]
+fn page_content_revision_and_dirty_upload_watermark_are_independent() {
+    let mut state = AtlasPageState::new(7);
+    let initial_generation = state.page_generation();
+    assert_eq!(
+        state.append_glyph(3, 5, 6, 2, 0, AtlasPageFormat::R8Unorm),
+        Some(1)
+    );
+    assert_eq!(state.page_generation(), initial_generation);
+    assert_eq!(state.content_revision(), 1);
+    let first = state.upload_snapshot();
+    let first_rect = first.regions().next().unwrap();
+    assert_eq!(first_rect.texture_offset_bytes(), 5 * 512 + 3);
+    assert_eq!(first_rect.row_pitch_bytes(), 6);
+
+    assert!(
+        state
+            .append_glyph(3, 6, 6, 2, 12, AtlasPageFormat::Rgba8UnormPremultipliedSrgb,)
+            .is_some()
+    );
+    assert!(state.mark_upload_enqueued(first).is_some());
+    assert_eq!(state.uploaded_revision(), 1);
+    assert_eq!(state.content_revision(), 2);
+    assert_eq!(state.dirty_regions().len(), 1);
+    let remaining = state.upload_snapshot().regions().next().unwrap();
+    assert_eq!(remaining.texture_offset_bytes(), (6 * 512 + 3) * 4);
+    assert_eq!(remaining.row_pitch_bytes(), 24);
+}
+
+#[test]
+fn ninth_dirty_rect_overflows_to_full_page_rebuild() {
+    let mut state = AtlasPageState::new(2);
+    for x in 0..9 {
+        state
+            .append_glyph(x, 0, 1, 1, usize::from(x), AtlasPageFormat::R8Unorm)
+            .unwrap();
+    }
+    let snapshot = state.upload_snapshot();
+    assert!(snapshot.requires_full_page());
+    assert_eq!(state.dirty_regions().len(), MAX_DIRTY_ATLAS_RECTS);
+    assert_eq!(snapshot.content_revision(), 9);
+}
+
+#[test]
+fn a_dirty_rect_arriving_after_snapshot_survives_upload_commit() {
+    let mut state = AtlasPageState::new(11);
+    state
+        .append_glyph(1, 1, 2, 1, 0, AtlasPageFormat::R8Unorm)
+        .unwrap();
+    let snapshot = state.upload_snapshot();
+    state
+        .append_glyph(8, 9, 3, 2, 2, AtlasPageFormat::R8Unorm)
+        .unwrap();
+    assert!(state.mark_upload_enqueued(snapshot).is_some());
+    assert_eq!(state.uploaded_revision(), 1);
+    assert_eq!(state.content_revision(), 2);
+    let pending = state.upload_snapshot();
+    let rects: Vec<_> = pending.regions().collect();
+    assert_eq!(rects.len(), 1);
+    assert_eq!((rects[0].x(), rects[0].y()), (8, 9));
+}
+
+#[test]
+fn cleartype_region_uses_three_times_the_logical_row_width() {
+    let mut state = AtlasPageState::new(1);
+    state
+        .append_glyph(4, 2, 15, 3, 0, AtlasPageFormat::R8Unorm)
+        .unwrap();
+    let rect = state.upload_snapshot().regions().next().unwrap();
+    assert_eq!(rect.texture_offset_bytes(), 2 * 512 + 4);
+    assert_eq!(rect.width(), 15);
+    assert_eq!(rect.row_pitch_bytes(), 15);
+}
+
+#[test]
 fn page_generation_rejects_stale_chunks_and_color_pages_are_lazy() {
     let ledger = GpuResourceLedger::new();
     let mut atlas = GlyphAtlas::new(&ledger, R8_PAGE_BYTES);

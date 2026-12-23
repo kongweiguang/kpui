@@ -2,12 +2,17 @@
 
 //! On-demand paged glyph atlas with immediate page pinning and generation-checked chunk reuse.
 
+mod dirty;
 mod packing;
 mod resolve;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub use dirty::{
+    AtlasPageState, AtlasUploadRect, DirtyAtlasRegions, DirtyAtlasSnapshot,
+    MAX_ATLAS_STAGING_BYTES, MAX_DIRTY_ATLAS_RECTS,
+};
 pub use types::{
     ATLAS_PAGE_SIDE, AtlasError, AtlasPageFormat, AtlasPageId, COLOR_PAGE_BYTES, GlyphLocation,
     GlyphMode, R8_PAGE_BYTES,
@@ -29,6 +34,7 @@ pub struct GlyphAtlas<'a> {
     tick: u64,
     pages: Vec<PageSlot>,
     glyphs: GlyphMap,
+    seen_pages: Vec<AtlasPageId>,
 }
 
 impl<'a> GlyphAtlas<'a> {
@@ -45,6 +51,7 @@ impl<'a> GlyphAtlas<'a> {
             tick: 0,
             pages: Vec::new(),
             glyphs: GlyphMap::new(),
+            seen_pages: Vec::with_capacity(64),
         }
     }
 
@@ -148,6 +155,9 @@ impl<'a> GlyphAtlas<'a> {
 
     fn evict_page(&mut self, index: usize) -> Result<(), AtlasError> {
         let id = AtlasPageId(u32::try_from(index).map_err(|_| AtlasError::IdentifierExhausted)?);
+        let Some(next_generation) = self.pages[index].generation.checked_add(1) else {
+            return Err(AtlasError::IdentifierExhausted);
+        };
         let page = self
             .pages
             .get_mut(index)
@@ -184,6 +194,8 @@ impl<'a> GlyphAtlas<'a> {
             kind,
             lease,
             bytes,
+            state,
+            staging,
             cursor_x,
             cursor_y,
             row_height,
@@ -194,6 +206,8 @@ impl<'a> GlyphAtlas<'a> {
                 self.allocated_bytes = remaining;
                 self.coverage_bytes = new_coverage;
                 self.color_bytes = new_color;
+                self.pages[index].generation = next_generation;
+                self.pages[index].retired = next_generation == u64::MAX;
                 self.glyphs.retain(|_, entry| entry.location.page_id != id);
                 Ok(())
             }
@@ -202,6 +216,8 @@ impl<'a> GlyphAtlas<'a> {
                     kind,
                     lease: failure.lease,
                     bytes,
+                    state,
+                    staging,
                     cursor_x,
                     cursor_y,
                     row_height,
@@ -218,7 +234,11 @@ impl<'a> GlyphAtlas<'a> {
         lease: ResourceLease,
         bytes: u64,
     ) -> Result<AtlasPageId, AtlasError> {
-        let index = if let Some(index) = self.pages.iter().position(|slot| slot.page.is_none()) {
+        let index = if let Some(index) = self
+            .pages
+            .iter()
+            .position(|slot| slot.page.is_none() && !slot.retired)
+        {
             index
         } else {
             let Some(index) = self.next_page_id else {
@@ -231,14 +251,16 @@ impl<'a> GlyphAtlas<'a> {
             }
             self.pages.push(PageSlot {
                 generation: 0,
+                retired: false,
                 page: None,
             });
             self.next_page_id = index.checked_add(1);
             index as usize
         };
-        let Some(generation) = self.pages[index].generation.checked_add(1) else {
-            let _ = self.ledger.retire(lease);
-            return Err(AtlasError::IdentifierExhausted);
+        let generation = if self.pages[index].generation == 0 {
+            1
+        } else {
+            self.pages[index].generation
         };
         let Some(allocated) = self.allocated_bytes.checked_add(bytes) else {
             let _ = self.ledger.retire(lease);
@@ -257,15 +279,13 @@ impl<'a> GlyphAtlas<'a> {
             };
             (self.coverage_bytes, total)
         };
-        let Ok(data_len) = usize::try_from(bytes) else {
-            let _ = self.ledger.retire(lease);
-            return Err(AtlasError::BudgetExhausted);
-        };
         self.pages[index].generation = generation;
         self.pages[index].page = Some(Page {
             kind,
             lease,
-            bytes: vec![0; data_len],
+            bytes,
+            state: AtlasPageState::new(generation),
+            staging: Vec::new(),
             cursor_x: 0,
             cursor_y: 0,
             row_height: 0,
@@ -285,8 +305,44 @@ impl<'a> GlyphAtlas<'a> {
                 .pages
                 .get(location.page_id.0 as usize)
                 .is_some_and(|slot| {
-                    slot.generation == location.page_generation && slot.page.is_some()
+                    slot.generation == location.page_generation
+                        && slot.page.as_ref().is_some_and(|page| {
+                            page.state.page_generation() == location.page_generation
+                        })
                 })
+    }
+
+    /// Returns the page's content and upload revisions for diagnostics or incremental upload.
+    #[must_use]
+    pub fn page_state(&self, id: AtlasPageId) -> Option<&AtlasPageState> {
+        self.page(id).map(|page| &page.state)
+    }
+
+    /// Returns bounded staged glyph bytes referenced by an upload snapshot.
+    #[must_use]
+    pub fn upload_staging(&self, id: AtlasPageId) -> Option<&[u8]> {
+        self.page(id).map(|page| page.staging.as_slice())
+    }
+
+    /// Commits a dirty snapshot after its upload command has entered the ordered GPU queue.
+    pub fn mark_upload_enqueued(&mut self, id: AtlasPageId, snapshot: DirtyAtlasSnapshot) -> bool {
+        let Some(page) = self.page_mut(id) else {
+            return false;
+        };
+        let Some(released) = page.state.mark_upload_enqueued(snapshot) else {
+            return false;
+        };
+        if released >= page.staging.len() {
+            page.staging.clear();
+        } else if released > 0 {
+            let remaining = page.staging.len() - released;
+            page.staging.copy_within(released.., 0);
+            page.staging.truncate(remaining);
+        }
+        if page.state.dirty_regions().is_empty() {
+            page.staging.clear();
+        }
+        true
     }
 
     fn page(&self, id: AtlasPageId) -> Option<&Page> {

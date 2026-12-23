@@ -40,6 +40,7 @@ struct LedgerState {
     completed_submission: SubmissionId,
     records: HashMap<ResourceId, LeaseRecord>,
     in_flight: HashMap<SubmissionId, Vec<ResourceId>>,
+    free_submission_ids: Vec<Vec<ResourceId>>,
 }
 
 /// Shared state identity used by frame guards and submission registration.
@@ -84,6 +85,10 @@ impl GpuResourceLedger {
     /// Creates an empty ledger at `DeviceGeneration::INITIAL`.
     #[must_use]
     pub fn new() -> Self {
+        let mut free_submission_ids = Vec::with_capacity(64);
+        for _ in 0..64 {
+            free_submission_ids.push(Vec::with_capacity(64));
+        }
         Self {
             inner: Arc::new(LedgerInner {
                 ledger_id: alloc_ledger_id(),
@@ -97,8 +102,9 @@ impl GpuResourceLedger {
                     high_water_bytes: 0,
                     alloc_failure_count: 0,
                     completed_submission: SubmissionId(0),
-                    records: HashMap::new(),
-                    in_flight: HashMap::new(),
+                    records: HashMap::with_capacity(256),
+                    in_flight: HashMap::with_capacity(64),
+                    free_submission_ids,
                 }),
             }),
         }
@@ -311,35 +317,43 @@ impl GpuResourceLedger {
             return Err(RenderError::ForeignSubmission(lease.submission_id));
         }
         let mut state = self.inner.lock();
-        let Some(ids) = state.in_flight.get(&lease.submission_id).cloned() else {
+        let Some(ids) = state.in_flight.get(&lease.submission_id) else {
             return Err(RenderError::UnknownSubmission(lease.submission_id));
         };
-        let mut counts = HashMap::<ResourceId, u32>::new();
-        for id in &ids {
-            let Some(next) = counts.get(id).copied().unwrap_or(0u32).checked_add(1) else {
-                return Err(RenderError::LedgerOverflow);
-            };
-            counts.insert(*id, next);
-        }
-        for (id, count) in &counts {
+        for (index, id) in ids.iter().enumerate() {
+            if ids[..index].contains(id) {
+                continue;
+            }
+            let count = ids.iter().filter(|candidate| *candidate == id).count();
+            let count = u32::try_from(count).map_err(|_| RenderError::LedgerOverflow)?;
             if state
                 .records
                 .get(id)
-                .is_none_or(|record| record.pin_count < *count)
+                .is_none_or(|record| record.pin_count < count)
             {
                 return Err(RenderError::LedgerOverflow);
             }
         }
-        state.in_flight.remove(&lease.submission_id);
+        let Some(ids) = state.in_flight.remove(&lease.submission_id) else {
+            return Err(RenderError::UnknownSubmission(lease.submission_id));
+        };
         state.completed_submission = state.completed_submission.max(lease.submission_id);
-        for (id, count) in counts {
-            if let Some(record) = state.records.get_mut(&id)
+        for (index, id) in ids.iter().enumerate() {
+            if ids[..index].contains(id) {
+                continue;
+            }
+            let count = ids.iter().filter(|candidate| *candidate == id).count();
+            let Ok(count) = u32::try_from(count) else {
+                continue;
+            };
+            if let Some(record) = state.records.get_mut(id)
                 && let Some(remaining) = record.pin_count.checked_sub(count)
             {
                 record.pin_count = remaining;
             }
-            settle_record(&mut state, id);
+            settle_record(&mut state, *id);
         }
+        state.free_submission_ids.push(ids);
         Ok(())
     }
 }

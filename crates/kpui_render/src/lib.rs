@@ -9,6 +9,7 @@ pub mod color_pipe;
 pub mod ledger;
 #[cfg(test)]
 mod ledger_tests;
+mod preparation;
 pub mod seams;
 
 use crate::ledger::LedgerInner;
@@ -16,13 +17,18 @@ use core::fmt;
 use kpui_types::Revision;
 use std::sync::Arc;
 
-pub use atlas::{AtlasError, AtlasPageFormat, AtlasPageId, GlyphAtlas, GlyphLocation, GlyphMode};
+pub use atlas::{
+    AtlasError, AtlasPageFormat, AtlasPageId, AtlasPageState, AtlasUploadRect, DirtyAtlasRegions,
+    DirtyAtlasSnapshot, GlyphAtlas, GlyphLocation, GlyphMode, MAX_ATLAS_STAGING_BYTES,
+    MAX_DIRTY_ATLAS_RECTS,
+};
 pub use kpui_scene::FramePlan;
 pub use kpui_types::SurfaceId;
 pub use ledger::{
     DeviceGeneration, GpuResourceLedger, LeaseState, PinnedResourceGuard, RenderError, ResourceId,
     ResourceLease, RetireDisposition, RetireError, SubmissionId, SubmissionLease,
 };
+pub use preparation::{BackendId, PreparationPool, PreparedToken, TargetStamp};
 pub use seams::{
     CanvasCtx, CanvasError, CanvasPainter, ExternalSurface, ImportCtx, PassEncoder,
     PassRequirements, PrepareCtx, RenderPass, SurfaceError, SurfaceLease,
@@ -122,6 +128,19 @@ impl<'a> FrameResources<'a> {
         self.pinned_guards.len()
     }
 
+    /// Reserves room for backend-owned resources to be pinned during submit.
+    pub fn reserve_pins(&mut self, additional: usize) -> Result<(), RenderError> {
+        self.pinned_guards
+            .try_reserve(additional)
+            .map_err(|_| RenderError::ExtensionFailed("frame pin storage exhausted"))
+    }
+
+    /// Moves the pin guards into a backend preparation slot without releasing them.
+    #[must_use]
+    pub fn into_pinned_guards(self) -> Vec<PinnedResourceGuard> {
+        self.pinned_guards
+    }
+
     /// Transfers ownership of all acquired `PinnedResourceGuard`s into a submittable `PreparedFrame`.
     #[must_use]
     pub fn into_prepared_frame(self, revision: Revision, op_count: u32) -> PreparedFrame {
@@ -130,7 +149,25 @@ impl<'a> FrameResources<'a> {
             op_count,
             pinned_guards: self.pinned_guards,
             ledger_inner: Some(self.ledger.inner_handle()),
+            pool: None,
+            token: None,
         }
+    }
+
+    /// Copies the plan into a reusable pool slot and transfers this frame's pins to its token.
+    pub fn into_prepared_frame_with_pool(
+        &mut self,
+        pool: &Arc<PreparationPool>,
+        plan: &FramePlan,
+        target_stamp: TargetStamp,
+        op_count: u32,
+    ) -> Result<PreparedFrame, RenderError> {
+        pool.prepare(
+            plan,
+            target_stamp,
+            op_count,
+            core::mem::take(&mut self.pinned_guards),
+        )
     }
 }
 
@@ -141,6 +178,8 @@ pub struct PreparedFrame {
     op_count: u32,
     pinned_guards: Vec<PinnedResourceGuard>,
     ledger_inner: Option<Arc<LedgerInner>>,
+    pool: Option<Arc<PreparationPool>>,
+    token: Option<PreparedToken>,
 }
 
 impl PreparedFrame {
@@ -152,6 +191,8 @@ impl PreparedFrame {
             op_count,
             pinned_guards: Vec::new(),
             ledger_inner: None,
+            pool: None,
+            token: None,
         }
     }
 
@@ -173,13 +214,18 @@ impl PreparedFrame {
         u32::try_from(self.pinned_guards.len()).unwrap_or(u32::MAX)
     }
 
+    /// Moves frame resource guards to the backend's ordered fence-registration path.
+    pub fn take_pinned_guards(&mut self) -> Vec<PinnedResourceGuard> {
+        core::mem::take(&mut self.pinned_guards)
+    }
+
     /// Moves this frame's real pins into a ledger-owned submission record.
-    pub fn into_submission_lease(self, submission_id: SubmissionId) -> SubmissionLease {
-        let Some(inner) = self.ledger_inner else {
+    pub fn into_submission_lease(mut self, submission_id: SubmissionId) -> SubmissionLease {
+        let Some(inner) = self.ledger_inner.take() else {
             return SubmissionLease::unbound(submission_id);
         };
         inner
-            .register_submission(submission_id, self.pinned_guards)
+            .register_submission(submission_id, core::mem::take(&mut self.pinned_guards))
             .unwrap_or_else(|_| SubmissionLease::unbound(submission_id))
     }
 }

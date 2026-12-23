@@ -19,30 +19,51 @@ impl LedgerInner {
         if guards.iter().any(|guard| !Arc::ptr_eq(&guard.inner, self)) {
             return Err(RenderError::ForeignLedgerLease(ResourceId(0)));
         }
-        let ids: Vec<ResourceId> = guards.iter().map(|guard| guard.resource_id).collect();
-        let pinned_count = ids.len();
-        let result = {
-            let mut state = self.lock();
-            if state.in_flight.contains_key(&submission_id) {
-                Err(RenderError::SubmissionAlreadyRegistered(submission_id))
-            } else if ids.iter().any(|id| {
-                state
-                    .records
-                    .get(id)
-                    .is_none_or(|record| record.pin_count == 0)
-            }) {
-                Err(RenderError::LedgerOverflow)
-            } else {
-                for id in &ids {
-                    if let Some(record) = state.records.get_mut(id) {
-                        record.last_submission = record.last_submission.max(submission_id);
-                    }
-                }
-                state.in_flight.insert(submission_id, ids);
-                Ok(())
-            }
+        let pinned_count = guards.len();
+        let mut state = self.lock();
+        if state.in_flight.contains_key(&submission_id) {
+            return Err(RenderError::SubmissionAlreadyRegistered(submission_id));
+        }
+        let Some(mut ids) = state.free_submission_ids.pop() else {
+            return Err(RenderError::LedgerOverflow);
         };
-        result?;
+        ids.clear();
+        if ids.try_reserve(guards.len()).is_err() {
+            state.free_submission_ids.push(ids);
+            return Err(RenderError::LedgerOverflow);
+        }
+        ids.extend(guards.iter().map(|guard| guard.resource_id));
+        for (index, guard) in guards.iter().enumerate() {
+            if guards[..index]
+                .iter()
+                .any(|previous| previous.resource_id == guard.resource_id)
+            {
+                continue;
+            }
+            let count = guards
+                .iter()
+                .filter(|candidate| candidate.resource_id == guard.resource_id)
+                .count();
+            let Ok(count) = u32::try_from(count) else {
+                state.free_submission_ids.push(ids);
+                return Err(RenderError::LedgerOverflow);
+            };
+            if state
+                .records
+                .get(&guard.resource_id)
+                .is_none_or(|record| record.pin_count < count)
+            {
+                state.free_submission_ids.push(ids);
+                return Err(RenderError::LedgerOverflow);
+            }
+        }
+        for guard in &guards {
+            if let Some(record) = state.records.get_mut(&guard.resource_id) {
+                record.last_submission = record.last_submission.max(submission_id);
+            }
+        }
+        state.in_flight.insert(submission_id, ids);
+        drop(state);
         for guard in &mut guards {
             guard.active = false;
         }

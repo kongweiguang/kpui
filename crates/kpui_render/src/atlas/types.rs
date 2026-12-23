@@ -2,6 +2,7 @@
 
 //! Public atlas value types and private page storage records.
 
+use super::dirty::AtlasPageState;
 use crate::{DeviceGeneration, RenderError, ResourceLease};
 use kpui_types::GlyphCacheId;
 
@@ -164,7 +165,9 @@ pub(super) enum PageKind {
 pub(super) struct Page {
     pub(super) kind: PageKind,
     pub(super) lease: ResourceLease,
-    pub(super) bytes: Vec<u8>,
+    pub(super) bytes: u64,
+    pub(super) state: AtlasPageState,
+    pub(super) staging: Vec<u8>,
     pub(super) cursor_x: u16,
     pub(super) cursor_y: u16,
     pub(super) row_height: u16,
@@ -174,6 +177,7 @@ pub(super) struct Page {
 #[derive(Debug)]
 pub(super) struct PageSlot {
     pub(super) generation: u64,
+    pub(super) retired: bool,
     pub(super) page: Option<Page>,
 }
 
