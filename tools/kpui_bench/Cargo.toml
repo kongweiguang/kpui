@@ -19,6 +19,7 @@ kpui_scene.workspace = true
 kpui_render.workspace = true
 kpui_renderer_cpu.workspace = true
 kpui_ext.workspace = true
+kpui_kit.workspace = true
 
 [lints]
 workspace = true
