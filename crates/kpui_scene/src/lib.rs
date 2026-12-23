@@ -10,6 +10,7 @@ pub mod ops;
 pub mod plan;
 pub mod planner;
 pub mod retained;
+pub mod scroll_plan;
 
 #[cfg(test)]
 mod tests;
@@ -36,4 +37,7 @@ pub use planner::{
 pub use retained::{
     BlendMode, ClipRecord, ClipTable, OpaqueCore, RetainedGlyph, RetainedQuad, RetainedSprite,
     TransformTable,
+};
+pub use scroll_plan::{
+    HOVER_FREEZE_MS, HoverFreezeState, ScrollPlanDecision, ScrollPlanInput, ScrollPlanner,
 };
