@@ -1,8 +1,19 @@
 // @author kongweiguang
 
+#![deny(unsafe_code)]
+
 //! # KPUI
 //!
-//! Public facade for KPUI: an ultra-high-performance, tiny-binary (`<= 2.5 MB`), extensible native Rust UI framework built for the AI Agent era.
+//! Public facade for KPUI: an ultra-high-performance native Rust UI framework with one shared desktop and headless runtime.
+
+pub mod application;
+pub mod host;
+pub mod runtime;
+
+pub use application::{AppSetup, Application};
+pub use runtime::{
+    AppRuntime, FrameMetrics, PROP_COLOR, PROP_OFFSET_X, PresentationUpdate, RuntimeError,
+};
 
 pub use kpui_base as base;
 pub use kpui_diagnostics as diagnostics;
@@ -48,13 +59,20 @@ pub use kpui_ext as ext;
 #[cfg(feature = "inspect")]
 pub use kpui_inspect as inspect;
 
-/// Minimal prelude re-exporting core value types, flyweight style builders, phase contexts, and extension handles.
+/// Public entry-point imports for application, runtime, host, and extension composition.
 pub mod prelude {
-    pub use kpui_kernel::{
-        BoundAction, ComponentDriver, ComponentId, DomainHandle, Phase, PropBinding,
-        PropsChangeOutcome, ReadCtx, ReduceError, Registry, Route, Slot, SlotFlags, SlotKind,
-        SlotWriter, StoreState, Tx, TxBatch, ValueState,
+    pub use crate::application::{AppSetup, Application};
+    pub use crate::host::{HeadlessHost, HostCapabilities, HostError, RuntimeHost};
+    pub use crate::runtime::{
+        AppRuntime, FrameMetrics, PROP_COLOR, PROP_OFFSET_X, PresentationUpdate, RuntimeError,
     };
+    pub use kpui_kernel::{
+        ActionPayload, BoundAction, ComponentDriver, ComponentId, DomainHandle, Phase, PropBinding,
+        PropsChangeOutcome, ReadCtx, ReduceError, Reducer, Registry, Route, Slot, SlotFlags,
+        SlotKind, SlotWriter, StoreState, Tx, TxBatch, ValueState,
+    };
+    #[cfg(feature = "kit")]
+    pub use kpui_kit::ThemeTokens;
     pub use kpui_layout::{
         FlexItemSpec, LayoutAlgorithm, LayoutBox, LayoutDeps, LayoutMemo, RowChange, RowSource,
         ScrollStrategy,
@@ -62,7 +80,7 @@ pub mod prelude {
     pub use kpui_platform::{
         PlatformCommand, PlatformEvent, PlatformHost, PlatformPopupHost, WindowConfig,
     };
-    pub use kpui_scene::FramePlan;
+    pub use kpui_scene::{FramePlan, RenderOp};
     pub use kpui_style::{
         ColorVal, DisplayMode, LayoutStyle, PaintOverride, PaintStyle, Palette, ResolvedStyle,
         ScrollGutterPolicy, Sizing, StyleEntry, StyleTable, ThemeTokenId, VariantSet,

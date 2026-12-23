@@ -25,9 +25,24 @@ fn unknown_flag_and_inactive_scenario_exit_nonzero() {
     let unknown = run_cli(&["--not-a-flag"]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown CLI flag"));
-    let inactive = run_cli(&["--scenario", "stress_10k_240hz", "--json"]);
+    let inactive = run_cli(&["--scenario", "virtual_1m_splice", "--json"]);
     assert!(!inactive.status.success());
     assert!(String::from_utf8_lossy(&inactive.stdout).contains("scenario_not_active"));
+}
+
+/// Runs the real 10k runtime fixture through the public scenario CLI.
+#[test]
+fn stress_10k_240hz_scenario_exits_successfully() {
+    let output = run_cli(&["--scenario", "stress_10k_240hz", "--json"]);
+    assert!(
+        output.status.success(),
+        "scenario failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"name\":\"stress_10k_240hz\""));
+    assert!(stdout.contains("\"alloc_count\":0"));
+    assert!(stdout.contains("\"steady_alloc_bytes\":0"));
 }
 
 /// Rejects a valid PE fixture that exceeds the caller-selected byte budget.
