@@ -11,7 +11,7 @@ description = "External sidecar MCP server exposing live KPUI semantic snapshots
 
 [dependencies]
 kpui_inspect.workspace = true
-kpui_diagnostics.workspace = true
+kpui_diagnostics = { workspace = true, features = ["full-linter"] }
 
 [lints]
 workspace = true
