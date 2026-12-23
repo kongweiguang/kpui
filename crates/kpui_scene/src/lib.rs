@@ -11,6 +11,7 @@ pub mod plan;
 pub mod planner;
 pub mod retained;
 pub mod scroll_plan;
+pub mod tile_policy;
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,8 @@ pub use retained::{
     BlendMode, ClipRecord, ClipTable, OpaqueCore, RetainedGlyph, RetainedQuad, RetainedSprite,
     TransformTable,
 };
-pub use scroll_plan::{
-    HOVER_FREEZE_MS, HoverFreezeState, ScrollPlanDecision, ScrollPlanInput, ScrollPlanner,
+pub use tile_policy::{
+    MAX_RASTER_TILE_BUDGET_BYTES, RASTER_TILE_BYTES, RASTER_TILE_DIM_PX, TILE_IDLE_RECLAIM_FRAMES,
+    TILE_PROMOTE_MIN_SCROLL_FRAMES, TILE_PROMOTE_MIN_VECTOR_PATHS, TileAction, TileKey, TilePolicy,
+    TilePolicyInput,
 };

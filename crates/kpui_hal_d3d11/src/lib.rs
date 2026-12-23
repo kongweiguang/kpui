@@ -16,6 +16,7 @@ mod headless;
 mod pipelines;
 mod present;
 mod slab_pool;
+mod warp_fast;
 
 pub use backend::D3D11Backend;
 pub use device::{
@@ -29,6 +30,10 @@ pub const AOT_DXBC_VALIDATED: bool = pipelines::AOT_DXBC_VALIDATED;
 pub use present::D3D11FlipSurface;
 pub use present::{PresentOutcome, PresentSession};
 pub use slab_pool::{BufferReservation, StructuredBufferPool};
+pub use warp_fast::{
+    MAX_WARP_OCCLUDERS, WarpCullStats, WarpCulledPlan, WarpScrollCopyPlan, apply_scroll_copy_rgba8,
+    cull_frame_plan_for_warp, plan_scroll_copy,
+};
 
 /// Standard PCI vendor and device ID for Microsoft Basic Render Driver (`WARP`).
 pub const MICROSOFT_WARP_PCI_ID: (u32, u32) = (0x1414, 0x008c);
