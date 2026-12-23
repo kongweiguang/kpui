@@ -3,6 +3,7 @@
 
 //! Workspace static policy gate split by Rust scanning, manifest rules, and lockfile reachability.
 
+mod dependency_allowlist;
 mod dependency_graph;
 mod manifest;
 mod rust_scan;

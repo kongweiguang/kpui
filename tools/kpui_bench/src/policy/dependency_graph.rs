@@ -3,6 +3,7 @@
 
 //! Cargo.lock blacklist checks with feature-aware workspace reachability for the smallvec exception.
 
+use super::dependency_allowlist::{is_forbidden_kode_lock_package, kode_candidate_version};
 use super::manifest::{DependencyKind, ManifestInfo, is_forbidden_crate_name};
 use super::unsafe_scan::WorkspaceProfile;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -31,14 +32,25 @@ pub(crate) fn audit_dependency_graph(
     };
     let lock = parse_lockfile(&lock_text);
     let workspace = WorkspaceGraph::new(entries, lock.clone());
+    super::dependency_allowlist::audit_direct_dependency_allowlist(entries, profile, violations);
     for package in &lock.packages {
-        if is_forbidden_crate_name(&package.name) && package.name != "smallvec" {
+        let kode_log_is_audited = profile == WorkspaceProfile::Kode
+            && package.name == "log"
+            && kode_log_is_only_below_ignore(&lock, entries);
+        let profile_forbids = match profile {
+            WorkspaceProfile::Kpui => is_forbidden_crate_name(&package.name),
+            WorkspaceProfile::Kode => is_forbidden_kode_lock_package(&package.name),
+        };
+        if profile_forbids && !kode_log_is_audited && package.name != "smallvec" {
             violations.push(format!(
                 "forbidden transitive package '{}' resolved in {}",
                 package.name,
                 lock_path.display()
             ));
         }
+    }
+    if profile == WorkspaceProfile::Kode {
+        audit_kode_lock_policy(entries, &lock, &workspace, violations, &lock_path);
     }
     let smallvec_present = lock
         .packages
@@ -104,6 +116,106 @@ fn audit_smallvec_exception(
     }
 }
 
+/// Applies kode-only lockfile rules for exceptions, production reachability, and pinned candidates.
+fn audit_kode_lock_policy(
+    entries: &[ManifestEntry],
+    lock: &LockGraph,
+    workspace: &WorkspaceGraph<'_>,
+    violations: &mut Vec<String>,
+    lock_path: &Path,
+) {
+    if lock
+        .packages
+        .iter()
+        .any(|package| package.name == "serde_json")
+    {
+        let parents = lock_parents(lock, "serde_json");
+        let direct_lsp_edge =
+            has_direct_edge(entries, "kode_lsp", "serde_json", DependencyKind::Normal)
+                || has_direct_edge(entries, "kode_lsp", "serde_json", DependencyKind::Build);
+        if parents != BTreeSet::from(["kode_lsp".to_owned()]) || !direct_lsp_edge {
+            violations.push(format!(
+                "locked serde_json must have kode_lsp as its only direct production parent in {}",
+                lock_path.display()
+            ));
+        }
+    }
+    if lock.packages.iter().any(|package| package.name == "vte") {
+        let parents = lock_parents(lock, "vte");
+        if parents != BTreeSet::from(["kode_terminal".to_owned()])
+            || !has_direct_edge(entries, "kode_terminal", "vte", DependencyKind::Development)
+        {
+            violations.push(format!(
+                "locked vte is allowed only as kode_terminal's direct dev-dependency in {}",
+                lock_path.display()
+            ));
+        }
+        let production_reaches_vte = workspace.manifests.keys().any(|package| {
+            (package == "kode" || package.starts_with("kode_"))
+                && workspace
+                    .external_reachable(package, true, &[])
+                    .contains("vte")
+        });
+        if production_reaches_vte {
+            violations.push(format!(
+                "forbidden production dependency 'vte' is reachable in {}",
+                lock_path.display()
+            ));
+        }
+    }
+    for package in &lock.packages {
+        if let Some(expected) = kode_candidate_version(&package.name)
+            && package.version.as_deref() != Some(expected)
+        {
+            violations.push(format!(
+                "kode dependency '{}' must resolve to approved GPLv3-compatible candidate version {expected}, found {} in {}",
+                package.name,
+                package.version.as_deref().unwrap_or("<missing>"),
+                lock_path.display()
+            ));
+        }
+    }
+}
+
+/// Returns whether a banned `log` lock package is used only by the documented ignore subgraph.
+fn kode_log_is_only_below_ignore(lock: &LockGraph, entries: &[ManifestEntry]) -> bool {
+    lock_parents(lock, "log") == BTreeSet::from(["ignore".to_owned()])
+        && (has_direct_edge(entries, "kode_core", "ignore", DependencyKind::Normal)
+            || has_direct_edge(entries, "kode_core", "ignore", DependencyKind::Build))
+}
+
+/// Finds direct lockfile parents by package name for narrow compatibility exceptions.
+fn lock_parents(lock: &LockGraph, child: &str) -> BTreeSet<String> {
+    lock.packages
+        .iter()
+        .filter(|package| package.dependencies.contains(child))
+        .map(|package| package.name.clone())
+        .collect()
+}
+
+/// Checks whether one manifest declares a dependency edge with the requested Cargo kind.
+fn has_direct_edge(
+    entries: &[ManifestEntry],
+    parent: &str,
+    child: &str,
+    kind: DependencyKind,
+) -> bool {
+    entries.iter().any(|(_, _, manifest)| {
+        manifest.package_name.as_deref() == Some(parent)
+            && manifest.dependencies.iter().any(|dependency| {
+                let package_name = dependency
+                    .package_name
+                    .strip_suffix(".workspace")
+                    .unwrap_or(&dependency.package_name);
+                let alias = dependency
+                    .alias
+                    .strip_suffix(".workspace")
+                    .unwrap_or(&dependency.alias);
+                dependency.kind == kind && (package_name == child || alias == child)
+            })
+    })
+}
+
 /// Ensures no other locked package can use the audited smallvec exception.
 fn smallvec_has_only_harfrust_parent(lock: &LockGraph) -> bool {
     let parents = lock
@@ -126,6 +238,7 @@ struct LockGraph {
 #[derive(Clone, Debug, Default)]
 struct LockPackage {
     name: String,
+    version: Option<String>,
     dependencies: BTreeSet<String>,
 }
 
@@ -155,6 +268,8 @@ fn parse_lockfile(text: &str) -> LockGraph {
             if let Some((key, value)) = line.split_once('=') {
                 if key.trim() == "name" {
                     package.name = value.trim().trim_matches('"').to_owned();
+                } else if key.trim() == "version" {
+                    package.version = Some(value.trim().trim_matches('"').to_owned());
                 } else if key.trim() == "dependencies" {
                     in_dependencies = value.contains('[') && !value.contains(']');
                     package.dependencies.extend(lock_dependency_names(value));
@@ -365,5 +480,20 @@ mod tests {
         );
         assert!(active_dependency_aliases(&manifest, true, &[]).contains("desktop_pkg"));
         assert!(!active_dependency_aliases(&manifest, true, &[]).contains("portable_pkg"));
+
+        let lsp_manifest = parse_manifest_text(
+            "[package]\nname = \"kode_lsp\"\n[dependencies]\nserde_json.workspace = true\n",
+        );
+        let lsp_entries = [(
+            PathBuf::from("kode_lsp/Cargo.toml"),
+            String::new(),
+            lsp_manifest,
+        )];
+        assert!(has_direct_edge(
+            &lsp_entries,
+            "kode_lsp",
+            "serde_json",
+            DependencyKind::Normal
+        ));
     }
 }
