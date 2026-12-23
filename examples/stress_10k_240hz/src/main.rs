@@ -5,6 +5,7 @@
 #![allow(clippy::print_stdout, reason = "CLI / example entry point")]
 
 use kpui::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SLOT_COUNT: usize = 10_000;
 const SCOPE_COUNT: usize = 250;
@@ -74,6 +75,7 @@ fn reduce_unused_message(
 }
 
 fn main() -> Result<(), RuntimeError> {
+    let inspect_requested = std::env::args().any(|argument| argument == "--inspect-serve");
     let viewport = Size::new(Px(1_152.0), Px(720.0));
     let host = HeadlessHost::new(viewport)
         .with_scale_factor(ScaleFactor::new(1.25).map_err(|_| RuntimeError::InvalidBinding)?);
@@ -84,6 +86,23 @@ fn main() -> Result<(), RuntimeError> {
     runtime.rebuild_frame()?;
     verify_fixture(&runtime)?;
     let signal = runtime.routes().signal;
+    if inspect_requested && kpui::inspect_bridge::inspect_enabled() {
+        let frame = AtomicUsize::new(0);
+        return kpui::inspect_bridge::serve_from_runtime(
+            runtime,
+            move |runtime, _scope, _slot, action| {
+                if action != "advance_frame" {
+                    return Err(format!("unsupported stress action {action}"));
+                }
+                let next = frame.fetch_add(1, Ordering::Relaxed);
+                runtime
+                    .tick_signal(signal, animation_value(next))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .map_err(|_| RuntimeError::InvalidBinding);
+    }
     for frame in 0..WARMUP_FRAMES {
         runtime.tick_signal(signal, animation_value(frame))?;
     }
