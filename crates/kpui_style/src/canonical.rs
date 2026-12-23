@@ -414,3 +414,54 @@ pub(crate) fn hash_canonical_entry(entry: &StyleEntry) -> u64 {
     }
     h.0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Confirms signed margins normalize negative zero while other spacing stays non-negative.
+    #[test]
+    fn signed_margin_is_accepted_and_nonnegative_spacing_is_rejected() {
+        let layout =
+            LayoutStyle::new().with_margin(Edges::new(Px(-2.5), Px(-0.0), Px(1.0), Px(-4.0)));
+        let canonical = canonicalize_entry(StyleEntry::new().with_layout(layout)).unwrap();
+        assert_eq!(canonical.layout().margin().top, Px(-2.5));
+        assert_eq!(
+            canonical.layout().margin().right.0.to_bits(),
+            0.0_f32.to_bits()
+        );
+
+        let negative_gap = LayoutStyle::new().with_gap(Px(-1.0));
+        assert_eq!(
+            canonicalize_entry(StyleEntry::new().with_layout(negative_gap)),
+            Err(StyleError::NegativeDimension)
+        );
+        let negative_padding = LayoutStyle::new().with_padding(Edges::all(Px(-1.0)));
+        assert_eq!(
+            canonicalize_entry(StyleEntry::new().with_layout(negative_padding)),
+            Err(StyleError::NegativeDimension)
+        );
+        let negative_border = PaintStyle::new().with_border_widths(Edges::all(Px(-1.0)));
+        assert_eq!(
+            canonicalize_entry(StyleEntry::new().with_paint(negative_border)),
+            Err(StyleError::NegativeDimension)
+        );
+    }
+
+    /// Rejects non-finite values independently at each layout and border spacing boundary.
+    #[test]
+    fn signed_margin_and_nonnegative_spacing_reject_non_finite_values() {
+        let margin = LayoutStyle::new().with_margin(Edges::all(Px(f32::NAN)));
+        let gap = LayoutStyle::new().with_gap(Px(f32::INFINITY));
+        let padding = LayoutStyle::new().with_padding(Edges::all(Px(f32::NEG_INFINITY)));
+        let border = PaintStyle::new().with_border_widths(Edges::all(Px(f32::INFINITY)));
+        for entry in [
+            StyleEntry::new().with_layout(margin),
+            StyleEntry::new().with_layout(gap),
+            StyleEntry::new().with_layout(padding),
+            StyleEntry::new().with_paint(border),
+        ] {
+            assert_eq!(canonicalize_entry(entry), Err(StyleError::NonFiniteFloat));
+        }
+    }
+}

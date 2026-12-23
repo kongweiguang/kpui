@@ -4,8 +4,13 @@
 
 mod allocation;
 mod intrinsic;
+mod mount_forest;
 mod placement;
 mod text;
+
+pub use mount_forest::{
+    ForestLayoutResult, LayoutAddress, LayoutForest, MAX_MOUNT_FOREST_DEPTH, MountFrame,
+};
 
 use crate::algorithm::LayoutAlgorithmRegistry;
 use crate::memo::{
@@ -19,7 +24,7 @@ use intrinsic::{build_preorder, measure_intrinsics, validate_nodes};
 use kpui_style::LayoutStyle;
 use kpui_text::{ParagraphLayout, ParagraphRequest, TextBackend};
 use kpui_types::{DevicePx, Point, Px, Rect, ScaleFactor, Size};
-use placement::{align_cross_axis, place_and_snap};
+use placement::{SnapScratch, align_cross_axis, place_and_snap};
 use std::sync::Arc;
 use text::measure_fixed_width_text;
 
@@ -163,6 +168,8 @@ impl LayoutTree {
 pub struct LayoutResult {
     boxes: Vec<LayoutBox>,
     physical_bounds: Vec<Rect<DevicePx>>,
+    logical_origins: Vec<[f64; 2]>,
+    constraints: Vec<Constraints>,
     paragraphs: Vec<Option<Arc<ParagraphLayout>>>,
     scrollbars: Vec<bool>,
     memo_decisions: Vec<MemoDecision>,
@@ -183,6 +190,12 @@ impl LayoutResult {
     #[must_use]
     pub fn physical_bounds(&self) -> &[Rect<DevicePx>] {
         &self.physical_bounds
+    }
+
+    /// Returns canonical accumulated logical origins before physical snapping.
+    #[must_use]
+    pub fn logical_origins(&self) -> &[[f64; 2]] {
+        &self.logical_origins
     }
 
     /// Returns the immutable text layout retained for each node.
@@ -233,6 +246,7 @@ impl LayoutResult {
 pub struct LayoutEngine {
     algorithms: LayoutAlgorithmRegistry,
     solver_scratch: FlexSolverScratch,
+    snap_scratch: SnapScratch,
     memo_entries: Vec<Option<LayoutMemoEntry>>,
 }
 
@@ -274,9 +288,15 @@ impl LayoutEngine {
             scale_factor,
             text_backend,
         )?;
-        let physical_bounds = place_and_snap(tree, &mut states, scale_factor)?;
+        let placement = place_and_snap(tree, &states, scale_factor, &mut self.snap_scratch)?;
         let memo_decisions = self.update_memos(tree, root_constraints, scale_factor, &states)?;
-        Ok(self.build_result(states, physical_bounds, memo_decisions))
+        Ok(self.build_result(
+            states,
+            placement.physical_bounds,
+            placement.logical_origins,
+            root_constraints,
+            memo_decisions,
+        ))
     }
 
     /// Updates exact input/output sidecars after all five passes have committed their values.
@@ -329,6 +349,8 @@ impl LayoutEngine {
         &self,
         states: Vec<NodeState>,
         physical_bounds: Vec<Rect<DevicePx>>,
+        logical_origins: Vec<[f64; 2]>,
+        root_constraints: Constraints,
         memo_decisions: Vec<MemoDecision>,
     ) -> LayoutResult {
         let mut boxes = Vec::with_capacity(states.len());
@@ -338,10 +360,12 @@ impl LayoutEngine {
         let mut max_intrinsic_widths = Vec::with_capacity(states.len());
         let mut first_baselines = Vec::with_capacity(states.len());
         let mut last_baselines = Vec::with_capacity(states.len());
-        for state in states {
+        let mut constraints = Vec::with_capacity(states.len());
+        for (index, state) in states.into_iter().enumerate() {
+            let origin = logical_origins[index];
             boxes.push(LayoutBox {
-                x: state.x,
-                y: state.y,
+                x: origin[0] as f32,
+                y: origin[1] as f32,
                 width: state.width,
                 height: state.height,
                 baseline: state.first_baseline,
@@ -356,10 +380,13 @@ impl LayoutEngine {
             max_intrinsic_widths.push(Px(state.max_width));
             first_baselines.push(Px(state.first_baseline));
             last_baselines.push(Px(state.last_baseline));
+            constraints.push(state.constraints.unwrap_or(root_constraints));
         }
         LayoutResult {
             boxes,
             physical_bounds,
+            logical_origins,
+            constraints,
             paragraphs,
             scrollbars,
             memo_decisions,
@@ -374,8 +401,8 @@ impl LayoutEngine {
 /// Mutable data shared by passes without recursive layout calls.
 #[derive(Clone, Debug, Default)]
 pub(super) struct NodeState {
-    pub(super) x: f32,
-    pub(super) y: f32,
+    pub(super) x: f64,
+    pub(super) y: f64,
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) min_width: f32,

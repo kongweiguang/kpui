@@ -73,6 +73,8 @@ impl SlotFlags {
     pub const FOCUSABLE: u16 = 1 << 2;
     /// Slot is an off-viewport overscan row.
     pub const OVERSCAN: u16 = 1 << 3;
+    /// Slot may own an explicit child-scope mount.
+    pub const HAS_MOUNT: u16 = 1 << 4;
 }
 
 /// Integer-only retained node record with a frozen 32-byte C layout.
@@ -105,7 +107,11 @@ impl Slot {
             next_sibling: Self::NONE_INDEX,
             binding: Self::NONE_INDEX,
             kind: kind as u16,
-            flags: SlotFlags::NONE,
+            flags: if matches!(kind, SlotKind::Container | SlotKind::Component) {
+                SlotFlags::HAS_MOUNT
+            } else {
+                SlotFlags::NONE
+            },
         }
     }
 }

@@ -2,9 +2,11 @@
 
 //! Transactional scope reconciliation over persistent node identities and pooled slot chunks.
 
+mod mounts;
 pub(crate) mod sibling_map;
 mod transaction;
 mod transfer;
+pub use transfer::TransferRequest;
 
 use crate::driver::ComponentProps;
 use crate::node_arena::{ArenaExhausted, NodeArena, NodeMeta, ScopeArena, ScopeRecord};
@@ -13,6 +15,7 @@ use crate::payload::{EmitError, MountDescriptor};
 use crate::slot::{PropBinding, RegistryId, Slot};
 pub use crate::writer::{SlotWriter, StagedChunk};
 use kpui_types::{LocalNodeKey, NodeId, ScopeId};
+use std::collections::HashMap;
 
 /// Failure while validating or atomically publishing a candidate chunk.
 #[non_exhaustive]
@@ -37,6 +40,16 @@ pub enum ReconcileError {
     DuplicateMount,
     /// A transfer would create a scope attachment cycle.
     AncestorCycle,
+    /// The request was based on an older committed mount revision.
+    StaleMountRevision { expected: u64, current: u64 },
+    /// The mount revision can no longer advance without wrapping.
+    MountRevisionExhausted,
+    /// The request does not match one unique committed explicit mount.
+    InvalidTransfer,
+    /// A destination is occupied by a mount outside this atomic transfer batch.
+    MountDestinationOccupied,
+    /// Component-owned child scopes cannot be transferred as explicit mounts.
+    ComponentOwnedMount,
 }
 
 impl From<EmitError> for ReconcileError {
@@ -125,6 +138,14 @@ pub struct Kernel {
     pub(crate) slot_pool: SlotPagePool,
     pub(crate) nodes: NodeArena,
     pub(crate) scopes: ScopeArena,
+    mount_revision: u64,
+    mount_overrides: HashMap<ScopeId, MountOverride>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MountOverride {
+    removed: Vec<MountDescriptor>,
+    added: Vec<MountDescriptor>,
 }
 
 impl Kernel {
@@ -215,6 +236,22 @@ impl Kernel {
         local_key: LocalNodeKey,
     ) -> Result<(), ReconcileError> {
         transfer::transfer_scope(self, scope, new_parent, local_key)
+    }
+
+    /// Atomically transfers one explicit mounted scope at the current mount revision.
+    pub fn transfer_mounted_scope(
+        &mut self,
+        request: TransferRequest,
+    ) -> Result<(), ReconcileError> {
+        transfer::transfer_mounted_scopes(self, &[request])
+    }
+
+    /// Atomically applies a group of transfers, including two-panel swaps.
+    pub fn transfer_mounted_scopes(
+        &mut self,
+        requests: &[TransferRequest],
+    ) -> Result<(), ReconcileError> {
+        transfer::transfer_mounted_scopes(self, requests)
     }
 
     /// Unmounts a scope and reclaims its committed slot block and all persistent nodes.

@@ -29,21 +29,38 @@ pub(super) fn measure_intrinsics(
         );
         for (position, child) in node.children.iter().copied().enumerate() {
             let child_state = &states[child];
+            let margin = tree.nodes[child].style.margin();
+            let outer_min_width = (f64::from(child_state.min_width)
+                + f64::from(margin.left.0)
+                + f64::from(margin.right.0))
+            .max(0.0) as f32;
+            let outer_max_width = (f64::from(child_state.max_width)
+                + f64::from(margin.left.0)
+                + f64::from(margin.right.0))
+            .max(0.0) as f32;
+            let outer_min_height = (f64::from(child_state.min_height)
+                + f64::from(margin.top.0)
+                + f64::from(margin.bottom.0))
+            .max(0.0) as f32;
+            let outer_max_height = (f64::from(child_state.max_height)
+                + f64::from(margin.top.0)
+                + f64::from(margin.bottom.0))
+            .max(0.0) as f32;
             if row {
-                child_min_width += child_state.min_width;
-                child_max_width += child_state.max_width;
-                child_min_height = child_min_height.max(child_state.min_height);
-                child_max_height = child_max_height.max(child_state.max_height);
+                child_min_width += outer_min_width;
+                child_max_width += outer_max_width;
+                child_min_height = child_min_height.max(outer_min_height);
+                child_max_height = child_max_height.max(outer_max_height);
             } else if column {
-                child_min_width = child_min_width.max(child_state.min_width);
-                child_max_width = child_max_width.max(child_state.max_width);
-                child_min_height += child_state.min_height;
-                child_max_height += child_state.max_height;
+                child_min_width = child_min_width.max(outer_min_width);
+                child_max_width = child_max_width.max(outer_max_width);
+                child_min_height += outer_min_height;
+                child_max_height += outer_max_height;
             } else {
-                child_min_width = child_min_width.max(child_state.min_width);
-                child_max_width = child_max_width.max(child_state.max_width);
-                child_min_height = child_min_height.max(child_state.min_height);
-                child_max_height = child_max_height.max(child_state.max_height);
+                child_min_width = child_min_width.max(outer_min_width);
+                child_max_width = child_max_width.max(outer_max_width);
+                child_min_height = child_min_height.max(outer_min_height);
+                child_max_height = child_max_height.max(outer_max_height);
             }
             states[child].parent_observed = states[child]
                 .parent_observed

@@ -4,7 +4,7 @@
 
 use core::fmt;
 use kpui_text::TextError;
-use kpui_types::{MAX_LAYOUT_EXTENT_PX, Px, Size};
+use kpui_types::{MAX_LAYOUT_EXTENT_PX, Px, ScopeId, Size};
 
 /// Layout failures with distinct KUI002 input and KUI011 convergence causes.
 #[non_exhaustive]
@@ -30,6 +30,12 @@ pub enum LayoutError {
     InvalidCustomOutput,
     /// Compatibility classification for an older generic convergence failure.
     ConvergenceFailure,
+    /// A flattened node and mount path exceeded the hard forest depth limit.
+    MountForestDepthExceeded { limit: usize },
+    /// A referenced mounted scope has no supplied layout tree.
+    MissingMountScope(ScopeId),
+    /// A mounted scope occurs more than once in the committed forest.
+    DuplicateMountScope(ScopeId),
 }
 
 impl fmt::Display for LayoutError {
@@ -53,6 +59,19 @@ impl fmt::Display for LayoutError {
             }
             Self::InvalidCustomOutput => write!(f, "custom layout algorithm output is invalid"),
             Self::ConvergenceFailure => write!(f, "layout solver failed to converge"),
+            Self::MountForestDepthExceeded { limit } => {
+                write!(f, "mount forest depth exceeds {limit}")
+            }
+            Self::MissingMountScope(scope) => {
+                write!(
+                    f,
+                    "layout tree for mounted scope {} is unavailable",
+                    scope.raw()
+                )
+            }
+            Self::DuplicateMountScope(scope) => {
+                write!(f, "mounted scope {} occurs more than once", scope.raw())
+            }
         }
     }
 }

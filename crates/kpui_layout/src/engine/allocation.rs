@@ -10,7 +10,7 @@ use crate::solver::{FlexItemSpec64, FlexSolverScratch, solve_flex_water_filling_
 use crate::{Constraints, LayoutError, valid_extent};
 use kpui_style::DisplayMode;
 use kpui_text::TextBackend;
-use kpui_types::{Point, Px, ScaleFactor, Size};
+use kpui_types::{Px, ScaleFactor, Size};
 use sizing::{make_flex_spec, resolve_child_axis, resolve_root_axis};
 
 pub(super) struct AllocationContext<'a> {
@@ -21,14 +21,14 @@ pub(super) struct AllocationContext<'a> {
 }
 
 struct ChildAllocation {
-    origin: Point<Px>,
+    origin: [f64; 2],
     size: Size<Px>,
     available: Size<Px>,
 }
 
 impl ChildAllocation {
-    /// Groups child geometry and parent bounds into one checked placement value.
-    fn new(origin: Point<Px>, size: Size<Px>, available: Size<Px>) -> Self {
+    /// Groups a canonical local origin with the assigned size and parent bounds.
+    fn new(origin: [f64; 2], size: Size<Px>, available: Size<Px>) -> Self {
         Self {
             origin,
             size,
@@ -132,29 +132,55 @@ fn allocate_flex_row(
     scratch: &mut FlexSolverScratch,
 ) -> Result<(), LayoutError> {
     let children = &node.children;
-    let gap_total = node.style.gap().0 * children.len().saturating_sub(1) as f32;
-    let target = f64::from((inner_width - gap_total).max(0.0));
+    let gap_total = f64::from(node.style.gap().0) * children.len().saturating_sub(1) as f64;
+    let margin_total = children
+        .iter()
+        .map(|child| {
+            let margin = nodes[*child].style.margin();
+            f64::from(margin.left.0) + f64::from(margin.right.0)
+        })
+        .sum::<f64>();
+    let target = (f64::from(inner_width) - gap_total - margin_total).max(0.0);
     let specs = flex_specs(children, nodes, states, true, inner_width)?;
     let mut widths = Vec::new();
     solve_flex_water_filling_f64_with_scratch(target, &specs, &mut widths, scratch)?;
     let padding = node.style.padding();
-    let mut cursor_x = padding.left.0;
+    let rtl = node.direction == crate::WritingDirection::RightToLeft;
+    let mut cursor_x = if rtl {
+        f64::from(padding.left.0) + f64::from(inner_width)
+    } else {
+        f64::from(padding.left.0)
+    };
     for (position, (child, width)) in children.iter().zip(widths).enumerate() {
         let child_node = &nodes[*child];
+        let margin = child_node.style.margin();
+        let width_px = width as f32;
+        let child_x = if rtl {
+            cursor_x -= f64::from(margin.right.0) + f64::from(width_px);
+            let origin = cursor_x;
+            cursor_x -= f64::from(margin.left.0);
+            origin
+        } else {
+            cursor_x += f64::from(margin.left.0);
+            let origin = cursor_x;
+            cursor_x += f64::from(width_px) + f64::from(margin.right.0);
+            origin
+        };
+        let cross_available = (inner_height - margin.top.0 - margin.bottom.0).max(0.0);
         let child_height = resolve_child_axis(
             child_node.style.height(),
             states[*child].min_height,
             states[*child].max_height,
-            inner_height,
-            Some(width as f32),
+            cross_available,
+            Some(width_px),
             false,
         )?;
         set_child(
             states,
             *child,
             ChildAllocation::new(
-                Point::new(Px(cursor_x), Px(padding.top.0)),
-                Size::new(Px(width as f32), Px(child_height)),
+                [child_x, f64::from(padding.top.0) + f64::from(margin.top.0)],
+                Size::new(Px(width_px), Px(child_height)),
                 Size::new(Px(inner_width), Px(inner_height)),
             ),
         )?;
@@ -162,12 +188,13 @@ fn allocate_flex_row(
             .parent_observed
             .union(crate::LayoutDeps::RESOLVED_WIDTH)
             .union(crate::LayoutDeps::RESOLVED_HEIGHT);
-        cursor_x += width as f32
-            + if position + 1 < children.len() {
-                node.style.gap().0
+        if position + 1 < children.len() {
+            cursor_x += if rtl {
+                -f64::from(node.style.gap().0)
             } else {
-                0.0
+                f64::from(node.style.gap().0)
             };
+        }
     }
     Ok(())
 }
@@ -182,29 +209,42 @@ fn allocate_flex_column(
     scratch: &mut FlexSolverScratch,
 ) -> Result<(), LayoutError> {
     let children = &node.children;
-    let gap_total = node.style.gap().0 * children.len().saturating_sub(1) as f32;
-    let target = f64::from((inner_height - gap_total).max(0.0));
+    let gap_total = f64::from(node.style.gap().0) * children.len().saturating_sub(1) as f64;
+    let margin_total = children
+        .iter()
+        .map(|child| {
+            let margin = nodes[*child].style.margin();
+            f64::from(margin.top.0) + f64::from(margin.bottom.0)
+        })
+        .sum::<f64>();
+    let target = (f64::from(inner_height) - gap_total - margin_total).max(0.0);
     let specs = flex_specs(children, nodes, states, false, inner_height)?;
     let mut heights = Vec::new();
     solve_flex_water_filling_f64_with_scratch(target, &specs, &mut heights, scratch)?;
     let padding = node.style.padding();
-    let mut cursor_y = padding.top.0;
+    let mut cursor_y = f64::from(padding.top.0);
     for (position, (child, height)) in children.iter().zip(heights).enumerate() {
         let child_node = &nodes[*child];
+        let margin = child_node.style.margin();
+        cursor_y += f64::from(margin.top.0);
+        let child_height = height as f32;
         let child_width = resolve_child_axis(
             child_node.style.width(),
             states[*child].min_width,
             states[*child].max_width,
-            inner_width,
-            Some(height as f32),
+            (inner_width - margin.left.0 - margin.right.0).max(0.0),
+            Some(child_height),
             true,
         )?;
         set_child(
             states,
             *child,
             ChildAllocation::new(
-                Point::new(Px(padding.left.0), Px(cursor_y)),
-                Size::new(Px(child_width), Px(height as f32)),
+                [
+                    f64::from(padding.left.0) + f64::from(margin.left.0),
+                    cursor_y,
+                ],
+                Size::new(Px(child_width), Px(child_height)),
                 Size::new(Px(inner_width), Px(inner_height)),
             ),
         )?;
@@ -212,12 +252,10 @@ fn allocate_flex_column(
             .parent_observed
             .union(crate::LayoutDeps::RESOLVED_WIDTH)
             .union(crate::LayoutDeps::RESOLVED_HEIGHT);
-        cursor_y += height as f32
-            + if position + 1 < children.len() {
-                node.style.gap().0
-            } else {
-                0.0
-            };
+        cursor_y += f64::from(child_height) + f64::from(margin.bottom.0);
+        if position + 1 < children.len() {
+            cursor_y += f64::from(node.style.gap().0);
+        }
     }
     Ok(())
 }
@@ -234,35 +272,45 @@ fn allocate_overlay(
     let padding = node.style.padding();
     for child in &node.children {
         let child_node = &nodes[*child];
+        let margin = child_node.style.margin();
+        let available_width = (inner_width - margin.left.0 - margin.right.0).max(0.0);
+        let available_height = (inner_height - margin.top.0 - margin.bottom.0).max(0.0);
         let width = resolve_child_axis(
             child_node.style.width(),
             states[*child].min_width,
             states[*child].max_width,
-            inner_width,
-            Some(inner_height),
+            available_width,
+            Some(available_height),
             true,
         )?;
         let height = resolve_child_axis(
             child_node.style.height(),
             states[*child].min_height,
             states[*child].max_height,
-            inner_height,
+            available_height,
             Some(width),
             false,
         )?;
         let origin = if absolute {
-            Point::new(
-                padding.left.0 + child_node.position.x.0,
-                padding.top.0 + child_node.position.y.0,
-            )
+            [
+                f64::from(padding.left.0)
+                    + f64::from(margin.left.0)
+                    + f64::from(child_node.position.x.0),
+                f64::from(padding.top.0)
+                    + f64::from(margin.top.0)
+                    + f64::from(child_node.position.y.0),
+            ]
         } else {
-            Point::new(padding.left.0, padding.top.0)
+            [
+                f64::from(padding.left.0) + f64::from(margin.left.0),
+                f64::from(padding.top.0) + f64::from(margin.top.0),
+            ]
         };
         set_child(
             states,
             *child,
             ChildAllocation::new(
-                Point::new(Px(origin.x), Px(origin.y)),
+                origin,
                 Size::new(Px(width), Px(height)),
                 Size::new(Px(inner_width), Px(inner_height)),
             ),
@@ -318,7 +366,7 @@ fn allocate_custom(
             states,
             child,
             ChildAllocation::new(
-                Point::new(rect.origin.x, rect.origin.y),
+                [f64::from(rect.origin.x.0), f64::from(rect.origin.y.0)],
                 rect.size,
                 Size::new(Px(inner_width), Px(inner_height)),
             ),
@@ -373,18 +421,18 @@ fn set_child(
         size,
         available,
     } = allocation;
-    let coordinates = [origin.x.0, origin.y.0];
+    let coordinates = origin;
     if [size.width.0, size.height.0]
         .iter()
         .any(|value| !valid_extent(*value))
-        || coordinates
-            .iter()
-            .any(|value| !value.is_finite() || value.abs() > kpui_types::MAX_LAYOUT_EXTENT_PX)
+        || coordinates.iter().any(|value| {
+            !value.is_finite() || value.abs() > f64::from(kpui_types::MAX_LAYOUT_EXTENT_PX)
+        })
     {
         return Err(LayoutError::ConstraintViolation);
     }
-    states[child].x = origin.x.0;
-    states[child].y = origin.y.0;
+    states[child].x = origin[0];
+    states[child].y = origin[1];
     states[child].width = size.width.0;
     states[child].height = size.height.0;
     states[child].constraints = Some(Constraints::new(Size::new(Px(0.0), Px(0.0)), available)?);

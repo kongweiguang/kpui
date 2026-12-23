@@ -175,3 +175,106 @@ fn assert_flex_partition_case(horizontal: bool, gap: f32, count: usize, scale: f
     };
     assert_eq!(prev_end, Some(root_end));
 }
+
+/// Confirms negative margins produce overlap and a non-monotonic signed cursor flow.
+#[test]
+fn negative_margin_overlap_preserves_signed_cursor_edges() {
+    let root = LayoutNode::new(Size::new(Px(0.0), Px(0.0)))
+        .with_style(
+            LayoutStyle::new()
+                .with_display(DisplayMode::FlexRow)
+                .with_width(Sizing::Fixed(Px(30.0)))
+                .with_height(Sizing::Fixed(Px(20.0))),
+            1,
+        )
+        .with_children(vec![1, 2, 3]);
+    let fixed_child = |margin| {
+        LayoutNode::new(Size::new(Px(10.0), Px(10.0))).with_style(
+            LayoutStyle::new()
+                .with_width(Sizing::Fixed(Px(10.0)))
+                .with_height(Sizing::Fixed(Px(10.0)))
+                .with_margin(margin),
+            2,
+        )
+    };
+    let tree = LayoutTree::new(
+        vec![
+            root,
+            fixed_child(kpui_types::Edges::new(Px(0.0), Px(-15.0), Px(0.0), Px(0.0))),
+            fixed_child(kpui_types::Edges::new(Px(0.0), Px(10.0), Px(0.0), Px(0.0))),
+            fixed_child(kpui_types::Edges::new(Px(0.0), Px(0.0), Px(0.0), Px(5.0))),
+        ],
+        0,
+    )
+    .unwrap();
+    let constraints = Constraints::tight(Size::new(Px(30.0), Px(20.0))).unwrap();
+    let result = LayoutEngine::default()
+        .layout(&tree, constraints, ScaleFactor::new(1.5).unwrap(), None)
+        .unwrap();
+    assert_eq!(result.logical_origins()[1][0], 0.0);
+    assert_eq!(result.logical_origins()[2][0], -5.0);
+    assert_eq!(result.logical_origins()[3][0], 20.0);
+    assert!(result.logical_origins()[2][0] < result.logical_origins()[1][0] + 10.0);
+}
+
+/// Confirms RTL weighted flex space distribution retains a shared edge at fractional DPI.
+#[test]
+fn rtl_weighted_flex_distribution_shares_fractional_dpi_edge() {
+    for dpi in [1.25, 1.5, 1.75] {
+        let root = LayoutNode::new(Size::new(Px(0.0), Px(0.0)))
+            .with_style(
+                LayoutStyle::new()
+                    .with_display(DisplayMode::FlexRow)
+                    .with_width(Sizing::Fixed(Px(100.0)))
+                    .with_height(Sizing::Fixed(Px(20.0)))
+                    .with_padding(kpui_types::Edges::new(Px(0.0), Px(1.0), Px(0.0), Px(1.0))),
+                1,
+            )
+            .with_direction(WritingDirection::RightToLeft)
+            .with_children(vec![1, 2]);
+        let child = |weight| {
+            LayoutNode::new(Size::new(Px(0.0), Px(10.0))).with_style(
+                LayoutStyle::new()
+                    .with_width(Sizing::Grow {
+                        weight,
+                        min: Some(Px(0.0)),
+                        max: None,
+                    })
+                    .with_height(Sizing::Fixed(Px(10.0))),
+                2,
+            )
+        };
+        let tree = LayoutTree::new(vec![root, child(1.0), child(2.0)], 0).unwrap();
+        let constraints = Constraints::tight(Size::new(Px(100.0), Px(20.0))).unwrap();
+        let result = LayoutEngine::default()
+            .layout(&tree, constraints, ScaleFactor::new(dpi).unwrap(), None)
+            .unwrap();
+        let left = result.physical_bounds()[2];
+        let right = result.physical_bounds()[1];
+        assert!(right.origin.x.0 > left.origin.x.0);
+        assert_eq!(left.origin.x.0 + left.size.width.0, right.origin.x.0);
+        assert!(result.boxes()[1].width < result.boxes()[2].width);
+    }
+}
+
+/// Confirms layout validation continues to reject negative gap and padding values.
+#[test]
+fn negative_gap_and_padding_remain_invalid_layout_inputs() {
+    for style in [
+        LayoutStyle::new().with_gap(Px(-1.0)),
+        LayoutStyle::new().with_padding(kpui_types::Edges::all(Px(-1.0))),
+    ] {
+        let tree = LayoutTree::new(
+            vec![LayoutNode::new(Size::new(Px(0.0), Px(0.0))).with_style(style, 1)],
+            0,
+        )
+        .unwrap();
+        let constraints = Constraints::tight(Size::new(Px(10.0), Px(10.0))).unwrap();
+        assert_eq!(
+            LayoutEngine::default()
+                .layout(&tree, constraints, ScaleFactor::STANDARD_1X, None)
+                .unwrap_err(),
+            LayoutError::ConstraintViolation
+        );
+    }
+}

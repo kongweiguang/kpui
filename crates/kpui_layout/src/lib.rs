@@ -22,7 +22,10 @@ pub use algorithm::{
 };
 pub(crate) use constraints::valid_extent;
 pub use constraints::{Constraints, LayoutError, MeasuredSize};
-pub use engine::{LayoutEngine, LayoutNode, LayoutResult, LayoutTree};
+pub use engine::{
+    ForestLayoutResult, LayoutAddress, LayoutEngine, LayoutForest, LayoutNode, LayoutResult,
+    LayoutTree, MAX_MOUNT_FOREST_DEPTH, MountFrame,
+};
 pub use kpui_style::{DisplayMode, LayoutAlgoId, LayoutStyle, ScrollGutterPolicy, Sizing};
 pub use memo::{
     LayoutBox, LayoutDeps, LayoutInput, LayoutMemo, LayoutMemoEntry, LayoutOutputs, LayoutWork,

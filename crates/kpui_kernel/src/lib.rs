@@ -36,7 +36,9 @@ pub use phase::{
     CallbackDepthGuard, Phase, PhaseError, PhaseGuard, PostCommitInput, is_legal_transition,
     select_post_commit_phase,
 };
-pub use reconcile::{Kernel, ReconcileError, ReconcileHooks, SlotWriter, StagedChunk};
+pub use reconcile::{
+    Kernel, ReconcileError, ReconcileHooks, SlotWriter, StagedChunk, TransferRequest,
+};
 pub use registry::{ActionDispatchError, ComponentCommit, Registry, TransactionOutcome, TxBatch};
 pub use route::{RouteArena, SignalArena};
 pub use slot::{
