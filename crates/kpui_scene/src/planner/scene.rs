@@ -5,6 +5,7 @@
 use super::error::SceneError;
 use super::frame_plan::FramePlan;
 use super::stream_assembly::{assemble_streams, clip_rects};
+use super::types::ClipRecord as ExecutableClipRecord;
 use super::types::{CommitDelta, SceneDelta, SceneInput, SceneItem};
 use super::validation::validate_input;
 use crate::damage::{DamageRect, add_damage_rect, compute_damage_rects};
@@ -118,6 +119,14 @@ impl SceneStore {
             &self.clips,
             &self.barriers,
         )?;
+        let transform_records = self.transforms.records()?;
+        let executable_clips = self
+            .clips
+            .records()
+            .iter()
+            .copied()
+            .map(ExecutableClipRecord::from_retained)
+            .collect::<Result<Vec<_>, _>>()?;
         let full_damage = DamageRect::new(0, 0, viewport.size.width.0, viewport.size.height.0);
         let damage = if self.damage.is_empty()
             || self
@@ -138,6 +147,8 @@ impl SceneStore {
                 .with_retained_glyphs(streams.glyphs)
                 .with_retained_sprites(streams.sprites)
                 .with_clips(clip_rects(&self.clips))
+                .with_transform_records(transform_records)
+                .with_executable_clips(executable_clips)
                 .with_ops(streams.ops)
                 .with_draw_streams(streams.draw_streams, streams.segments)
                 .with_damage(damage),

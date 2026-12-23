@@ -17,6 +17,10 @@ pub enum SceneError {
     InvalidTransformId(TransformId),
     /// A retained primitive references a clip slot that does not exist.
     InvalidClipId(ClipId),
+    /// A transform matrix contains a non-finite coefficient.
+    NonFiniteTransform,
+    /// A transform matrix is singular and cannot be used for inverse raster sampling.
+    SingularTransform,
     /// Retained geometry, transform, or clip contains invalid finite geometry.
     InvalidBounds,
     /// Group opacity is non-finite or outside the closed unit interval.
@@ -46,6 +50,8 @@ impl fmt::Display for SceneError {
             Self::UnknownSurface(id) => write!(f, "unknown scene surface {}", id.raw()),
             Self::InvalidTransformId(id) => write!(f, "invalid transform id {}", id.0),
             Self::InvalidClipId(id) => write!(f, "invalid clip id {}", id.0),
+            Self::NonFiniteTransform => write!(f, "transform coefficients must be finite"),
+            Self::SingularTransform => write!(f, "transform matrix must be invertible"),
             Self::InvalidBounds => write!(f, "scene geometry must be finite and non-empty"),
             Self::InvalidOpacity => write!(f, "group opacity must be finite and within 0..=1"),
             Self::InvalidBarrier => write!(f, "scene barrier order or operation is invalid"),

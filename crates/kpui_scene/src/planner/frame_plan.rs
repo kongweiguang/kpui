@@ -5,8 +5,9 @@
 use crate::damage::DamageRect;
 use crate::gpu_abi::{DrawSegment, GlyphInstance, QuadInstance, SpriteInstance};
 use crate::ops::{DrawStream, LayerId, RenderOp};
-use crate::retained::{RetainedGlyph, RetainedSprite};
-use kpui_types::{Color, DevicePx, Revision, Size};
+use crate::planner::types::ClipRecord as ExecutableClipRecord;
+use crate::retained::{RetainedGlyph, RetainedSprite, TransformRecord};
+use kpui_types::{ClipId, Color, DevicePx, Revision, Size, TransformId};
 
 /// Backend-agnostic frame snapshot consumed one-way by render backends.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -19,6 +20,8 @@ pub struct FramePlan {
     retained_glyphs: Vec<RetainedGlyph>,
     retained_sprites: Vec<RetainedSprite>,
     clips: Vec<DamageRect>,
+    transform_records: Vec<TransformRecord>,
+    executable_clips: Vec<ExecutableClipRecord>,
     layer_opacities: Vec<(LayerId, f32)>,
     ops: Vec<RenderOp>,
     draw_streams: Vec<DrawStream>,
@@ -40,6 +43,8 @@ impl FramePlan {
             retained_glyphs: Vec::new(),
             retained_sprites: Vec::new(),
             clips: Vec::new(),
+            transform_records: Vec::new(),
+            executable_clips: Vec::new(),
             layer_opacities: Vec::new(),
             ops: Vec::new(),
             draw_streams: Vec::new(),
@@ -88,6 +93,20 @@ impl FramePlan {
     #[must_use]
     pub fn with_clips(mut self, clips: Vec<DamageRect>) -> Self {
         self.clips = clips;
+        self
+    }
+
+    /// Attaches executable transforms in full-width `TransformId` order, with identity at zero.
+    #[must_use]
+    pub fn with_transform_records(mut self, records: Vec<TransformRecord>) -> Self {
+        self.transform_records = records;
+        self
+    }
+
+    /// Attaches executable clips in full-width `ClipId` order, with ID one at index zero.
+    #[must_use]
+    pub fn with_executable_clips(mut self, records: Vec<ExecutableClipRecord>) -> Self {
+        self.executable_clips = records;
         self
     }
 
@@ -208,6 +227,35 @@ impl FramePlan {
         (clip_raw != 0)
             .then(|| self.clips.get((clip_raw - 1) as usize).copied())
             .flatten()
+    }
+
+    /// Looks up an executable transform, preserving identity for legacy plans without a table.
+    #[must_use]
+    pub fn transform_record(&self, id: TransformId) -> Option<TransformRecord> {
+        if id == TransformId::IDENTITY && self.transform_records.is_empty() {
+            return Some(TransformRecord::default());
+        }
+        self.transform_records.get(id.0 as usize).copied()
+    }
+
+    /// Looks up an executable clip by its full-width nonzero `ClipId`.
+    #[must_use]
+    pub fn executable_clip(&self, id: ClipId) -> Option<ExecutableClipRecord> {
+        id.0.checked_sub(1)
+            .and_then(|index| self.executable_clips.get(index as usize))
+            .copied()
+    }
+
+    /// Returns executable transforms in full-width ID order.
+    #[must_use]
+    pub fn transform_records(&self) -> &[TransformRecord] {
+        &self.transform_records
+    }
+
+    /// Returns executable clips in full-width ID order, starting at ID one.
+    #[must_use]
+    pub fn executable_clips(&self) -> &[ExecutableClipRecord] {
+        &self.executable_clips
     }
 
     /// Returns the composite opacity for a layer, defaulting to one.

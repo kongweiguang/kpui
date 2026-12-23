@@ -2,9 +2,13 @@
 
 //! Logical retained primitives, full-width scene tables, and conservative opaque cores.
 
+mod transform;
+
 use crate::damage::DamageRect;
 use crate::planner::SceneError;
 use kpui_types::{Affine2D, AssetId, ClipId, Color, GlyphCacheId, TransformId};
+
+pub use transform::{TransformClass, TransformRecord};
 
 /// Compositing mode used when planning a retained primitive.
 #[non_exhaustive]
@@ -135,8 +139,9 @@ impl TransformTable {
         }
     }
 
-    /// Appends a transform and returns its full-width ID.
+    /// Appends a transform after finite and invertibility checks.
     pub fn insert(&mut self, value: Affine2D) -> Result<TransformId, SceneError> {
+        let value = TransformRecord::new(value)?.world_from_local();
         self.ensure_identity();
         let raw = u32::try_from(self.entries.len()).map_err(|_| SceneError::TransformTableFull)?;
         self.entries.push(value);
@@ -145,6 +150,7 @@ impl TransformTable {
 
     /// Replaces an existing transform slot, including the identity slot.
     pub fn set(&mut self, id: TransformId, value: Affine2D) -> Result<(), SceneError> {
+        let value = TransformRecord::new(value)?.world_from_local();
         if id == TransformId::IDENTITY {
             if value != Affine2D::IDENTITY {
                 return Err(SceneError::IdentityTransformImmutable);
@@ -180,6 +186,18 @@ impl TransformTable {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len().max(1)
+    }
+
+    /// Returns validated transform records in full-width ID order, including identity at zero.
+    pub fn records(&self) -> Result<Vec<TransformRecord>, SceneError> {
+        if self.entries.is_empty() {
+            return Ok(vec![TransformRecord::default()]);
+        }
+        self.entries
+            .iter()
+            .copied()
+            .map(TransformRecord::new)
+            .collect()
     }
 
     /// Returns whether only the implicit identity slot is present.

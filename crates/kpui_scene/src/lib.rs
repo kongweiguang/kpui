@@ -29,6 +29,7 @@ pub use ops::{
     DrawStream, GroupOpacityPlan, LayerId, PassId, PrimitiveKind, PrimitiveRange, RenderOp,
     plan_group_opacity,
 };
+pub use planner::ClipRecord as ExecutableClipRecord;
 pub use planner::{
     BatchKey, BatchPlan, BatchPrimitive, Bounds, BoundsHit, BoundsTree, CommitDelta, FramePlan,
     GLYPH_FLAG_CLEARTYPE, InkChange, PlannedBatch, SceneBarrier, SceneDelta, SceneError,
@@ -37,7 +38,7 @@ pub use planner::{
 };
 pub use retained::{
     BlendMode, ClipRecord, ClipTable, OpaqueCore, RetainedGlyph, RetainedQuad, RetainedSprite,
-    TransformTable,
+    TransformClass, TransformRecord, TransformTable,
 };
 pub use tile_policy::{
     MAX_RASTER_TILE_BUDGET_BYTES, RASTER_TILE_BYTES, RASTER_TILE_DIM_PX, TILE_IDLE_RECLAIM_FRAMES,

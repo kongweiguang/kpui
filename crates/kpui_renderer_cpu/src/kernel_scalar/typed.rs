@@ -12,7 +12,8 @@ use kpui_types::ClipId;
 use super::ScalarRenderError;
 use super::geometry::{
     ClipShape, blend_at, clip_coverage, clip_record_rect, coverage_byte, draw_quad,
-    intersect_optional_rects, pixel_range, scale_premultiplied, sdf_coverage,
+    float_bounds_to_rect, intersect_optional_rects, local_point, pixel_range, scale_premultiplied,
+    transformed_sdf_coverage, validate_transform, world_bounds,
 };
 use super::resources::ScalarReferenceResources;
 use crate::RgbaBuffer;
@@ -62,20 +63,49 @@ pub(super) fn draw_quad_range(
     clip_stack: &[ClipShape],
 ) -> Result<(), ScalarRenderError> {
     for quad in checked_slice(plan.quads(), range)? {
-        let clip = resolve_packed_clip(plan, resources, segment, quad.xform_and_clip)?;
-        draw_quad(target, quad, clip_stack, clip)?;
+        let transform = resolve_packed_transform(plan, segment, quad.xform_and_clip)?;
+        let primitive_clips = resolve_packed_clip(plan, resources, segment, quad.xform_and_clip)?;
+        draw_quad(target, quad, clip_stack, &primitive_clips, transform)?;
     }
     Ok(())
 }
 
-/// Resolves an explicit clip ID against axis-aligned frame clips and optional rounded records.
+/// Resolves an explicit clip ID and its parent chain into world-aware clip masks.
 pub(super) fn resolve_clip(
     plan: &FramePlan,
     resources: &ScalarReferenceResources<'_>,
     id: ClipId,
-) -> Result<Option<ClipShape>, ScalarRenderError> {
+) -> Result<Vec<ClipShape>, ScalarRenderError> {
     if id == ClipId::NONE {
-        return Ok(None);
+        return Ok(Vec::new());
+    }
+    if plan.executable_clip(id).is_some() {
+        let mut chain = Vec::new();
+        let mut visited = Vec::new();
+        let mut current = Some(id);
+        while let Some(clip_id) = current {
+            if visited.contains(&clip_id) {
+                return Err(ScalarRenderError::UnknownClipId);
+            }
+            visited.push(clip_id);
+            let record = plan
+                .executable_clip(clip_id)
+                .ok_or(ScalarRenderError::UnknownClipId)?;
+            let transform = resolve_transform(plan, record.transform())?;
+            let bounds = record.local_bounds();
+            let world = world_bounds(bounds, transform)?;
+            let rect = float_bounds_to_rect(world)?;
+            chain.push(ClipShape::new(
+                Some(rect),
+                bounds,
+                record.radii(),
+                transform,
+                record.radii().iter().any(|radius| *radius > 0.0),
+            ));
+            current = record.parent();
+        }
+        chain.reverse();
+        return Ok(chain);
     }
     let frame_rect = plan.clip_rect(id.0);
     let record = resources.clip_record(id);
@@ -83,10 +113,63 @@ pub(super) fn resolve_clip(
         return Err(ScalarRenderError::UnknownClipId);
     }
     let record_rect = record.map(clip_record_rect).transpose()?;
-    Ok(Some(ClipShape {
-        rect: intersect_optional_rects(frame_rect, record_rect),
-        rounded: record.filter(|value| value.is_complex()),
-    }))
+    let rect = intersect_optional_rects(frame_rect, record_rect);
+    if let Some(record) = record {
+        if record
+            .corner_radii
+            .iter()
+            .any(|radius| !radius.is_finite() || *radius < 0.0)
+        {
+            return Err(ScalarRenderError::Overflow);
+        }
+        Ok(vec![ClipShape::new(
+            rect,
+            record.bounds,
+            record.corner_radii,
+            kpui_scene::TransformRecord::default(),
+            record.is_complex(),
+        )])
+    } else {
+        Ok(vec![ClipShape::new(
+            rect,
+            [0.0; 4],
+            [0.0; 4],
+            kpui_scene::TransformRecord::default(),
+            false,
+        )])
+    }
+}
+
+/// Resolves a dense transform field through its full-width draw-segment identity.
+fn resolve_packed_transform(
+    plan: &FramePlan,
+    segment: u32,
+    packed: u32,
+) -> Result<kpui_scene::TransformRecord, ScalarRenderError> {
+    let local = (packed & 0xffff) as usize;
+    if plan.draw_segments().is_empty() && segment == 0 && local == 0 {
+        return Ok(kpui_scene::TransformRecord::default());
+    }
+    let segment = usize::try_from(segment).map_err(|_| ScalarRenderError::UnsupportedRenderOp)?;
+    let id = plan
+        .draw_segments()
+        .get(segment)
+        .and_then(|entry| entry.transform_ids.get(local))
+        .copied()
+        .ok_or(ScalarRenderError::UnsupportedRenderOp)?;
+    resolve_transform(plan, id)
+}
+
+/// Resolves a full-width transform and rejects affine classes without scalar derivatives.
+fn resolve_transform(
+    plan: &FramePlan,
+    id: kpui_types::TransformId,
+) -> Result<kpui_scene::TransformRecord, ScalarRenderError> {
+    let record = plan
+        .transform_record(id)
+        .ok_or(ScalarRenderError::UnsupportedRenderOp)?;
+    validate_transform(record)?;
+    Ok(record)
 }
 
 /// Resolves the dense clip field packed into a quad's frame-local instance.
@@ -95,10 +178,10 @@ fn resolve_packed_clip(
     resources: &ScalarReferenceResources<'_>,
     segment: u32,
     packed: u32,
-) -> Result<Option<ClipShape>, ScalarRenderError> {
+) -> Result<Vec<ClipShape>, ScalarRenderError> {
     let local_clip = ((packed >> 16) & 0x3fff) as usize;
     if plan.draw_segments().is_empty() && segment == 0 && local_clip == 0 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let segment = usize::try_from(segment).map_err(|_| ScalarRenderError::UnknownClipId)?;
     let id = plan
@@ -130,20 +213,32 @@ fn draw_glyph(
     if !left.is_finite() || !top.is_finite() {
         return Err(ScalarRenderError::Overflow);
     }
+    let transform = resolve_transform(plan, glyph.transform)?;
     let own_clip = resolve_clip(plan, resources, glyph.clip)?;
-    let (x0, y0, x1, y1) = pixel_range(bounds, target.width(), target.height());
+    let world = world_bounds(bounds, transform)?;
+    let (x0, y0, x1, y1) = pixel_range(world, target.width(), target.height());
     let foreground = glyph.color.to_rgba8_premul();
     let luma = foreground_luma(foreground);
     let coverage = bitmap.coverage();
     let stride = target.width() as usize * 4;
     for y in y0..y1 {
         for x in x0..x1 {
-            let Some(source_index) =
-                glyph_coverage_index(bitmap.pixel_format(), width, height, x, y, left, top)
-            else {
+            let local = local_point(x as f32 + 0.5, y as f32 + 0.5, transform);
+            if !local[0].is_finite() || !local[1].is_finite() {
+                return Err(ScalarRenderError::Overflow);
+            }
+            let Some(source_index) = glyph_coverage_index(
+                bitmap.pixel_format(),
+                width,
+                height,
+                local[0],
+                local[1],
+                left,
+                top,
+            ) else {
                 continue;
             };
-            let Some(mask) = clipped_coverage(x, y, clip_stack, own_clip) else {
+            let Some(mask) = clipped_coverage(x, y, clip_stack, &own_clip)? else {
                 continue;
             };
             let pixel_index = y * stride + x * 4;
@@ -191,13 +286,13 @@ fn glyph_coverage_index(
     format: GlyphPixelFormat,
     width: u32,
     height: u32,
-    x: usize,
-    y: usize,
+    x: f32,
+    y: f32,
     left: f32,
     top: f32,
 ) -> Option<usize> {
-    let source_x = u32::try_from((x as f32 + 0.5 - left).floor() as i64).ok()?;
-    let source_y = u32::try_from((y as f32 + 0.5 - top).floor() as i64).ok()?;
+    let source_x = u32::try_from((x - left).floor() as i64).ok()?;
+    let source_y = u32::try_from((y - top).floor() as i64).ok()?;
     if source_x >= width || source_y >= height {
         return None;
     }
@@ -247,10 +342,10 @@ fn clipped_coverage(
     x: usize,
     y: usize,
     clip_stack: &[ClipShape],
-    own_clip: Option<ClipShape>,
-) -> Option<f32> {
-    let mask = clip_coverage(x as u32, y as u32, clip_stack, own_clip);
-    (mask > 0.0).then_some(mask)
+    own_clip: &[ClipShape],
+) -> Result<Option<f32>, ScalarRenderError> {
+    let mask = clip_coverage(x as u32, y as u32, clip_stack, own_clip)?;
+    Ok((mask > 0.0).then_some(mask))
 }
 
 /// Draws one retained asset as a scaled premultiplied `RGBA8` image.
@@ -277,28 +372,34 @@ fn draw_sprite(
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
     }
+    let transform = resolve_transform(plan, sprite.transform)?;
     let own_clip = resolve_clip(plan, resources, sprite.clip)?;
-    let (x0, y0, x1, y1) = pixel_range(sprite.bounds, target.width(), target.height());
+    let world = world_bounds(sprite.bounds, transform)?;
+    let (x0, y0, x1, y1) = pixel_range(world, target.width(), target.height());
     let tint = sprite.tint.to_rgba8_premul();
     let stride = target.width() as usize * 4;
     for y in y0..y1 {
-        let v = (y as f32 + 0.5 - top) / height;
-        if !(0.0..1.0).contains(&v) {
-            continue;
-        }
-        let source_y = (v * image.height() as f32).floor() as u32;
         for x in x0..x1 {
-            let u = (x as f32 + 0.5 - left) / width;
-            if !(0.0..1.0).contains(&u) {
+            let world_x = x as f32 + 0.5;
+            let world_y = y as f32 + 0.5;
+            let local = local_point(world_x, world_y, transform);
+            if !local[0].is_finite() || !local[1].is_finite() {
+                return Err(ScalarRenderError::Overflow);
+            }
+            let u = (local[0] - left) / width;
+            let v = (local[1] - top) / height;
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                 continue;
             }
-            let mask = sdf_coverage(sprite.bounds, [0.0; 4], x as f32 + 0.5, y as f32 + 0.5)
-                * clip_coverage(x as u32, y as u32, clip_stack, own_clip);
+            let mask =
+                transformed_sdf_coverage(sprite.bounds, [0.0; 4], transform, world_x, world_y)?
+                    * clip_coverage(x as u32, y as u32, clip_stack, &own_clip)?;
             let factor = coverage_byte(mask);
             if factor == 0 {
                 continue;
             }
             let source_x = (u * image.width() as f32).floor() as u32;
+            let source_y = (v * image.height() as f32).floor() as u32;
             let Some(pixel) = image.pixel(source_x, source_y) else {
                 return Err(ScalarRenderError::Overflow);
             };

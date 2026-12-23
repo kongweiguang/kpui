@@ -17,6 +17,6 @@ pub use error::SceneError;
 pub use frame_plan::FramePlan;
 pub use scene::SceneStore;
 pub use types::{
-    BatchKey, BatchPlan, BatchPrimitive, Bounds, CommitDelta, GLYPH_FLAG_CLEARTYPE, InkChange,
-    PlannedBatch, SceneBarrier, SceneDelta, SceneInput, SceneItem, ScenePrimitive,
+    BatchKey, BatchPlan, BatchPrimitive, Bounds, ClipRecord, CommitDelta, GLYPH_FLAG_CLEARTYPE,
+    InkChange, PlannedBatch, SceneBarrier, SceneDelta, SceneInput, SceneItem, ScenePrimitive,
 };

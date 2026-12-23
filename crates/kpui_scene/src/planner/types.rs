@@ -2,11 +2,87 @@
 
 //! Compact public planning records shared by batch, scene, and frame modules.
 
+use super::error::SceneError;
 use crate::ops::{PrimitiveKind, RenderOp};
 use crate::retained::{
     BlendMode, ClipTable, RetainedGlyph, RetainedQuad, RetainedSprite, TransformTable,
 };
-use kpui_types::{ClipId, DevicePx, Rect, Revision, SurfaceId};
+use kpui_types::{ClipId, DevicePx, Rect, Revision, SurfaceId, TransformId};
+
+/// Executable clip geometry with its local transform and optional parent clip.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipRecord {
+    local_bounds: [f32; 4],
+    radii: [f32; 4],
+    transform: TransformId,
+    parent: Option<ClipId>,
+}
+
+impl ClipRecord {
+    /// Constructs a finite local clip record and canonicalizes signed zero coordinates.
+    pub fn new(
+        local_bounds: [f32; 4],
+        radii: [f32; 4],
+        transform: TransformId,
+        parent: Option<ClipId>,
+    ) -> Result<Self, SceneError> {
+        let [x, y, width, height] = local_bounds;
+        if ![x, y, width, height, x + width, y + height]
+            .iter()
+            .all(|value| value.is_finite())
+            || width <= 0.0
+            || height <= 0.0
+            || radii
+                .iter()
+                .any(|radius| !radius.is_finite() || *radius < 0.0)
+            || parent.is_some_and(|id| id == ClipId::NONE)
+        {
+            return Err(SceneError::InvalidBounds);
+        }
+        let local_bounds = local_bounds.map(|value| if value == 0.0 { 0.0 } else { value });
+        let radii = radii.map(|value| if value == 0.0 { 0.0 } else { value });
+        Ok(Self {
+            local_bounds,
+            radii,
+            transform,
+            parent,
+        })
+    }
+
+    /// Returns local physical-pixel bounds as `[x, y, width, height]`.
+    #[must_use]
+    pub const fn local_bounds(self) -> [f32; 4] {
+        self.local_bounds
+    }
+
+    /// Returns the per-corner local radii.
+    #[must_use]
+    pub const fn radii(self) -> [f32; 4] {
+        self.radii
+    }
+
+    /// Returns the full-width transform identity used by this clip.
+    #[must_use]
+    pub const fn transform(self) -> TransformId {
+        self.transform
+    }
+
+    /// Returns the optional parent clip identity.
+    #[must_use]
+    pub const fn parent(self) -> Option<ClipId> {
+        self.parent
+    }
+
+    pub(crate) fn from_retained(record: crate::retained::ClipRecord) -> Result<Self, SceneError> {
+        Self::new(
+            record.bounds,
+            record.corner_radii,
+            TransformId::IDENTITY,
+            None,
+        )
+    }
+}
 
 /// Finite, non-empty axis-aligned bounds used by the spatial dependency planner.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,7 +231,7 @@ impl SceneItem {
         }
     }
 
-    pub(crate) fn transform(self) -> kpui_types::TransformId {
+    pub(crate) fn transform(self) -> TransformId {
         match self.primitive {
             ScenePrimitive::Quad(quad) => quad.transform,
             ScenePrimitive::Glyph(glyph) => glyph.transform,

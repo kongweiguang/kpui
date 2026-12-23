@@ -2,32 +2,77 @@
 
 //! Analytic rounded-rectangle, border, gradient, and clip-mask scalar coverage.
 
+mod transform;
+
 use kpui_render::color_pipe::{round_div_255, src_over_premultiplied};
-use kpui_scene::{ClipRecord, DamageRect, QuadInstance};
+use kpui_scene::{ClipRecord, DamageRect, QuadInstance, TransformRecord};
 
 use super::ScalarRenderError;
 use crate::RgbaBuffer;
+
+pub(super) use transform::{
+    local_point, transformed_sdf_coverage, validate_transform, world_bounds,
+};
 
 /// One resolved clip shape; nested shapes are multiplied in declaration order.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ClipShape {
     pub(super) rect: Option<DamageRect>,
-    pub(super) rounded: Option<ClipRecord>,
+    rounded: Option<TransformedClip>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TransformedClip {
+    bounds: [f32; 4],
+    radii: [f32; 4],
+    transform: TransformRecord,
 }
 
 impl ClipShape {
-    /// Returns the pixel coverage admitted by this axis-aligned and optional rounded mask.
-    pub(super) fn coverage(self, x: u32, y: u32) -> f32 {
+    /// Creates a clip whose rounded geometry remains in its declared local space.
+    pub(super) fn new(
+        rect: Option<DamageRect>,
+        bounds: [f32; 4],
+        radii: [f32; 4],
+        transform: TransformRecord,
+        complex: bool,
+    ) -> Self {
+        Self {
+            rect,
+            rounded: complex.then_some(TransformedClip {
+                bounds,
+                radii,
+                transform,
+            }),
+        }
+    }
+
+    /// Returns the hard rectangular portion without applying a deferred rounded mask.
+    pub(super) const fn rectangle_only(self) -> Self {
+        Self {
+            rect: self.rect,
+            rounded: None,
+        }
+    }
+
+    /// Returns whether this clip contributes an analytic rounded mask.
+    pub(super) const fn is_complex(self) -> bool {
+        self.rounded.is_some()
+    }
+
+    /// Returns the pixel coverage admitted by the clip, with antialiasing in world pixels.
+    pub(super) fn coverage(self, x: u32, y: u32) -> Result<f32, ScalarRenderError> {
         if self
             .rect
             .is_some_and(|rect| !rect.contains_point(x as i32, y as i32))
         {
-            return 0.0;
+            return Ok(0.0);
         }
-        self.rounded.map_or(1.0, |record| {
-            sdf_coverage(
-                record.bounds,
-                record.corner_radii,
+        self.rounded.map_or(Ok(1.0), |clip| {
+            transformed_sdf_coverage(
+                clip.bounds,
+                clip.radii,
+                clip.transform,
                 x as f32 + 0.5,
                 y as f32 + 0.5,
             )
@@ -37,32 +82,30 @@ impl ClipShape {
 
 /// Converts a rounded clip's continuous bounds to a conservative integer clip rectangle.
 pub(super) fn clip_record_rect(record: ClipRecord) -> Result<DamageRect, ScalarRenderError> {
-    let [x, y, width, height] = record.bounds;
+    float_bounds_to_rect(record.bounds)
+}
+
+/// Converts finite continuous bounds to a conservative integer clip rectangle.
+pub(super) fn float_bounds_to_rect(bounds: [f32; 4]) -> Result<DamageRect, ScalarRenderError> {
+    let [x, y, width, height] = bounds;
     let right = x + width;
     let bottom = y + height;
-    if !x.is_finite()
-        || !y.is_finite()
-        || !width.is_finite()
-        || !height.is_finite()
-        || !right.is_finite()
-        || !bottom.is_finite()
+    if ![x, y, width, height, right, bottom]
+        .iter()
+        .all(|value| value.is_finite())
         || width < 0.0
         || height < 0.0
-    {
-        return Err(ScalarRenderError::Overflow);
-    }
-    if record
-        .corner_radii
-        .iter()
-        .any(|radius| !radius.is_finite() || *radius < 0.0)
+        || [x, y, right, bottom]
+            .iter()
+            .any(|value| *value < i32::MIN as f32 || *value > i32::MAX as f32)
     {
         return Err(ScalarRenderError::Overflow);
     }
     Ok(DamageRect::new(
-        x.floor().clamp(i32::MIN as f32, i32::MAX as f32) as i32,
-        y.floor().clamp(i32::MIN as f32, i32::MAX as f32) as i32,
-        right.ceil().clamp(i32::MIN as f32, i32::MAX as f32) as i32,
-        bottom.ceil().clamp(i32::MIN as f32, i32::MAX as f32) as i32,
+        x.floor() as i32,
+        y.floor() as i32,
+        right.ceil() as i32,
+        bottom.ceil() as i32,
     ))
 }
 
@@ -88,23 +131,26 @@ pub(super) fn clip_coverage(
     x: u32,
     y: u32,
     stack: &[ClipShape],
-    primitive: Option<ClipShape>,
-) -> f32 {
-    let stack_coverage = stack
+    primitive: &[ClipShape],
+) -> Result<f32, ScalarRenderError> {
+    stack
         .iter()
-        .fold(1.0, |coverage, clip| coverage * clip.coverage(x, y));
-    primitive.map_or(stack_coverage, |clip| stack_coverage * clip.coverage(x, y))
+        .chain(primitive)
+        .try_fold(1.0, |coverage, clip| Ok(coverage * clip.coverage(x, y)?))
 }
 
-/// Rasterizes one rounded or square quad and composites every covered pixel with shared `SrcOver`.
+/// Rasterizes one rounded or square quad through its checked local-to-world transform.
 pub(super) fn draw_quad(
     target: &mut RgbaBuffer,
     quad: &QuadInstance,
     clip_stack: &[ClipShape],
-    primitive_clip: Option<ClipShape>,
+    primitive_clips: &[ClipShape],
+    transform: TransformRecord,
 ) -> Result<(), ScalarRenderError> {
     let bounds = checked_bounds(quad.bounds)?;
-    let (x0, y0, x1, y1) = pixel_range(bounds, target.width(), target.height());
+    validate_transform(transform)?;
+    let world_bounds = world_bounds(bounds, transform)?;
+    let (x0, y0, x1, y1) = pixel_range(world_bounds, target.width(), target.height());
     if x0 >= x1 || y0 >= y1 {
         return Ok(());
     }
@@ -117,21 +163,24 @@ pub(super) fn draw_quad(
     let height = bounds[3];
     let stride = target.width() as usize * 4;
     for y in y0..y1 {
-        let gradient = ((y as f32 + 0.5 - top) / height).clamp(0.0, 1.0);
-        let fill_color = interpolate_color(
-            kpui_types::Color(quad.bg_color_a).to_rgba8_premul(),
-            kpui_types::Color(quad.bg_color_b).to_rgba8_premul(),
-            gradient,
-        );
         for x in x0..x1 {
-            let mask = clip_coverage(x as u32, y as u32, clip_stack, primitive_clip);
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let mask = clip_coverage(x as u32, y as u32, clip_stack, primitive_clips)?;
             if mask <= 0.0 {
                 continue;
             }
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let outer = sdf_coverage(bounds, radii, px, py) * mask;
-            let inner = (sdf_coverage(inner_bounds, inner_radii, px, py) * mask).min(outer);
+            let local = local_point(px, py, transform);
+            let gradient = ((local[1] - top) / height).clamp(0.0, 1.0);
+            let fill_color = interpolate_color(
+                kpui_types::Color(quad.bg_color_a).to_rgba8_premul(),
+                kpui_types::Color(quad.bg_color_b).to_rgba8_premul(),
+                gradient,
+            );
+            let outer = transformed_sdf_coverage(bounds, radii, transform, px, py)? * mask;
+            let inner = (transformed_sdf_coverage(inner_bounds, inner_radii, transform, px, py)?
+                * mask)
+                .min(outer);
             let source = compose_border_fill(fill_color, outer_color, inner, outer);
             if source[3] == 0 {
                 continue;
@@ -175,29 +224,6 @@ pub(super) fn pixel_range(
     let x1 = (x + rect_width + 1.0).ceil().clamp(0.0, viewport_width) as usize;
     let y1 = (y + rect_height + 1.0).ceil().clamp(0.0, viewport_height) as usize;
     (x0, y0, x1, y1)
-}
-
-/// Evaluates a one-pixel antialiased rounded-rectangle signed-distance mask.
-pub(super) fn sdf_coverage(bounds: [f32; 4], radii: [f32; 4], x: f32, y: f32) -> f32 {
-    let [left, top, width, height] = bounds;
-    if width <= 0.0 || height <= 0.0 {
-        return 0.0;
-    }
-    let center_x = left + width * 0.5;
-    let center_y = top + height * 0.5;
-    let corner = if y < center_y {
-        if x < center_x { 0 } else { 1 }
-    } else if x < center_x {
-        3
-    } else {
-        2
-    };
-    let radius = radii[corner].clamp(0.0, width.min(height) * 0.5);
-    let qx = (x - center_x).abs() - (width * 0.5 - radius);
-    let qy = (y - center_y).abs() - (height * 0.5 - radius);
-    let outside = qx.max(0.0).hypot(qy.max(0.0));
-    let distance = outside + qx.max(qy).min(0.0) - radius;
-    (0.5 - distance).clamp(0.0, 1.0)
 }
 
 /// Shrinks a quad's inner fill rectangle according to top, right, bottom, and left borders.

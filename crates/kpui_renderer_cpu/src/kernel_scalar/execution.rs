@@ -12,16 +12,18 @@ use super::resources::ScalarReferenceResources;
 use super::typed::{draw_quad_range, draw_stream, resolve_clip};
 use crate::RgbaBuffer;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ClipEntry {
     token: u64,
-    shape: ClipShape,
+    shapes: Vec<ClipShape>,
 }
 
 struct ActiveLayer {
     id: LayerId,
     buffer: RgbaBuffer,
-    applied_clip_tokens: Vec<u64>,
+    clip_depth: usize,
+    clip_tokens: Vec<u64>,
+    composite_clips: Vec<ClipShape>,
 }
 
 struct RenderState {
@@ -43,24 +45,44 @@ impl RenderState {
     }
 
     /// Pushes a clip with a unique token so layer composition can avoid multiplying it twice.
-    fn push_clip(&mut self, shape: ClipShape) -> Result<(), ScalarRenderError> {
+    fn push_clip(&mut self, shapes: Vec<ClipShape>) -> Result<(), ScalarRenderError> {
         let token = self.next_clip_token;
         self.next_clip_token = token.checked_add(1).ok_or(ScalarRenderError::Overflow)?;
-        self.clips.push(ClipEntry { token, shape });
+        self.clips.push(ClipEntry { token, shapes });
         Ok(())
     }
 
-    /// Returns active clip masks and records them as applied to the innermost layer's pixels.
-    fn draw_clip_shapes(&mut self) -> Vec<ClipShape> {
-        let shapes = self.clips.iter().map(|entry| entry.shape).collect();
-        if let Some(layer) = self.active_layers.last_mut() {
-            for entry in &self.clips {
-                if !layer.applied_clip_tokens.contains(&entry.token) {
-                    layer.applied_clip_tokens.push(entry.token);
-                }
-            }
-        }
+    /// Returns hard inherited rectangles and only the clip suffix owned by the active layer.
+    fn draw_clip_shapes(&self) -> Vec<ClipShape> {
+        let Some(layer) = self.active_layers.last() else {
+            return self
+                .clips
+                .iter()
+                .flat_map(|entry| entry.shapes.iter().copied())
+                .collect();
+        };
+        let mut shapes = self.clips[..layer.clip_depth]
+            .iter()
+            .flat_map(|entry| entry.shapes.iter().copied())
+            .map(ClipShape::rectangle_only)
+            .filter(|shape| shape.rect.is_some())
+            .collect::<Vec<_>>();
+        shapes.extend(
+            self.clips[layer.clip_depth..]
+                .iter()
+                .flat_map(|entry| entry.shapes.iter().copied()),
+        );
         shapes
+    }
+
+    /// Verifies that a layer still owns the exact clip stack prefix captured at entry.
+    fn clip_stack_matches(&self, layer: &ActiveLayer) -> bool {
+        self.clips.len() == layer.clip_depth
+            && self
+                .clips
+                .iter()
+                .map(|entry| entry.token)
+                .eq(layer.clip_tokens.iter().copied())
     }
 }
 
@@ -81,6 +103,9 @@ pub(super) fn render(
     }
     if !state.active_layers.is_empty() {
         return Err(ScalarRenderError::UnclosedLayer);
+    }
+    if !state.finished_layers.is_empty() {
+        return Err(ScalarRenderError::MissingFinishedLayer);
     }
     Ok(root)
 }
@@ -156,13 +181,7 @@ fn execute_op(
                 &clips,
             )
         }
-        RenderOp::PushClip(id) => {
-            let shape = resolve_clip(plan, resources, id)?.unwrap_or(ClipShape {
-                rect: None,
-                rounded: None,
-            });
-            state.push_clip(shape)
-        }
+        RenderOp::PushClip(id) => state.push_clip(resolve_clip(plan, resources, id)?),
         RenderOp::PopClip => state
             .clips
             .pop()
@@ -179,7 +198,6 @@ fn execute_op(
     }
 }
 
-/// Opens a transparent full-frame buffer and rejects an already active layer identifier.
 fn begin_layer(
     state: &mut RenderState,
     id: LayerId,
@@ -189,22 +207,34 @@ fn begin_layer(
     if state.active_layers.iter().any(|layer| layer.id == id) {
         return Err(ScalarRenderError::LayerStackMismatch);
     }
+    let parent_depth = state
+        .active_layers
+        .last()
+        .map_or(0, |layer| layer.clip_depth);
+    let clip_depth = state.clips.len();
+    let composite_clips = state.clips[parent_depth..clip_depth]
+        .iter()
+        .flat_map(|entry| entry.shapes.iter().copied())
+        .filter(|shape| shape.is_complex())
+        .collect();
+    let clip_tokens = state.clips.iter().map(|entry| entry.token).collect();
     let buffer = RgbaBuffer::try_new(width, height, Color::TRANSPARENT)?;
     state.active_layers.push(ActiveLayer {
         id,
         buffer,
-        applied_clip_tokens: Vec::new(),
+        clip_depth,
+        clip_tokens,
+        composite_clips,
     });
     Ok(())
 }
 
-/// Closes only the matching innermost active layer and retains it for one later composite.
+/// Closes the matching layer only when its inherited clip stack is still paired.
 fn end_layer(state: &mut RenderState, id: LayerId) -> Result<(), ScalarRenderError> {
-    if state
-        .active_layers
-        .last()
-        .is_none_or(|layer| layer.id != id)
-    {
+    let Some(layer) = state.active_layers.last() else {
+        return Err(ScalarRenderError::LayerStackMismatch);
+    };
+    if layer.id != id || !state.clip_stack_matches(layer) {
         return Err(ScalarRenderError::LayerStackMismatch);
     }
     let layer = state
@@ -230,46 +260,29 @@ fn composite(
         .iter()
         .rposition(|layer| layer.id == id)
         .ok_or(ScalarRenderError::MissingFinishedLayer)?;
-    let layer = state.finished_layers.remove(index);
-    let composite_clips = state
-        .clips
-        .iter()
-        .filter(|entry| !layer.applied_clip_tokens.contains(&entry.token))
-        .copied()
-        .collect::<Vec<_>>();
-    let clip_shapes = composite_clips
-        .iter()
-        .map(|entry| entry.shape)
-        .collect::<Vec<_>>();
-    let mut applied_tokens = layer.applied_clip_tokens;
-    applied_tokens.extend(composite_clips.iter().map(|entry| entry.token));
-    let target = active_target(root, &mut state.active_layers);
-    composite_layer(target, &layer.buffer, opacity, &clip_shapes);
-    if let Some(parent) = state.active_layers.last_mut() {
-        for token in applied_tokens {
-            if !parent.applied_clip_tokens.contains(&token) {
-                parent.applied_clip_tokens.push(token);
-            }
-        }
+    if !state.clip_stack_matches(&state.finished_layers[index]) {
+        return Err(ScalarRenderError::LayerStackMismatch);
     }
-    Ok(())
+    let layer = state.finished_layers.remove(index);
+    let target = active_target(root, &mut state.active_layers);
+    composite_layer(target, &layer.buffer, opacity, &layer.composite_clips)
 }
 
-/// Applies group opacity once, then source-over blends the isolated image under active clips.
+/// Applies group opacity and its captured complex clip prefix once to the finished layer.
 fn composite_layer(
     target: &mut RgbaBuffer,
     layer: &RgbaBuffer,
     opacity: f32,
     clip_stack: &[ClipShape],
-) {
+) -> Result<(), ScalarRenderError> {
     let opacity = coverage_byte(opacity);
     if opacity == 0 {
-        return;
+        return Ok(());
     }
     let stride = target.width() as usize * 4;
     for y in 0..target.height() as usize {
         for x in 0..target.width() as usize {
-            let mask = coverage_byte(clip_coverage(x as u32, y as u32, clip_stack, None));
+            let mask = coverage_byte(clip_coverage(x as u32, y as u32, clip_stack, &[])?);
             let factor = round_div_255(u32::from(opacity) * u32::from(mask));
             if factor == 0 {
                 continue;
@@ -284,6 +297,7 @@ fn composite_layer(
             blend_at(target, index, scale_premultiplied(source, factor));
         }
     }
+    Ok(())
 }
 
 /// Selects the innermost active offscreen buffer or the root framebuffer.
