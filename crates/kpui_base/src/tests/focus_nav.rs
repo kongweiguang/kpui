@@ -1,11 +1,18 @@
 // @author kongweiguang
 
-use kpui_types::{LocalNodeKey, NodeId, NodeKey, ScopeId};
+use kpui_types::{LocalNodeKey, NodeId, NodeKey, ScopeId, WindowId};
 
 use crate::{
     FocusDirection, FocusGroup, FocusGroupKind, FocusNavigator, FocusPath, FocusPolicy,
     FocusTarget, FocusTrap,
 };
+
+use crate::overlay::OverlayStack;
+
+/// Creates a stable owning window for single-window focus fixtures.
+fn window() -> WindowId {
+    WindowId::from_raw((1_u64 << 32) | 1)
+}
 
 /// Creates a stable test path from dual-namespace key steps.
 fn path(scope: ScopeId, steps: &[LocalNodeKey]) -> FocusPath {
@@ -14,7 +21,13 @@ fn path(scope: ScopeId, steps: &[LocalNodeKey]) -> FocusPath {
 
 /// Builds a generational node target at one canonical path.
 fn target(raw: u64, canonical_path: FocusPath) -> FocusTarget {
+    target_in_window(window(), raw, canonical_path)
+}
+
+/// Builds a node target for an explicitly selected native window.
+fn target_in_window(window: WindowId, raw: u64, canonical_path: FocusPath) -> FocusTarget {
     FocusTarget {
+        window,
         live_node: NodeId::from_raw(raw),
         canonical_path,
     }
@@ -103,7 +116,10 @@ fn focus_restore_falls_back_to_nearest_registered_ancestor() {
     navigator.register(ancestor.clone(), FocusPolicy::TabStop, None);
     navigator.register(removed.clone(), FocusPolicy::ProgrammaticOnly, None);
     assert!(navigator.unregister(removed.live_node));
-    assert_eq!(navigator.restore(&removed), Some(ancestor));
+    assert_eq!(
+        navigator.restore(&removed, window(), &OverlayStack::new()),
+        Some(ancestor)
+    );
 }
 
 /// Replacing one live handle's canonical path removes its stale reverse index.
@@ -121,9 +137,55 @@ fn remapping_live_focus_node_drops_old_path_lookup() {
     let mut navigator = FocusNavigator::new();
     navigator.register(old.clone(), FocusPolicy::TabStop, None);
     navigator.register(moved.clone(), FocusPolicy::TabStop, None);
-    assert_eq!(navigator.restore(&old), Some(moved));
+    assert_eq!(
+        navigator.restore(&old, window(), &OverlayStack::new()),
+        Some(moved)
+    );
     assert!(navigator.unregister(old.live_node));
-    assert!(navigator.restore(&old).is_none());
+    assert!(
+        navigator
+            .restore(&old, window(), &OverlayStack::new())
+            .is_none()
+    );
+}
+
+/// Rejects hidden and foreign-window targets, then redirects modal-occluded focus into the trap.
+#[test]
+fn focus_restore_checks_visibility_window_and_modal_occlusion() {
+    let scope = ScopeId::from_raw((1_u64 << 32) | 12);
+    let owner = window();
+    let other = WindowId::from_raw((2_u64 << 32) | 1);
+    let panel = LocalNodeKey::semantic(NodeKey::from_str("panel"));
+    let child_key = LocalNodeKey::semantic(NodeKey::from_str("child"));
+    let modal_key = LocalNodeKey::semantic(NodeKey::from_str("modal"));
+    let button_key = LocalNodeKey::semantic(NodeKey::from_str("modal-button"));
+    let ancestor = target(0x1_0000_0001, path(scope, &[panel]));
+    let remembered = target(0x1_0000_0002, path(scope, &[panel, child_key]));
+    let modal_target = target(0x1_0000_0003, path(scope, &[modal_key, button_key]));
+    let mut navigator = FocusNavigator::new();
+    navigator.register(ancestor.clone(), FocusPolicy::TabStop, None);
+    navigator.register(remembered.clone(), FocusPolicy::TabStop, None);
+    navigator.register(modal_target.clone(), FocusPolicy::TabStop, None);
+
+    assert!(navigator.set_visible(remembered.live_node, false));
+    assert_eq!(
+        navigator.restore(&remembered, owner, &OverlayStack::new()),
+        Some(ancestor)
+    );
+    assert!(
+        navigator
+            .restore(&remembered, other, &OverlayStack::new())
+            .is_none()
+    );
+
+    assert!(navigator.set_visible(remembered.live_node, true));
+    let trap = FocusTrap::new(path(scope, &[modal_key]));
+    let mut overlays = OverlayStack::new();
+    overlays.push_modal(trap, None);
+    assert_eq!(
+        navigator.restore(&remembered, owner, &overlays),
+        Some(modal_target)
+    );
 }
 
 /// Keeps equal numeric key and row steps distinct during remount restoration.

@@ -1,11 +1,16 @@
 // @author kongweiguang
 
-use kpui_types::{LocalNodeKey, NodeId, NodeKey, ScopeId};
+use kpui_types::{LocalNodeKey, NodeId, NodeKey, ScopeId, WindowId};
 
 use crate::{
     ContextMenuBase, DialogBase, EscapeOutcome, FocusPath, FocusTarget, FocusTrap, OverlayKind,
     OverlayStack,
 };
+
+/// Creates a stable owning window for overlay fixtures.
+fn window() -> WindowId {
+    WindowId::from_raw((1_u64 << 32) | 1)
+}
 
 /// Creates a one-step canonical test path.
 fn path(scope: ScopeId, name: &str) -> FocusPath {
@@ -18,6 +23,7 @@ fn path(scope: ScopeId, name: &str) -> FocusPath {
 /// Returns one stable focus target for an overlay return path.
 fn target(raw: u64, canonical_path: FocusPath) -> FocusTarget {
     FocusTarget {
+        window: window(),
         live_node: NodeId::from_raw(raw),
         canonical_path,
     }
@@ -72,7 +78,10 @@ fn ime_composing_blocks_modal_esc_and_local_node_key_focus_restore() {
     else {
         panic!("Escape should dismiss the modal and return its saved target");
     };
-    assert_eq!(navigator.restore(&saved), Some(remounted));
+    assert_eq!(
+        navigator.restore(&saved, window(), &overlays),
+        Some(remounted)
+    );
 }
 
 /// Skips passive tooltip entries while popping menu then modal overlays.

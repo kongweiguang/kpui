@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use kpui_types::{LocalNodeKey, NodeId, ScopeId};
+use kpui_types::{LocalNodeKey, NodeId, ScopeId, WindowId};
+
+use crate::overlay::OverlayStack;
 
 /// Persistent path to a focusable logical node within one mounted scope.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -49,10 +51,24 @@ impl FocusPath {
 /// Live handle paired with its remount-stable logical identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusTarget {
+    /// Native window generation that owns the focus target.
+    pub window: WindowId,
     /// Current generational node handle.
     pub live_node: NodeId,
     /// Stable scope and dual-namespace key path.
     pub canonical_path: FocusPath,
+}
+
+impl FocusTarget {
+    /// Creates a target with explicit owning window and persistent node path.
+    #[must_use]
+    pub const fn new(window: WindowId, live_node: NodeId, canonical_path: FocusPath) -> Self {
+        Self {
+            window,
+            live_node,
+            canonical_path,
+        }
+    }
 }
 
 /// Keyboard participation policy for one registered focus target.
@@ -125,6 +141,7 @@ struct FocusRecord {
     group: Option<FocusGroup>,
     order: u64,
     enabled: bool,
+    visible: bool,
 }
 
 /// Focus registry with O(1) live-handle and canonical-path lookups.
@@ -177,6 +194,7 @@ impl FocusNavigator {
                 group,
                 order,
                 enabled: true,
+                visible: true,
             },
         );
     }
@@ -207,10 +225,33 @@ impl FocusNavigator {
         true
     }
 
+    /// Updates target visibility, clearing current focus when it becomes hidden.
+    pub fn set_visible(&mut self, node: NodeId, visible: bool) -> bool {
+        let Some(record) = self.records.get_mut(&node) else {
+            return false;
+        };
+        record.visible = visible;
+        if !visible && self.current == Some(node) {
+            self.current = None;
+        }
+        true
+    }
+
+    /// Returns the registered target and its owning window for interaction routing.
+    #[must_use]
+    pub fn target(&self, node: NodeId) -> Option<&FocusTarget> {
+        self.records.get(&node).map(|record| &record.target)
+    }
+
+    /// Clears keyboard focus without removing registered targets.
+    pub fn clear_focus(&mut self) {
+        self.current = None;
+    }
+
     /// Focuses a registered target that is currently enabled.
     pub fn focus(&mut self, node: NodeId) -> Option<FocusTarget> {
         let record = self.records.get(&node)?;
-        if !record.enabled {
+        if !record.enabled || !record.visible {
             return None;
         }
         self.current = Some(node);
@@ -223,7 +264,7 @@ impl FocusNavigator {
         let node = self.current?;
         self.records
             .get(&node)
-            .filter(|record| record.enabled)
+            .filter(|record| record.enabled && record.visible)
             .map(|record| &record.target)
     }
 
@@ -239,6 +280,7 @@ impl FocusNavigator {
             .values()
             .filter(|record| {
                 record.enabled
+                    && record.visible
                     && match record.policy {
                         FocusPolicy::TabStop => true,
                         FocusPolicy::ProgrammaticOnly => false,
@@ -267,6 +309,7 @@ impl FocusNavigator {
             .values()
             .filter(|record| {
                 record.enabled
+                    && record.visible
                     && record.policy == FocusPolicy::Roving
                     && record.group.as_ref() == Some(group)
             })
@@ -287,16 +330,34 @@ impl FocusNavigator {
         true
     }
 
-    /// Resolves and focuses the most precise still-live return target.
-    pub fn restore_return_target(&mut self) -> Option<FocusTarget> {
+    /// Resolves and focuses the most precise still-live return target in its owning window.
+    pub fn restore_return_target(
+        &mut self,
+        window: WindowId,
+        overlays: &OverlayStack,
+    ) -> Option<FocusTarget> {
         let target = self.return_stack.pop()?;
-        self.restore(&target)
+        self.restore(&target, window, overlays)
     }
 
-    /// Restores by live handle, exact persistent path, then nearest registered ancestor.
-    pub fn restore(&mut self, saved: &FocusTarget) -> Option<FocusTarget> {
+    /// Restores a visible target in `window` that is not occluded by the active modal trap.
+    ///
+    /// If the remembered node is unavailable, its nearest eligible canonical ancestor wins.
+    /// When a modal trap blocks the entire return path, focus falls back inside that trap.
+    pub fn restore(
+        &mut self,
+        saved: &FocusTarget,
+        window: WindowId,
+        overlays: &OverlayStack,
+    ) -> Option<FocusTarget> {
+        if saved.window != window {
+            return None;
+        }
         if let Some(record) = self.records.get(&saved.live_node)
+            && record.target.window == window
             && record.enabled
+            && record.visible
+            && overlays.allows_hit_test(&record.target.canonical_path)
         {
             self.current = Some(saved.live_node);
             return Some(record.target.clone());
@@ -304,7 +365,12 @@ impl FocusNavigator {
         let mut path = saved.canonical_path.clone();
         loop {
             if let Some(node) = self.by_path.get(&path).copied()
-                && self.records.get(&node).is_some_and(|record| record.enabled)
+                && self.records.get(&node).is_some_and(|record| {
+                    record.target.window == window
+                        && record.enabled
+                        && record.visible
+                        && overlays.allows_hit_test(&record.target.canonical_path)
+                })
             {
                 self.current = Some(node);
                 return self.records.get(&node).map(|record| record.target.clone());
@@ -314,8 +380,33 @@ impl FocusNavigator {
             };
             path = parent;
         }
+        if overlays.focus_trap().is_some() {
+            return self.restore_first_visible_in_trap(window, overlays);
+        }
         self.current = None;
         None
+    }
+
+    /// Chooses the first stable registered focus target allowed by the active modal trap.
+    fn restore_first_visible_in_trap(
+        &mut self,
+        window: WindowId,
+        overlays: &OverlayStack,
+    ) -> Option<FocusTarget> {
+        let mut candidates: Vec<_> = self
+            .records
+            .values()
+            .filter(|record| {
+                record.target.window == window
+                    && record.enabled
+                    && record.visible
+                    && overlays.allows_hit_test(&record.target.canonical_path)
+            })
+            .collect();
+        candidates.sort_by_key(|record| (record.order, record.target.live_node.raw()));
+        let target = candidates.first()?.target.clone();
+        self.current = Some(target.live_node);
+        Some(target)
     }
 
     /// Selects one Tab entry for each roving group, preferring its currently focused member.
@@ -323,6 +414,7 @@ impl FocusNavigator {
         let mut active = HashMap::new();
         if let Some(record) = self.current.and_then(|node| self.records.get(&node))
             && record.enabled
+            && record.visible
             && record.policy == FocusPolicy::Roving
             && let Some(group) = &record.group
         {
@@ -332,7 +424,10 @@ impl FocusNavigator {
             .records
             .values()
             .filter(|record| {
-                record.enabled && record.policy == FocusPolicy::Roving && record.group.is_some()
+                record.enabled
+                    && record.visible
+                    && record.policy == FocusPolicy::Roving
+                    && record.group.is_some()
             })
             .collect();
         ordered.sort_by_key(|record| (record.order, record.target.live_node.raw()));

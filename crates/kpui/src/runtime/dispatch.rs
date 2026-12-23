@@ -2,9 +2,18 @@
 
 //! Typed reducer dispatch, action activation, and event-loop phase orchestration.
 
+mod interaction;
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod tests;
+
+use std::time::Instant;
+
+use interaction::InteractionRuntime;
 use kpui_kernel::{PendingTransaction, Phase, TransactionOutcome, TxBatch};
-use kpui_platform::{PlatformEvent, PointerButton};
-use kpui_types::{Point, Px, ScopeId};
+use kpui_platform::PlatformEvent;
+use kpui_types::ScopeId;
 
 use super::{AppRuntime, RuntimeError};
 use crate::{Application, host::RuntimeHost};
@@ -186,14 +195,17 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         result
     }
 
-    /// Runs a native event loop until the host reports destruction of its top-level window.
     pub fn run_until_close(&mut self) -> Result<(), RuntimeError> {
         self.host.present(&self.frame_plan)?;
+        let started_at = Instant::now();
+        let mut interactions = InteractionRuntime::default();
         loop {
             let event = self
                 .host
                 .next_event()?
                 .ok_or(RuntimeError::NoPlatformHost)?;
+            let now_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            interactions.tick_keymaps(now_ms);
             match event {
                 PlatformEvent::WindowDestroyed { .. } => return Ok(()),
                 PlatformEvent::CloseRequested { window } => {
@@ -205,38 +217,76 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
                         .close_window(window)
                         .map_err(crate::host::HostError::Platform)?;
                 }
-                PlatformEvent::PointerButton {
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    position,
-                    ..
-                } => self.activate_at(position)?,
-                _ => {}
+                other => interactions.handle_event(self, other, now_ms)?,
             }
         }
     }
 
-    /// Dispatches the topmost interactive node selected by the production block hit index.
-    fn activate_at(&mut self, position: Point<Px>) -> Result<(), RuntimeError> {
-        let Some(node) = self
-            .frame_pipeline
-            .hit_test(position, self.host.scale_factor())
-        else {
-            return Ok(());
-        };
+    /// Validates and activates one committed action slot after captured pointer release.
+    fn activate_node(&mut self, node: kpui_types::NodeId) -> Result<(), RuntimeError> {
         let Some(view) = self.kernel.node(node) else {
             return Ok(());
         };
         let scope = view.scope();
         let slot_index = usize::from(view.slot_index());
-        let has_action = self
-            .kernel
-            .committed_scope_slots(scope)
-            .and_then(|slots| slots.get(slot_index))
-            .is_some_and(|slot| slot.binding != kpui_kernel::Slot::NONE_INDEX);
-        if has_action {
+        if self.has_action_binding(node) {
             self.activate(scope, slot_index)?;
         }
+        Ok(())
+    }
+
+    /// Checks that a live node still owns a committed action binding.
+    fn has_action_binding(&self, node: kpui_types::NodeId) -> bool {
+        let Some(view) = self.kernel.node(node) else {
+            return false;
+        };
+        self.kernel
+            .committed_scope_slots(view.scope())
+            .and_then(|slots| slots.get(usize::from(view.slot_index())))
+            .is_some_and(|slot| slot.binding != kpui_kernel::Slot::NONE_INDEX)
+    }
+
+    /// Reprojects one window's transient interaction states without reducing application data.
+    fn rebuild_interaction_frame(
+        &mut self,
+        interaction: super::InteractionProjection,
+    ) -> Result<(), RuntimeError> {
+        let signals = self.signals.snapshot();
+        let revision = self.frame_plan.revision().next();
+        let input = super::CommittedFrameInput::new(
+            &self.kernel,
+            &self.scopes,
+            &self.styles,
+            &self.palette,
+            self.host.viewport(),
+            self.host.scale_factor(),
+        )
+        .with_text_backend(self.host.text_backend())
+        .with_signals(&signals)
+        .with_interaction(interaction)
+        .with_tile_columns(self.scope_grid_columns)
+        .with_frame_revision(revision);
+        let frame_plan = self.frame_pipeline.project_frame_plan(&input)?;
+        self.bindings.rebind(
+            &self.kernel,
+            self.frame_pipeline.presentation_targets(),
+            self.frame_pipeline.primitive_spans(),
+            &self.frame_pipeline,
+            &frame_plan,
+            frame_plan.revision().get(),
+        )?;
+        self.frame_plan = frame_plan;
+        self.metrics = crate::runtime::FrameMetrics {
+            scopes: self.scopes.len(),
+            slots: self.kernel.live_slot_count(),
+            quads: self.frame_plan.quads().len(),
+            presentation_updates: 0,
+            last_dirty_flags: kpui_types::DirtyFlags::MEASURE
+                | kpui_types::DirtyFlags::PLACE
+                | kpui_types::DirtyFlags::PAINT
+                | kpui_types::DirtyFlags::DAMAGE,
+            frame_index: self.frame_index,
+        };
         Ok(())
     }
 

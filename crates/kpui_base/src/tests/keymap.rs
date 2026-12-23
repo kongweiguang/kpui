@@ -1,9 +1,16 @@
 // @author kongweiguang
 
+use kpui_kernel::{ReduceError, Registry, Tx, ValueState};
+
 use crate::{
-    ChordKeymap, ChordMatchResult, KeyBinding, KeyChord, KeyContextFlags, KeyContextPredicate,
-    KeyStroke,
+    CHORD_TIMEOUT_MS, ChordKeymap, ChordMatchResult, KeyBinding, KeyBindingSource, KeyChord,
+    KeyContextFlags, KeyContextPredicate, KeyStroke, RouteDisposition,
 };
+
+/// Accepts a routed test payload without changing application state.
+fn reduce_payload(_: &mut ValueState<()>, _: u64, _: &mut Tx) -> Result<(), ReduceError> {
+    Ok(())
+}
 
 /// Creates a non-empty chord for routing fixtures.
 fn chord(strokes: &[KeyStroke]) -> KeyChord {
@@ -73,6 +80,98 @@ fn chord_matching_context_priority_and_ime_blocking() {
     assert_eq!(
         keymap.process_stroke(KeyStroke::new(KeyStroke::ESCAPE_KEY, 0), composing, 5),
         ChordMatchResult::CancelIme
+    );
+}
+
+/// Gives IME composition a terminal consumed disposition and tests default virtual-time expiry.
+#[test]
+fn route_disposition_consumes_ime_and_expires_at_1500_ms() {
+    let first = KeyStroke::new(75, 2);
+    let second = KeyStroke::new(83, 2);
+    let mut keymap = ChordKeymap::default();
+    keymap.bind(KeyBinding::new(
+        chord(&[first, second]),
+        KeyContextPredicate::when_not_composing(KeyContextFlags::GLOBAL),
+        0,
+        19,
+    ));
+    let composing = KeyContextFlags::TEXT_INPUT_FOCUSED.union(KeyContextFlags::IME_COMPOSING);
+    assert_eq!(
+        keymap.route_stroke(first, composing, 100),
+        RouteDisposition::Consumed
+    );
+    assert_eq!(keymap.pending_len(), 0);
+
+    assert_eq!(CHORD_TIMEOUT_MS, 1500);
+    assert_eq!(
+        keymap.process_stroke(first, KeyContextFlags::GLOBAL, 300),
+        ChordMatchResult::Pending {
+            consumed: 1,
+            deadline_ms: 1800,
+        }
+    );
+    assert_eq!(keymap.tick_route(1799), RouteDisposition::Pending);
+    assert_eq!(keymap.tick_route(1800), RouteDisposition::Continue);
+    assert_eq!(keymap.pending_len(), 0);
+}
+
+/// Orders matching predicates by specificity and then User, App, Framework source class.
+#[test]
+fn binding_specificity_precedes_source_and_user_beats_app_and_framework() {
+    let stroke = KeyStroke::new(83, 2);
+    let broad = KeyContextPredicate::when_not_composing(KeyContextFlags::TEXT_INPUT_FOCUSED);
+    let specific = KeyContextPredicate::new(
+        KeyContextFlags::TEXT_INPUT_FOCUSED.union(KeyContextFlags::LIST_FOCUSED),
+        KeyContextFlags::READ_ONLY,
+    );
+    let active = KeyContextFlags::TEXT_INPUT_FOCUSED.union(KeyContextFlags::LIST_FOCUSED);
+    let mut keymap = ChordKeymap::new(CHORD_TIMEOUT_MS);
+    keymap.bind(
+        KeyBinding::new(chord(&[stroke]), broad, 1000, 1).with_source(KeyBindingSource::User),
+    );
+    keymap.bind(KeyBinding::new(chord(&[stroke]), specific, -1000, 2));
+    assert_eq!(
+        keymap.process_stroke(stroke, active, 0),
+        ChordMatchResult::Matched { action: 2 }
+    );
+
+    let global = KeyContextPredicate::when_not_composing(KeyContextFlags::GLOBAL);
+    let mut keymap = ChordKeymap::new(CHORD_TIMEOUT_MS);
+    keymap.bind(
+        KeyBinding::new(chord(&[stroke]), global, 1000, 3).with_source(KeyBindingSource::Framework),
+    );
+    keymap.bind(KeyBinding::new(chord(&[stroke]), global, 0, 4));
+    keymap.bind(
+        KeyBinding::new(chord(&[stroke]), global, -1000, 5).with_source(KeyBindingSource::User),
+    );
+    assert_eq!(
+        keymap.process_stroke(stroke, KeyContextFlags::GLOBAL, 0),
+        ChordMatchResult::Matched { action: 5 }
+    );
+}
+
+/// Returns an owner-checked action token when a registered chord matches.
+#[test]
+fn routed_chord_returns_bound_action_disposition() {
+    let mut registry = Registry::new();
+    let domain = registry.domain(ValueState(()), reduce_payload).unwrap();
+    let route = registry
+        .route(domain.mailbox(), |payload: u64| payload)
+        .unwrap();
+    let action = route.bind(42);
+    let stroke = KeyStroke::new(83, 2);
+    let mut keymap = ChordKeymap::default();
+    keymap.bind(KeyBinding::routed(
+        chord(&[stroke]),
+        KeyContextPredicate::when_not_composing(KeyContextFlags::GLOBAL),
+        0,
+        KeyBindingSource::App,
+        action,
+    ));
+
+    assert_eq!(
+        keymap.route_stroke(stroke, KeyContextFlags::GLOBAL, 0),
+        RouteDisposition::Dispatch(action)
     );
 }
 
