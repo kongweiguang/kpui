@@ -71,8 +71,8 @@ QuadVertex vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceI
     QuadInstance instance = Instances[instance_id];
     uint transform_index = instance.xform_and_clip & 0xffff;
     TransformRecord xform_data = VertexTransforms[transform_index];
-    float2 local = lerp(instance.bounds.xy, instance.bounds.zw, corners[vertex_id]);
-    float2 pixel = world_from_local(local, xform_data);
+    float2 local = instance.bounds.xy + instance.bounds.zw * corners[vertex_id];
+    float2 pixel = world_from_local(local, xform_data) + (corners[vertex_id] * 2.0 - 1.0);
     QuadVertex output;
     output.position = float4(2.0 * pixel.x / viewport_size.x - 1.0,
                              1.0 - 2.0 * pixel.y / viewport_size.y, 0.0, 1.0);
@@ -151,7 +151,7 @@ float4 ps_main(QuadVertex input) : SV_Target0 {
                             border_words.y & 65535, border_words.y >> 16) * 0.25;
     TransformRecord xform_data = PixelTransforms[input.transform_index];
     float2 local = local_from_world(input.position.xy, xform_data);
-    float2 size = input.bounds.zw - input.bounds.xy;
+    float2 size = input.bounds.zw;
     float4 outer_bounds = float4(input.bounds.xy, size);
     float4 inner_bounds = float4(
         input.bounds.xy + float2(borders.w, borders.x),

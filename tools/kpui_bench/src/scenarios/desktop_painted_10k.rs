@@ -22,6 +22,9 @@ use std::time::Instant;
 const LAYOUT_ONLY_SLOTS: usize = 6_500;
 const PAINTED_RECT_SLOTS: usize = 2_500;
 const TEXT_ENTRIES: usize = 1_000;
+const PAINTED_GRID_COLUMNS: usize = 50;
+const PAINTED_GRID_ROWS: usize = PAINTED_RECT_SLOTS / PAINTED_GRID_COLUMNS;
+const LAYOUT_ONLY_EXTRA_SLOTS: usize = LAYOUT_ONLY_SLOTS - 1 - PAINTED_GRID_ROWS;
 const TOTAL_SLOTS: usize = LAYOUT_ONLY_SLOTS + PAINTED_RECT_SLOTS + TEXT_ENTRIES;
 const ROOT_KEY: NodeKey = NodeKey::from_str("desktop_painted_10k/root");
 const TEXT_LABEL: &str = "Project document — modified";
@@ -29,6 +32,8 @@ const TEXT_LABEL: &str = "Project document — modified";
 #[derive(Clone, Copy, Debug)]
 struct DesktopRoutes {
     signal: SignalId,
+    root_style: StyleId,
+    row_style: StyleId,
     rect_style: StyleId,
     text_style: StyleId,
 }
@@ -52,6 +57,12 @@ impl Application for DesktopApp {
         setup: &mut AppSetup<'_, Self::State, Self::Message>,
     ) -> Result<Self::Routes, kpui::kernel::RegisterError> {
         let signal = setup.signal(0.0)?;
+        let root_style = setup
+            .intern_style(root_style())
+            .map_err(|_| kpui::kernel::RegisterError::RegistryFull)?;
+        let row_style = setup
+            .intern_style(row_style())
+            .map_err(|_| kpui::kernel::RegisterError::RegistryFull)?;
         let rect_style = setup
             .intern_style(rect_style())
             .map_err(|_| kpui::kernel::RegisterError::RegistryFull)?;
@@ -60,6 +71,8 @@ impl Application for DesktopApp {
             .map_err(|_| kpui::kernel::RegisterError::RegistryFull)?;
         Ok(DesktopRoutes {
             signal,
+            root_style,
+            row_style,
             rect_style,
             text_style,
         })
@@ -73,13 +86,18 @@ impl Application for DesktopApp {
         _scope: ScopeId,
         writer: &mut SlotWriter,
     ) {
-        writer.begin_container(ROOT_KEY, StyleId::DEFAULT);
-        for index in 1..LAYOUT_ONLY_SLOTS {
-            writer.begin_container(ROOT_KEY.child(index as u64), StyleId::DEFAULT);
+        writer.begin_container(ROOT_KEY, routes.root_style);
+        for row in 0..PAINTED_GRID_ROWS {
+            writer.begin_container(ROOT_KEY.child(300_000 + row as u64), routes.row_style);
+            for column in 0..PAINTED_GRID_COLUMNS {
+                let index = row * PAINTED_GRID_COLUMNS + column;
+                writer.begin_container(ROOT_KEY.child(100_000 + index as u64), routes.rect_style);
+                writer.end();
+            }
             writer.end();
         }
-        for index in 0..PAINTED_RECT_SLOTS {
-            writer.begin_container(ROOT_KEY.child(100_000 + index as u64), routes.rect_style);
+        for index in 0..LAYOUT_ONLY_EXTRA_SLOTS {
+            writer.begin_container(ROOT_KEY.child(400_000 + index as u64), StyleId::DEFAULT);
             writer.end();
         }
         for index in 0..TEXT_ENTRIES {
@@ -90,12 +108,7 @@ impl Application for DesktopApp {
             );
         }
         writer.end();
-        writer.bind_prop(PropBinding::new(
-            routes.signal,
-            LAYOUT_ONLY_SLOTS as u32,
-            PROP_COLOR,
-            0,
-        ));
+        writer.bind_prop(PropBinding::new(routes.signal, 2, PROP_COLOR, 0));
     }
 
     /// Returns the state reducer used by the typed runtime contract.
@@ -351,7 +364,7 @@ fn verify_fixture(
     let routes = runtime.routes();
     let layout_count = slots
         .iter()
-        .filter(|slot| slot.kind == SlotKind::Container as u16 && slot.style == StyleId::DEFAULT)
+        .filter(|slot| slot.kind == SlotKind::Container as u16 && slot.style != routes.rect_style)
         .count();
     let rect_count = slots
         .iter()
@@ -370,10 +383,14 @@ fn verify_fixture(
         )));
     }
     let quads = runtime.frame_plan().quads();
-    if painted_quad_count(quads) < PAINTED_RECT_SLOTS.saturating_sub(1) {
-        return Err(internal_error(
-            "painted rectangle geometry is missing from the frame plan",
-        ));
+    let painted_quads = painted_quad_count(quads);
+    if painted_quads < PAINTED_RECT_SLOTS.saturating_sub(1) {
+        return Err(internal_error(format!(
+            "painted rectangle geometry is missing: expected at least {}, found {painted_quads} of {} in {} total quads",
+            PAINTED_RECT_SLOTS.saturating_sub(1),
+            PAINTED_RECT_SLOTS,
+            quads.len(),
+        )));
     }
     if !paragraphs.is_empty()
         && paragraphs.iter().any(|paragraph| {
@@ -415,6 +432,26 @@ fn animation_value(frame: usize) -> f32 {
 /// Returns the shared premultiplied color used to identify painted rectangles.
 fn painted_color() -> Color {
     Color::from_rgba8_premul(35, 118, 205, 255)
+}
+
+/// Creates a fixed viewport-sized column that keeps every painted row inside the fixture.
+fn root_style() -> StyleEntry {
+    StyleEntry::new().with_layout(
+        LayoutStyle::new()
+            .with_display(DisplayMode::FlexCol)
+            .with_width(Sizing::Fixed(Px(1_440.0)))
+            .with_height(Sizing::Fixed(Px(900.0))),
+    )
+}
+
+/// Creates one fixed-height horizontal row for the painted rectangle grid.
+fn row_style() -> StyleEntry {
+    StyleEntry::new().with_layout(
+        LayoutStyle::new()
+            .with_display(DisplayMode::FlexRow)
+            .with_width(Sizing::Fixed(Px(1_440.0)))
+            .with_height(Sizing::Fixed(Px(18.0))),
+    )
 }
 
 /// Creates fixed-size rectangle layout and a single retained paint color.

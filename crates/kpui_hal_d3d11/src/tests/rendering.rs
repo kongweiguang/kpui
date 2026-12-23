@@ -78,7 +78,7 @@ fn warp_offscreen_reads_solid_rounded_border_gradient_and_corner_coverage() {
         corner[3] > 0 && corner[3] < 255,
         "rounded edge should have one-pixel AA: {corner:?}"
     );
-    assert_eq!(pixel(&pixels, 32, 9, 3), [0, 0, 0, 0]);
+    assert_eq!(pixel(&pixels, 32, 1, 3), [0, 0, 0, 0]);
 }
 
 /// Confirms isolated group opacity is applied once over an opaque black parent target.
@@ -129,7 +129,7 @@ fn warp_partial_damage_copy_matches_full_frame_readback() {
         24,
         clear,
         vec![QuadInstance::solid_rect(
-            [4.0, 4.0, 10.0, 10.0],
+            [4.0, 4.0, 6.0, 6.0],
             opaque(255, 0, 0),
         )],
     );
@@ -144,7 +144,7 @@ fn warp_partial_damage_copy_matches_full_frame_readback() {
         24,
         clear,
         vec![QuadInstance::solid_rect(
-            [12.0, 4.0, 18.0, 10.0],
+            [12.0, 4.0, 6.0, 6.0],
             opaque(255, 0, 0),
         )],
     );

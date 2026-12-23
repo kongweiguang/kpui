@@ -25,7 +25,6 @@ fn translated_plan(plan: &FramePlan, dy: f32) -> FramePlan {
     let mut translated = plan.clone();
     for quad in translated.quads_mut() {
         quad.bounds[1] += dy;
-        quad.bounds[3] += dy;
     }
     translated
 }

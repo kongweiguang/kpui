@@ -12,6 +12,7 @@ use std::mem::{align_of, size_of};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadInstance {
+    /// Physical-pixel origin followed by width and height.
     pub bounds: [f32; 4],
     pub corner_radii_q2: [u16; 4],
     pub border_widths_q2: [u16; 4],
