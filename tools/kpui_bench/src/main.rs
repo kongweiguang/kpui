@@ -20,7 +20,7 @@ mod scenarios;
 use alloc_probe::CountingAlloc;
 use markdown_gate::{MarkdownReport, verify_markdown_docs};
 use pe_binary::{BinaryReport, inspect_binary_file};
-use policy::{PolicyReport, check_workspace_policy};
+use policy::{PolicyReport, WorkspaceProfile, check_workspace_policy};
 use report::GateError;
 use scenarios::{ScenarioReport, run_named_scenario, run_self_test};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,8 @@ struct CliArgs {
     scenario: Option<String>,
     workspace_dir: Option<PathBuf>,
     verify_markdown: Option<PathBuf>,
+    profile: WorkspaceProfile,
+    require_dist: bool,
     binary_path: Option<PathBuf>,
     max_bytes: u64,
     json: bool,
@@ -48,19 +50,28 @@ struct CliArgs {
 
 /// Parses all supported flags and rejects unknown or incomplete arguments before dispatch.
 fn parse_cli_args() -> Result<CliArgs, String> {
+    parse_args(std::env::args().skip(1))
+}
+
+/// Parses one supplied argument sequence so command-line validation can be exercised directly.
+fn parse_args(args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
     let mut out = CliArgs {
         max_bytes: MAX_DESKTOP_GPU_BINARY_BYTES,
         ..CliArgs::default()
     };
-    let mut iter = std::env::args().skip(1);
+    let mut iter = args;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--self-test" => out.self_test = true,
             "--check-policy" => out.check_policy = true,
             "--gate" => out.gate = true,
             "--json" => out.json = true,
+            "--require-dist" => out.require_dist = true,
             "--help" | "-h" => out.help = true,
             "--scenario" => out.scenario = Some(next_arg(&mut iter, "--scenario")?),
+            "--profile" => {
+                out.profile = WorkspaceProfile::parse(&next_arg(&mut iter, "--profile")?)?;
+            }
             "--workspace" => {
                 out.workspace_dir = Some(PathBuf::from(next_arg(&mut iter, "--workspace")?));
             }
@@ -84,6 +95,9 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         if out.scenario.is_none() {
             out.scenario = Some("contract_baseline".to_owned());
         }
+    }
+    if out.require_dist && out.verify_markdown.is_none() {
+        return Err("--require-dist requires --verify-markdown <docs-dir>".to_owned());
     }
     let has_selection = out.self_test
         || out.check_policy
@@ -127,7 +141,7 @@ fn main() -> ExitCode {
     };
     if args.help {
         println!(
-            "Usage: kpui_bench [--gate] [--self-test] [--check-policy] [--scenario <name>] [--workspace <dir>] [--verify-markdown <dir>] [--binary <exe>] [--max-bytes <n>] [--json]"
+            "Usage: kpui_bench [--gate] [--self-test] [--check-policy [--profile <kpui|kode>]] [--scenario <name>] [--workspace <dir>] [--verify-markdown <dir> [--require-dist]] [--binary <exe>] [--max-bytes <n>] [--json]"
         );
         return ExitCode::SUCCESS;
     }
@@ -165,7 +179,7 @@ fn execute(args: CliArgs) -> ExitCode {
             .workspace_dir
             .as_deref()
             .map_or_else(default_workspace_root, Path::to_path_buf);
-        match check_workspace_policy(&root) {
+        match check_workspace_policy(&root, args.profile) {
             Ok(value) => policy_report = Some(value),
             Err(violations) => errors.extend(violations.into_iter().map(|message| GateError {
                 code: "policy_violation".to_owned(),
@@ -174,7 +188,7 @@ fn execute(args: CliArgs) -> ExitCode {
         }
     }
     if let Some(path) = args.verify_markdown.as_deref() {
-        match verify_markdown_docs(path) {
+        match verify_markdown_docs(path, args.require_dist) {
             Ok(value) => markdown_report = Some(value),
             Err(violations) => errors.extend(violations.into_iter().map(|message| GateError {
                 code: "markdown_violation".to_owned(),
@@ -233,6 +247,22 @@ fn emit_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rejects unknown profile values before any selected check is dispatched.
+    #[test]
+    fn unknown_profile_value_fails_closed() {
+        let args = ["--check-policy", "--profile", "foo"]
+            .into_iter()
+            .map(str::to_owned);
+        assert!(parse_args(args).is_err());
+    }
+
+    /// Requires the built distribution flag to name a Markdown docs check.
+    #[test]
+    fn require_dist_needs_markdown_selection() {
+        let args = ["--require-dist"].into_iter().map(str::to_owned);
+        assert!(parse_args(args).is_err());
+    }
 
     /// Verifies argument value errors include the flag that needs a value.
     #[test]

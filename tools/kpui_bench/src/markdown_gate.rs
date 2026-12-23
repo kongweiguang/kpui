@@ -22,7 +22,10 @@ pub(crate) struct MarkdownReport {
 }
 
 /// Verifies bilingual routes, Agent Skill bundle, stale identifiers, fence shape, and rustdoc compilation.
-pub(crate) fn verify_markdown_docs(docs_dir: &Path) -> Result<MarkdownReport, Vec<String>> {
+pub(crate) fn verify_markdown_docs(
+    docs_dir: &Path,
+    require_dist: bool,
+) -> Result<MarkdownReport, Vec<String>> {
     if !docs_dir.is_dir() {
         return Err(vec![format!(
             "markdown docs directory does not exist: {}",
@@ -31,7 +34,8 @@ pub(crate) fn verify_markdown_docs(docs_dir: &Path) -> Result<MarkdownReport, Ve
     }
     let mut violations = Vec::new();
     let routes_verified = routes::verify_source_routes(docs_dir, &mut violations);
-    let built_html_routes_verified = routes::verify_built_dist_routes(docs_dir, &mut violations);
+    let built_html_routes_verified =
+        routes::verify_built_dist_routes(docs_dir, require_dist, &mut violations);
     let (skill_files_verified, mut rustdoc_files_compiled) =
         skill::verify_skill_bundle(docs_dir, &mut violations);
     let mut markdown_files = Vec::new();

@@ -4,6 +4,7 @@
 //! Scenario dispatch, active WP-02 workload declarations, and shared benchmark reports.
 
 mod contract_baseline;
+mod desktop_painted_10k;
 mod stress_10k;
 mod theme_switch;
 mod virtual_1m;
@@ -36,6 +37,10 @@ pub(crate) struct ScenarioReport {
     pub(crate) steady_alloc_bytes: u64,
     pub(crate) committed_heap_bytes: u64,
     pub(crate) peak_staging_bytes: u64,
+    pub(crate) committed_pool_bytes: Option<u64>,
+    pub(crate) text_heap_bytes: Option<u64>,
+    pub(crate) peak_live_bytes: Option<u64>,
+    pub(crate) measurement_notes: Option<String>,
     pub(crate) percentiles_us: Option<Quantiles>,
     pub(crate) measurement_boundary: String,
 }
@@ -61,13 +66,14 @@ pub(crate) fn run_named_scenario(
         "contract_baseline" => contract_baseline::run(allocator),
         "warm_emit_commit" => warm_emit_commit::run(allocator),
         "stress_10k_240hz" => stress_10k::run(allocator),
+        "desktop_painted_10k" => desktop_painted_10k::run(allocator),
         "virtual_1m_init" => virtual_1m_init::run(),
         "virtual_1m_splice" => virtual_1m::run(),
         "theme_switch_10k" => theme_switch::run(allocator),
         other => Err(ScenarioError {
             code: "scenario_not_active",
             message: format!(
-                "scenario '{other}' is not active in this work package (active: contract_baseline, warm_emit_commit, virtual_1m_init, virtual_1m_splice, stress_10k_240hz, theme_switch_10k)"
+                "scenario '{other}' is not active in this work package (active: contract_baseline, warm_emit_commit, virtual_1m_init, virtual_1m_splice, stress_10k_240hz, desktop_painted_10k, theme_switch_10k)"
             ),
         }),
     }

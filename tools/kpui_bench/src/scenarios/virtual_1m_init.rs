@@ -22,6 +22,10 @@ pub(crate) fn run() -> Result<ScenarioReport, super::ScenarioError> {
         steady_alloc_bytes: 0,
         committed_heap_bytes: bytes as u64,
         peak_staging_bytes: 0,
+        committed_pool_bytes: None,
+        text_heap_bytes: None,
+        peak_live_bytes: None,
+        measurement_notes: None,
         percentiles_us: None,
         measurement_boundary:
             "BlockSummary::initial_for_rows construction and retained summary capacity".to_owned(),

@@ -36,6 +36,10 @@ pub(crate) fn run_with_name(
         steady_alloc_bytes: warm.alloc_bytes,
         committed_heap_bytes: warm.committed_heap_bytes,
         peak_staging_bytes: warm.peak_staging_bytes,
+        committed_pool_bytes: None,
+        text_heap_bytes: None,
+        peak_live_bytes: None,
+        measurement_notes: None,
         percentiles_us: Some(warm.percentiles_us),
         measurement_boundary: MEASUREMENT_BOUNDARY.to_owned(),
     })

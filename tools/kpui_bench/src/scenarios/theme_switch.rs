@@ -70,6 +70,10 @@ pub(crate) fn run(allocator: &CountingAlloc) -> Result<ScenarioReport, ScenarioE
         steady_alloc_bytes: switches.steady_alloc_bytes,
         committed_heap_bytes: fixture.committed_heap_bytes,
         peak_staging_bytes: 0,
+        committed_pool_bytes: None,
+        text_heap_bytes: None,
+        peak_live_bytes: None,
+        measurement_notes: None,
         percentiles_us: Some(quantiles),
         measurement_boundary: format!(
             "10,000 StyleId-bound slots and LayoutNodes; dark->light->JSONC palette swaps measured_nodes={}; padding geometry relayout measured_nodes={geometry_measured_nodes}; no layout call occurred during palette swaps",

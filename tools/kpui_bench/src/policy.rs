@@ -6,13 +6,16 @@
 mod dependency_graph;
 mod manifest;
 mod rust_scan;
+mod unsafe_scan;
 
 use manifest::{audit_kpui_diagnostics_feature, audit_manifest_text, parse_manifest_text};
-use rust_scan::{
-    contains_unsafe_usage, find_cjk_comment_line, has_author_header, is_approved_unsafe_path,
-};
+use rust_scan::{find_cjk_comment_line, has_author_header};
 use std::fs;
 use std::path::{Path, PathBuf};
+pub(crate) use unsafe_scan::WorkspaceProfile;
+use unsafe_scan::{
+    contains_unsafe_usage, find_undocumented_unsafe_block_line, is_approved_unsafe_path,
+};
 
 /// Hard line-count ceiling per Rust source file.
 pub(crate) const MAX_RS_FILE_LINES: usize = 500;
@@ -24,10 +27,14 @@ pub(crate) struct PolicyReport {
     pub(crate) max_rs_lines_seen: usize,
     pub(crate) manifests_checked: usize,
     pub(crate) family_manifests_checked: usize,
+    pub(crate) profile: WorkspaceProfile,
 }
 
-/// Audits Rust source, Cargo manifests, lockfile dependencies, and the facade diagnostics feature.
-pub(crate) fn check_workspace_policy(workspace_root: &Path) -> Result<PolicyReport, Vec<String>> {
+/// Audits one selected repository profile's manifests, Rust source, lockfile, and unsafe boundaries.
+pub(crate) fn check_workspace_policy(
+    workspace_root: &Path,
+    profile: WorkspaceProfile,
+) -> Result<PolicyReport, Vec<String>> {
     let mut violations = Vec::new();
     if !workspace_root.is_dir() {
         return Err(vec![format!(
@@ -35,6 +42,7 @@ pub(crate) fn check_workspace_policy(workspace_root: &Path) -> Result<PolicyRepo
             workspace_root.display()
         )]);
     }
+    validate_profile_manifests(workspace_root, profile, &mut violations);
     let mut rust_files = Vec::new();
     let mut toml_files = Vec::new();
     collect_workspace_files(
@@ -48,6 +56,7 @@ pub(crate) fn check_workspace_policy(workspace_root: &Path) -> Result<PolicyRepo
         audit_rs_file(
             workspace_root,
             path,
+            profile,
             &mut max_rs_lines_seen,
             &mut violations,
         );
@@ -81,8 +90,10 @@ pub(crate) fn check_workspace_policy(workspace_root: &Path) -> Result<PolicyRepo
             Err(error) => violations.push(format!("failed reading {}: {error}", path.display())),
         }
     }
-    audit_kpui_diagnostics_feature(&manifests, &mut violations);
-    dependency_graph::audit_dependency_graph(workspace_root, &manifests, &mut violations);
+    if profile == WorkspaceProfile::Kpui {
+        audit_kpui_diagnostics_feature(&manifests, &mut violations);
+    }
+    dependency_graph::audit_dependency_graph(workspace_root, &manifests, profile, &mut violations);
 
     if violations.is_empty() {
         Ok(PolicyReport {
@@ -90,6 +101,7 @@ pub(crate) fn check_workspace_policy(workspace_root: &Path) -> Result<PolicyRepo
             max_rs_lines_seen,
             manifests_checked,
             family_manifests_checked,
+            profile,
         })
     } else {
         Err(violations)
@@ -97,7 +109,13 @@ pub(crate) fn check_workspace_policy(workspace_root: &Path) -> Result<PolicyRepo
 }
 
 /// Reads source once and applies line-count, attribution, comment-language, and unsafe-boundary checks.
-fn audit_rs_file(root: &Path, path: &Path, max_lines: &mut usize, violations: &mut Vec<String>) {
+fn audit_rs_file(
+    root: &Path,
+    path: &Path,
+    profile: WorkspaceProfile,
+    max_lines: &mut usize,
+    violations: &mut Vec<String>,
+) {
     if path.file_name().and_then(|name| name.to_str()) == Some("mod.rs") {
         violations.push(format!("forbidden legacy mod.rs file: {}", path.display()));
     }
@@ -128,11 +146,105 @@ fn audit_rs_file(root: &Path, path: &Path, max_lines: &mut usize, violations: &m
             "non-English (CJK) comment at line {line}: {relative}"
         ));
     }
-    if contains_unsafe_usage(&content) && !is_approved_unsafe_path(&relative) {
+    if contains_unsafe_usage(&content) {
+        if !is_approved_unsafe_path(&relative, profile) {
+            violations.push(format!(
+                "unauthorized `unsafe` or `allow(unsafe_code)` outside the active {profile:?} boundaries: {relative}"
+            ));
+        }
+        if let Some(line) = find_undocumented_unsafe_block_line(&content) {
+            violations.push(format!(
+                "unsafe block is missing a preceding safety justification comment at {relative}:{line}"
+            ));
+        }
+    }
+}
+
+/// Validates that the selected repository's root, member manifests, and lockfile agree.
+fn validate_profile_manifests(
+    root: &Path,
+    profile: WorkspaceProfile,
+    violations: &mut Vec<String>,
+) {
+    let root_manifest_path = root.join("Cargo.toml");
+    let lock_path = root.join("Cargo.lock");
+    let root_manifest = match fs::read_to_string(&root_manifest_path) {
+        Ok(text) => text,
+        Err(error) => {
+            violations.push(format!(
+                "selected {profile:?} profile requires readable root manifest {}: {error}",
+                root_manifest_path.display()
+            ));
+            return;
+        }
+    };
+    let lock_text = match fs::read_to_string(&lock_path) {
+        Ok(text) => text,
+        Err(error) => {
+            violations.push(format!(
+                "selected {profile:?} profile requires readable lockfile {}: {error}",
+                lock_path.display()
+            ));
+            return;
+        }
+    };
+    let expected: Vec<(&str, &str)> = match profile {
+        WorkspaceProfile::Kpui => vec![("crates/kpui", "kpui")],
+        WorkspaceProfile::Kode => vec![
+            ("crates/kode_buffer", "kode_buffer"),
+            ("crates/kode_terminal", "kode_terminal"),
+            ("apps/kode", "kode"),
+        ],
+    };
+    if !root_manifest.contains("[workspace]") {
         violations.push(format!(
-            "unauthorized `unsafe` or `allow(unsafe_code)` outside approved boundaries: {relative}"
+            "selected {profile:?} profile root is not a Cargo workspace: {}",
+            root_manifest_path.display()
         ));
     }
+    for (member, package) in expected {
+        let member_ref = format!("\"{member}\"");
+        if !root_manifest.contains(&member_ref) {
+            violations.push(format!(
+                "selected {profile:?} profile manifest mismatch: root workspace does not list '{member}'"
+            ));
+        }
+        let member_manifest_path = root.join(member).join("Cargo.toml");
+        match fs::read_to_string(&member_manifest_path) {
+            Ok(text) if package_name(&text).as_deref() == Some(package) => {}
+            Ok(_) => violations.push(format!(
+                "selected {profile:?} profile manifest mismatch: {} must declare package '{package}'",
+                member_manifest_path.display()
+            )),
+            Err(error) => violations.push(format!(
+                "selected {profile:?} profile requires member manifest {}: {error}",
+                member_manifest_path.display()
+            )),
+        }
+        let locked_package = format!("name = \"{package}\"");
+        if !lock_text.contains(&locked_package) {
+            violations.push(format!(
+                "selected {profile:?} profile manifest mismatch: Cargo.lock does not contain package '{package}'"
+            ));
+        }
+    }
+}
+
+/// Reads a package name only from the manifest's top-level `[package]` section.
+fn package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            return Some(value.trim().trim_matches('\"').to_owned());
+        }
+    }
+    None
 }
 
 /// Collects tracked source-like files while skipping build and VCS trees.

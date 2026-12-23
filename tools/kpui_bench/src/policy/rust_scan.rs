@@ -1,7 +1,7 @@
 // @author kongweiguang
 #![deny(unsafe_code)]
 
-//! Rust lexical scanners for English-only comments and the exact approved unsafe boundaries.
+//! Rust lexical scanners for attribution and English-only comment checks.
 
 /// Checks whether the first three lines carry the required author attribution.
 pub(crate) fn has_author_header(content: &str) -> bool {
@@ -9,61 +9,6 @@ pub(crate) fn has_author_header(content: &str) -> bool {
         .lines()
         .take(3)
         .any(|line| line.contains("@author kongweiguang"))
-}
-
-/// Returns whether a normalized workspace path belongs to one of the exact eight unsafe rules.
-pub(crate) fn is_approved_unsafe_path(path: &str) -> bool {
-    path == "crates/kpui_renderer_cpu/src/kernel_simd.rs"
-        || path == "tools/kpui_bench/src/alloc_probe.rs"
-        || path == "crates/kode_buffer/src/buffer/mmap_win32.rs"
-        || path == "crates/kode_terminal/src/conpty_win32.rs"
-        || is_src_subtree(path, "crates/kpui_platform_windows/src/")
-        || is_src_subtree(path, "crates/kpui_hal_d3d11/src/")
-        || is_src_subtree(path, "crates/kpui_text_windows/src/")
-        || is_src_subtree(path, "crates/kpui_shader_build/src/")
-}
-
-/// Requires at least one path component below a native FFI crate's `src/` directory.
-fn is_src_subtree(path: &str, prefix: &str) -> bool {
-    path.strip_prefix(prefix)
-        .is_some_and(|relative| !relative.is_empty())
-}
-
-/// Detects real `unsafe` tokens and `allow(unsafe_code)` attributes outside comments and strings.
-pub(crate) fn contains_unsafe_usage(source: &str) -> bool {
-    let code = strip_rust_comments_and_strings(source);
-    has_unsafe_allow_attribute(&code) || has_standalone_ident(&code, "unsafe")
-}
-
-/// Detects an `allow(...)` attribute only when its own argument list names `unsafe_code`.
-fn has_unsafe_allow_attribute(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let mut search = 0;
-    while let Some(relative) = code[search..].find("allow") {
-        let start = search + relative;
-        let end = start + "allow".len();
-        if (start == 0 || !is_ident_byte(bytes[start - 1]))
-            && (end == bytes.len() || !is_ident_byte(bytes[end]))
-        {
-            let mut open = end;
-            while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
-                open += 1;
-            }
-            if bytes.get(open) == Some(&b'(') {
-                let close = code[open + 1..].find(')').map(|offset| open + 1 + offset);
-                if close.is_some_and(|close| {
-                    has_standalone_ident(&code[open + 1..close], "unsafe_code")
-                }) {
-                    return true;
-                }
-            }
-        }
-        search = end;
-        if search >= code.len() {
-            break;
-        }
-    }
-    false
 }
 
 /// Returns the one-based first line containing a CJK code point inside a Rust comment token.
@@ -216,72 +161,6 @@ fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// Detects a standalone ASCII identifier without slicing at a Unicode continuation byte.
-fn has_standalone_ident(code: &str, target: &str) -> bool {
-    let bytes = code.as_bytes();
-    let needle = target.as_bytes();
-    (0..=bytes.len().saturating_sub(needle.len())).any(|index| {
-        bytes.get(index..index + needle.len()) == Some(needle)
-            && (index == 0 || !is_ident_byte(bytes[index - 1]))
-            && (index + needle.len() == bytes.len() || !is_ident_byte(bytes[index + needle.len()]))
-    })
-}
-
-/// Returns whether one byte can continue an ASCII Rust identifier.
-const fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Removes comments and quoted strings while retaining code bytes for keyword scanning.
-fn strip_rust_comments_and_strings(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut output = String::with_capacity(source.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            output.push('\n');
-        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            let start = index;
-            index = skip_block_comment(bytes, index);
-            for byte in &bytes[start..index] {
-                output.push(if *byte == b'\n' { '\n' } else { ' ' });
-            }
-        } else if let Some(end) = skip_raw_string(bytes, index) {
-            output.push_str("\"\"");
-            index = end;
-        } else if bytes[index] == b'"' {
-            index = skip_quoted_string(bytes, index);
-            output.push_str("\"\"");
-        } else {
-            let width = utf8_char_len(bytes[index]);
-            output.push_str(&source[index..index + width]);
-            index += width;
-        }
-    }
-    output
-}
-
-/// Skips nested block-comment bytes and returns the first byte after the outer terminator.
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-    let mut depth = 1usize;
-    let mut index = start + 2;
-    while index + 1 < bytes.len() && depth > 0 {
-        if bytes[index] == b'/' && bytes[index + 1] == b'*' {
-            depth += 1;
-            index += 2;
-        } else if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-            depth -= 1;
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    index
-}
-
 /// Skips raw, byte-raw, or C-raw string syntax with any number of matching hash marks.
 fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     let raw_start = if bytes.get(start) == Some(&b'r') {
@@ -315,40 +194,14 @@ fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
+/// Returns whether one byte can continue an ASCII Rust identifier.
+const fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Confirms only exact single files and source-tree descendants are approved.
-    #[test]
-    fn unsafe_allowlist_excludes_crate_roots_and_test_directories() {
-        assert!(is_approved_unsafe_path(
-            "crates/kpui_platform_windows/src/window.rs"
-        ));
-        assert!(!is_approved_unsafe_path("crates/kpui_platform_windows/src"));
-        assert!(!is_approved_unsafe_path(
-            "crates/kpui_platform_windows/tests/window.rs"
-        ));
-        assert!(!is_approved_unsafe_path(
-            "crates/kpui_platform_windows/build.rs"
-        ));
-        assert!(is_approved_unsafe_path(
-            "tools/kpui_bench/src/alloc_probe.rs"
-        ));
-        assert!(!is_approved_unsafe_path("tools/kpui_bench/src/other.rs"));
-    }
-
-    /// Confirms Unicode strings and comments do not panic or trigger false unsafe detection.
-    #[test]
-    fn unsafe_scanner_skips_unicode_literals_and_comments() {
-        assert!(!contains_unsafe_usage(
-            "// 中文 \nconst TEXT: &str = \"unsafe { }\";\nfn safe() {}"
-        ));
-        assert!(contains_unsafe_usage(
-            "fn bad() { unsafe { core::hint::unreachable_unchecked() } }"
-        ));
-        assert!(contains_unsafe_usage("#![allow(unsafe_code)]"));
-    }
 
     /// Confirms CJK comment scanning allows literal text and rejects actual comment content.
     #[test]

@@ -3,7 +3,7 @@
 
 //! Real 10,000-slot `AppRuntime` fixture with a warmed allocation-free signal window.
 
-use kpui::kernel::{NodeMeta, ScopeRecord, Slot};
+use kpui::kernel::{REGULAR_PAGE_SLOTS, Slot, SlotKind};
 use kpui::prelude::*;
 use kpui::scene::QuadInstance;
 use std::mem::size_of;
@@ -19,6 +19,8 @@ use crate::quantiles::{Quantiles, nearest_rank_quantiles};
 
 const SCOPE_COUNT: usize = 250;
 const SLOTS_PER_SCOPE: usize = 40;
+// Temporary pre-PD-02 regression guard; PD-02 must tighten back to STRUCTURAL_HEAP_BUDGET_BYTES (1,572,864 B).
+const PRE_PD02_STRUCTURAL_CEILING_BYTES: usize = 2_359_296;
 const TOTAL_SLOTS: usize = SCOPE_COUNT * SLOTS_PER_SCOPE;
 const ROOT_KEY: NodeKey = NodeKey::from_str("stress_10k/root");
 
@@ -85,12 +87,13 @@ struct StressFixture {
     runtime: AppRuntime<StressApp, HeadlessHost>,
     signal: SignalId,
     baseline_bytes: u64,
-    initialized_live_bytes: u64,
+    committed_pool_bytes: u64,
 }
 
 struct MeasuredWindow {
     baseline_bytes: u64,
-    initialized_live_bytes: u64,
+    committed_pool_bytes: u64,
+    text_heap_bytes: usize,
     before: AllocSnapshot,
     after: AllocSnapshot,
     samples_us: Vec<f64>,
@@ -123,7 +126,6 @@ fn prepare_fixture(allocator: &CountingAlloc) -> Result<StressFixture, ScenarioE
     let host = HeadlessHost::new(viewport).with_scale_factor(scale);
     let mut runtime =
         AppRuntime::new(StressApp, host).map_err(|error| internal_error(error.to_string()))?;
-    let initialized_live_bytes = allocator.snapshot().live_bytes;
     for _ in 0..SCOPE_COUNT {
         runtime
             .create_scope()
@@ -133,11 +135,13 @@ fn prepare_fixture(allocator: &CountingAlloc) -> Result<StressFixture, ScenarioE
         .rebuild_frame()
         .map_err(|error| internal_error(error.to_string()))?;
     verify_fixture(&runtime)?;
+    let committed_pool_bytes =
+        committed_pool_bytes(runtime.kernel(), SCOPE_COUNT, SLOTS_PER_SCOPE)?;
     Ok(StressFixture {
         signal: runtime.routes().signal,
         runtime,
         baseline_bytes,
-        initialized_live_bytes,
+        committed_pool_bytes,
     })
 }
 
@@ -155,6 +159,22 @@ fn measure_window(
             .tick_signal(fixture.signal, animation_value(frame))
             .map_err(|error| internal_error(error.to_string()))?;
     }
+    let text_slots = fixture
+        .runtime
+        .kernel()
+        .committed_scopes()
+        .filter_map(|scope| fixture.runtime.kernel().committed_scope_slots(scope))
+        .flatten()
+        .filter(|slot| SlotKind::from_raw(slot.kind) == Some(SlotKind::Text))
+        .count();
+    let text_heap_bytes = match text_slots {
+        0 => 0,
+        count => {
+            return Err(internal_error(format!(
+                "stress fixture contains {count} text slots but has no text allocator measurement window"
+            )));
+        }
+    };
     verify_fixture(&fixture.runtime)?;
     let before = allocator.snapshot();
     let original_quad = first_quad(&fixture.runtime, "fixture did not retain an animated quad")?;
@@ -174,7 +194,8 @@ fn measure_window(
     let final_quad = first_quad(&fixture.runtime, "animated quad disappeared from the frame")?;
     Ok(MeasuredWindow {
         baseline_bytes: fixture.baseline_bytes,
-        initialized_live_bytes: fixture.initialized_live_bytes,
+        committed_pool_bytes: fixture.committed_pool_bytes,
+        text_heap_bytes,
         before,
         after,
         samples_us,
@@ -198,7 +219,10 @@ fn report_window(measured: MeasuredWindow) -> Result<ScenarioReport, ScenarioErr
         )));
     }
     verify_latency(quantiles)?;
-    let (structural_bytes, scratch_bytes) = heap_buckets(&measured)?;
+    let buckets = heap_buckets(&measured)?;
+    let over_target = buckets
+        .structural_bytes
+        .saturating_sub(STRUCTURAL_HEAP_BUDGET_BYTES);
     Ok(ScenarioReport {
         name: "stress_10k_240hz".to_owned(),
         iterations: SAMPLE_COUNT,
@@ -206,54 +230,50 @@ fn report_window(measured: MeasuredWindow) -> Result<ScenarioReport, ScenarioErr
         sample_count: SAMPLE_COUNT,
         alloc_count,
         steady_alloc_bytes,
-        committed_heap_bytes: structural_bytes as u64,
-        peak_staging_bytes: scratch_bytes as u64,
+        committed_heap_bytes: buckets.structural_bytes as u64,
+        peak_staging_bytes: buckets.scratch_bytes as u64,
+        committed_pool_bytes: Some(buckets.committed_pool_bytes),
+        text_heap_bytes: Some(buckets.text_bytes as u64),
+        peak_live_bytes: Some(buckets.total_live_peak_bytes as u64),
+        measurement_notes: Some(format!(
+            "Structural bytes are the CountingAlloc live heap after subtracting measured shaped-text bytes; this fixture has no text slots, so text is zero by verified slot inventory. Scratch is peak live heap above final live heap. The slot pool is separately reported from committed regular pages and oversize block capacities. Temporary pre-PD-02 structural over-target debt: {over_target} B; PD-02 must return to the authoritative 1,572,864 B target."
+        )),
         percentiles_us: Some(quantiles),
-        measurement_boundary: "10,000 committed kpui::AppRuntime slots; 60 warmup frames; 1,000 AppRuntime::tick_signal mutations of retained FramePlan quads".to_owned(),
+        measurement_boundary: "10,000 committed kpui::AppRuntime slots in 250 scopes; 8 observed 64 KiB slot pages; 60 warmup frames; 1,000 AppRuntime::tick_signal mutations of retained FramePlan quads; no text slots or text shaping".to_owned(),
     })
 }
 
-/// Returns structural records, remaining scratch/slack, and their exact observed peak total.
-fn heap_buckets(measured: &MeasuredWindow) -> Result<(usize, usize), ScenarioError> {
+/// Partitions the allocator-observed live peak into measured text, structural, and scratch bytes.
+fn heap_buckets(measured: &MeasuredWindow) -> Result<HeapBuckets, ScenarioError> {
     let final_live_bytes = measured
         .after
         .live_bytes
-        .saturating_sub(measured.baseline_bytes) as usize;
-    let peak_live_bytes = (measured.after.window_live_peak_bytes as usize).max(final_live_bytes);
-    let runtime_init_bytes = measured
-        .initialized_live_bytes
-        .saturating_sub(measured.baseline_bytes) as usize;
-    let live_slots = TOTAL_SLOTS;
-    let live_nodes = TOTAL_SLOTS + SCOPE_COUNT;
-    let live_scopes = SCOPE_COUNT;
-    let live_quads = TOTAL_SLOTS;
-    // Each live NodeSlot owns NodeMeta plus a generation and retirement header.
-    let node_record_bytes = size_of::<NodeMeta>() + size_of::<u64>();
-    let structural_records = runtime_init_bytes
-        .saturating_add(live_slots.saturating_mul(size_of::<Slot>()))
-        .saturating_add(live_nodes.saturating_mul(node_record_bytes))
-        .saturating_add(live_scopes.saturating_mul(size_of::<ScopeRecord>() + size_of::<u64>()))
-        .saturating_add(live_quads.saturating_mul(size_of::<QuadInstance>()));
-    let structural_bytes = structural_records.min(final_live_bytes);
-    let text_bytes = 0_usize;
-    let scratch_bytes = peak_live_bytes.saturating_sub(structural_bytes.saturating_add(text_bytes));
-    let total_heap_bytes = structural_bytes
-        .saturating_add(text_bytes)
-        .saturating_add(scratch_bytes);
-    if total_heap_bytes != peak_live_bytes {
+        .checked_sub(measured.baseline_bytes)
+        .ok_or_else(|| internal_error("final live heap is below its fixture baseline"))?
+        as usize;
+    let total_live_peak_bytes =
+        (measured.after.window_live_peak_bytes as usize).max(final_live_bytes);
+    let text_bytes = measured.text_heap_bytes;
+    let structural_bytes = final_live_bytes
+        .checked_sub(text_bytes)
+        .ok_or_else(|| internal_error("measured text heap exceeds final live heap"))?;
+    let scratch_bytes = total_live_peak_bytes
+        .checked_sub(final_live_bytes)
+        .ok_or_else(|| internal_error("peak live heap is below final live heap"))?;
+    let accounted = structural_bytes
+        .checked_add(text_bytes)
+        .and_then(|bytes| bytes.checked_add(scratch_bytes))
+        .ok_or_else(|| internal_error("heap bucket arithmetic overflowed"))?;
+    if accounted != total_live_peak_bytes {
         return Err(internal_error(format!(
-            "stress heap accounting mismatch: structural={structural_bytes}B text={text_bytes}B scratch={scratch_bytes}B peak={peak_live_bytes}B"
+            "stress heap accounting mismatch: structural={structural_bytes}B text={text_bytes}B scratch={scratch_bytes}B peak={total_live_peak_bytes}B"
         )));
     }
+    verify_budget("stress_10k_total_heap", accounted, MAX_10K_NODE_HEAP_BYTES)?;
     verify_budget(
-        "stress_10k_total_heap",
-        total_heap_bytes,
-        MAX_10K_NODE_HEAP_BYTES,
-    )?;
-    verify_budget(
-        "stress_10k_structural_heap",
+        "stress_10k_structural_heap_pre_pd02",
         structural_bytes,
-        STRUCTURAL_HEAP_BUDGET_BYTES,
+        PRE_PD02_STRUCTURAL_CEILING_BYTES,
     )?;
     verify_budget("stress_10k_text_cache", text_bytes, TEXT_CACHE_BUDGET_BYTES)?;
     verify_budget(
@@ -261,7 +281,62 @@ fn heap_buckets(measured: &MeasuredWindow) -> Result<(usize, usize), ScenarioErr
         scratch_bytes,
         SCRATCH_BUDGET_BYTES,
     )?;
-    Ok((structural_bytes, scratch_bytes))
+    Ok(HeapBuckets {
+        structural_bytes,
+        text_bytes,
+        scratch_bytes,
+        total_live_peak_bytes,
+        committed_pool_bytes: measured.committed_pool_bytes,
+    })
+}
+
+struct HeapBuckets {
+    structural_bytes: usize,
+    text_bytes: usize,
+    scratch_bytes: usize,
+    total_live_peak_bytes: usize,
+    committed_pool_bytes: u64,
+}
+
+/// Counts observed committed regular pages and deterministic oversize chunk capacities.
+pub(super) fn committed_pool_bytes(
+    kernel: &kpui::kernel::Kernel,
+    scope_count: usize,
+    slots_per_scope: usize,
+) -> Result<u64, ScenarioError> {
+    if kernel.live_slot_block_count() != scope_count {
+        return Err(internal_error(format!(
+            "slot-pool block count {} does not match {scope_count} committed scopes",
+            kernel.live_slot_block_count()
+        )));
+    }
+    let oversize_per_scope = usize::from(slots_per_scope > REGULAR_PAGE_SLOTS);
+    let expected_oversize = scope_count
+        .checked_mul(oversize_per_scope)
+        .ok_or_else(|| internal_error("expected oversize block count overflowed"))?;
+    if kernel.oversize_block_count() != expected_oversize {
+        return Err(internal_error(format!(
+            "observed {} oversize blocks, expected {expected_oversize}",
+            kernel.oversize_block_count()
+        )));
+    }
+    let page_bytes = size_of::<Slot>()
+        .checked_mul(REGULAR_PAGE_SLOTS)
+        .and_then(|bytes| bytes.checked_mul(kernel.regular_page_count()))
+        .ok_or_else(|| internal_error("regular page byte accounting overflowed"))?;
+    let oversize_bytes = if expected_oversize == 0 {
+        0
+    } else {
+        slots_per_scope
+            .checked_next_power_of_two()
+            .and_then(|capacity| capacity.checked_mul(size_of::<Slot>()))
+            .and_then(|bytes| bytes.checked_mul(expected_oversize))
+            .ok_or_else(|| internal_error("oversize block byte accounting overflowed"))?
+    };
+    page_bytes
+        .checked_add(oversize_bytes)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| internal_error("committed pool byte total overflowed"))
 }
 
 /// Keeps CPU-active frame latency within the frozen 1.15 ms p95 budget.

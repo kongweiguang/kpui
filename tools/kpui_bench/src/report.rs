@@ -63,7 +63,8 @@ fn push_optional_sections(
     if let Some(value) = policy {
         let _ = write!(
             out,
-            ",\"policy\":{{\"rs_files\":{},\"max_rs_lines\":{},\"manifests\":{},\"family_manifests\":{}}}",
+            ",\"policy\":{{\"profile\":{},\"rs_files\":{},\"max_rs_lines\":{},\"manifests\":{},\"family_manifests\":{}}}",
+            json_string(value.profile.as_str()),
             value.rs_files_checked,
             value.max_rs_lines_seen,
             value.manifests_checked,
@@ -141,13 +142,28 @@ fn push_scenario(out: &mut String, value: &ScenarioReport) {
     out.push_str(",\"structural_bytes\":");
     let _ = write!(out, "{}", value.committed_heap_bytes);
     out.push_str(",\"total_heap_bytes\":");
-    let _ = write!(
-        out,
-        "{}",
-        value
-            .committed_heap_bytes
-            .saturating_add(value.peak_staging_bytes)
-    );
+    let text_bytes = value.text_heap_bytes.unwrap_or(0);
+    let total_heap_bytes = value.committed_heap_bytes + text_bytes + value.peak_staging_bytes;
+    let _ = write!(out, "{total_heap_bytes}");
+    if value.text_heap_bytes.is_some() {
+        let _ = write!(out, ",\"scratch_bytes\":{}", value.peak_staging_bytes);
+        if let Some(peak_bytes) = value.peak_live_bytes {
+            let _ = write!(out, ",\"total_live_peak_bytes\":{peak_bytes}");
+        }
+    }
+    if let Some(text_bytes) = value.text_heap_bytes {
+        let _ = write!(out, ",\"text_heap_bytes\":{text_bytes}");
+    }
+    if let Some(pool_bytes) = value.committed_pool_bytes {
+        let _ = write!(out, ",\"committed_pool_bytes\":{pool_bytes}");
+    }
+    if let Some(peak_bytes) = value.peak_live_bytes {
+        let _ = write!(out, ",\"peak_live_bytes\":{peak_bytes}");
+    }
+    if let Some(notes) = value.measurement_notes.as_deref() {
+        out.push_str(",\"measurement_notes\":");
+        push_json_string(out, notes);
+    }
     out.push('}');
 }
 fn push_errors(out: &mut String, errors: &[GateError]) {

@@ -12,10 +12,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const REQUIRED_FRONTMATTER_KEYS: [&str; 2] = ["name", "description"];
 
 /// Validates the Agent Skill bundle next to `docs_dir`, returning `(files_verified, rustdoc_compiled)`.
-pub(crate) fn verify_skill_bundle(
-    docs_dir: &Path,
-    violations: &mut Vec<String>,
-) -> (usize, usize) {
+pub(crate) fn verify_skill_bundle(docs_dir: &Path, violations: &mut Vec<String>) -> (usize, usize) {
     let skill_dir = resolve_skill_dir(docs_dir);
     let skill_md = skill_dir.join("SKILL.md");
     let text = match fs::read_to_string(&skill_md) {

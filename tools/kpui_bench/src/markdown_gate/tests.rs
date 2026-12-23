@@ -68,6 +68,51 @@ fn route_manifest_is_symmetric() {
     assert!(errors.is_empty());
 }
 
+/// Keeps source-only checks optional while making explicitly required dist failures visible.
+#[test]
+fn required_dist_rejects_missing_and_empty_exports() {
+    let temp = TempDir::new("dist-requirement");
+    let docs = temp.path().join("docs");
+    fs::create_dir_all(&docs).unwrap();
+
+    let mut optional_errors = Vec::new();
+    assert_eq!(
+        routes::verify_built_dist_routes(&docs, false, &mut optional_errors),
+        0
+    );
+    assert!(optional_errors.is_empty());
+
+    let mut missing_errors = Vec::new();
+    assert_eq!(
+        routes::verify_built_dist_routes(&docs, true, &mut missing_errors),
+        0
+    );
+    assert!(
+        missing_errors
+            .iter()
+            .any(|error| error.contains("dist is missing"))
+    );
+
+    fs::create_dir_all(temp.path().join("out")).unwrap();
+    let mut empty_errors = Vec::new();
+    assert_eq!(
+        routes::verify_built_dist_routes(&docs, false, &mut empty_errors),
+        0
+    );
+    assert!(empty_errors.is_empty());
+
+    let mut required_empty_errors = Vec::new();
+    assert_eq!(
+        routes::verify_built_dist_routes(&docs, true, &mut required_empty_errors),
+        0
+    );
+    assert!(
+        required_empty_errors
+            .iter()
+            .any(|error| error.contains("dist is empty"))
+    );
+}
+
 /// Verifies bad active code fences reach real rustdoc and surface the compiler error.
 #[test]
 fn rustdoc_compiles_plain_baseline_fences_and_reports_code_errors() {
@@ -100,7 +145,7 @@ fn markdown_gate_accepts_complete_route_and_skill_fixture() {
         &temp.path().join("skills/kpui/references/intro.md"),
         "# Intro\n",
     );
-    let report: MarkdownReport = verify_markdown_docs(temp.path()).unwrap();
+    let report: MarkdownReport = verify_markdown_docs(temp.path(), false).unwrap();
     assert_eq!(report.required_routes_verified, 32);
     assert_eq!(report.skill_files_verified, 2);
     assert_eq!(report.rustdoc_files_compiled, 0);

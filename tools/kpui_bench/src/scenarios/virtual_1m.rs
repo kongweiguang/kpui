@@ -71,6 +71,10 @@ pub(crate) fn run() -> Result<ScenarioReport, ScenarioError> {
         steady_alloc_bytes: 0,
         committed_heap_bytes: committed_heap_bytes as u64,
         peak_staging_bytes: 0,
+        committed_pool_bytes: None,
+        text_heap_bytes: None,
+        peak_live_bytes: None,
+        measurement_notes: None,
         percentiles_us: None,
         measurement_boundary: format!(
             "1,000,000-row VirtualIndex; initial leaf summaries={} B, occupied summaries={} B, tree heap={} B; after six splices leaf summaries={} B, occupied summaries={} B, tree heap={} B; 241 measured leaves leave {} active pages in a {} B override pool; half-full caps are {} B summaries and {} B tree heap",

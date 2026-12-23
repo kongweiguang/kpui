@@ -5,44 +5,98 @@
 
 use super::check_workspace_policy;
 use super::manifest::{audit_manifest_text, parse_manifest_text};
-use super::rust_scan::{
-    contains_unsafe_usage, find_cjk_comment_line, has_author_header, is_approved_unsafe_path,
+use super::rust_scan::{find_cjk_comment_line, has_author_header};
+use super::unsafe_scan::{
+    WorkspaceProfile, contains_unsafe_usage, find_undocumented_unsafe_block_line,
+    is_approved_unsafe_path,
 };
 use std::path::Path;
 
 /// Checks the narrow eight-rule unsafe allowlist including excluded crate roots and tests directories.
 #[test]
-fn unsafe_allowlist_has_exactly_four_src_scopes_and_four_files() {
+fn unsafe_allowlist_has_exactly_six_kpui_and_two_kode_rules() {
     assert!(is_approved_unsafe_path(
-        "crates/kpui_platform_windows/src/window.rs"
+        "crates/kpui_platform_windows/src/window.rs",
+        WorkspaceProfile::Kpui
     ));
     assert!(is_approved_unsafe_path(
-        "crates/kpui_hal_d3d11/src/device/mod.rs"
+        "crates/kpui_hal_d3d11/src/device.rs",
+        WorkspaceProfile::Kpui
     ));
     assert!(is_approved_unsafe_path(
-        "crates/kpui_text_windows/src/backend.rs"
+        "crates/kpui_text_windows/src/backend.rs",
+        WorkspaceProfile::Kpui
     ));
     assert!(is_approved_unsafe_path(
-        "crates/kpui_shader_build/src/compiler.rs"
+        "crates/kpui_shader_build/src/compiler.rs",
+        WorkspaceProfile::Kpui
     ));
     assert!(is_approved_unsafe_path(
-        "crates/kpui_renderer_cpu/src/kernel_simd.rs"
+        "crates/kpui_renderer_cpu/src/kernel_simd.rs",
+        WorkspaceProfile::Kpui
     ));
     assert!(is_approved_unsafe_path(
-        "tools/kpui_bench/src/alloc_probe.rs"
+        "tools/kpui_bench/src/alloc_probe.rs",
+        WorkspaceProfile::Kpui
     ));
     assert!(is_approved_unsafe_path(
-        "crates/kode_buffer/src/buffer/mmap_win32.rs"
+        "crates/kode_buffer/src/buffer/mmap_win32.rs",
+        WorkspaceProfile::Kode
     ));
     assert!(is_approved_unsafe_path(
-        "crates/kode_terminal/src/conpty_win32.rs"
+        "crates/kode_terminal/src/conpty_win32.rs",
+        WorkspaceProfile::Kode
     ));
     assert!(!is_approved_unsafe_path(
-        "crates/kpui_platform_windows/src.rs"
+        "crates/kpui_platform_windows/src/window.rs",
+        WorkspaceProfile::Kode
     ));
     assert!(!is_approved_unsafe_path(
-        "crates/kpui_platform_windows/tests/unsafe_fixture.rs"
+        "crates/kode_buffer/src/buffer/mmap_win32.rs",
+        WorkspaceProfile::Kpui
     ));
+    assert!(!is_approved_unsafe_path(
+        "crates/kpui_platform_windows/tests/window.rs",
+        WorkspaceProfile::Kpui
+    ));
+    assert!(!is_approved_unsafe_path(
+        "crates/kpui_platform_windows/src/build.rs",
+        WorkspaceProfile::Kpui
+    ));
+}
+
+/// Ensures both repository profiles reject the other repository's unsafe paths.
+#[test]
+fn profiles_reject_cross_repository_unsafe_paths() {
+    assert!(!is_approved_unsafe_path(
+        "crates/kode_terminal/src/conpty_win32.rs",
+        WorkspaceProfile::Kpui
+    ));
+    assert!(!is_approved_unsafe_path(
+        "crates/kpui_renderer_cpu/src/kernel_simd.rs",
+        WorkspaceProfile::Kode
+    ));
+}
+
+/// Requires one safety explanation immediately before each unsafe block.
+#[test]
+fn unsafe_blocks_require_safety_comments() {
+    assert_eq!(
+        find_undocumented_unsafe_block_line("fn bad() { unsafe { action() } }"),
+        Some(1)
+    );
+    assert_eq!(
+        find_undocumented_unsafe_block_line(
+            "// SAFETY: the pointer is valid.\nunsafe { action() }"
+        ),
+        None
+    );
+}
+
+/// Rejects unknown profile names instead of falling back to either active allowlist.
+#[test]
+fn unknown_workspace_profile_is_rejected() {
+    assert!(WorkspaceProfile::parse("foo").is_err());
 }
 
 /// Checks all direct blacklist packages and renamed package values independently of lock reachability.
@@ -61,7 +115,7 @@ fn unsafe_in_native_crate_tests_path_is_rejected() {
     let relative = "crates/kpui_platform_windows/tests/unsafe_fixture.rs";
     let source = "// @author kongweiguang\nfn test_helper() { unsafe { core::hint::unreachable_unchecked() } }\n";
     assert!(contains_unsafe_usage(source));
-    assert!(!is_approved_unsafe_path(relative));
+    assert!(!is_approved_unsafe_path(relative, WorkspaceProfile::Kpui));
 }
 
 /// Checks feature forwarding, family features, MSRV inheritance, and lockfile transitive names.
@@ -108,7 +162,7 @@ fn baseline_workspace_policy_passes() {
         .parent()
         .and_then(Path::parent)
         .unwrap();
-    let result = check_workspace_policy(root);
+    let result = check_workspace_policy(root, WorkspaceProfile::Kpui);
     if let Err(errors) = &result {
         assert!(errors.is_empty(), "{}", errors.join("\n"));
     }

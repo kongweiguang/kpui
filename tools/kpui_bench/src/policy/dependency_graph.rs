@@ -4,6 +4,7 @@
 //! Cargo.lock blacklist checks with feature-aware workspace reachability for the smallvec exception.
 
 use super::manifest::{DependencyKind, ManifestInfo, is_forbidden_crate_name};
+use super::unsafe_scan::WorkspaceProfile;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ type ManifestEntry = (PathBuf, String, ManifestInfo);
 pub(crate) fn audit_dependency_graph(
     root: &Path,
     entries: &[ManifestEntry],
+    profile: WorkspaceProfile,
     violations: &mut Vec<String>,
 ) {
     let lock_path = root.join("Cargo.lock");
@@ -43,7 +45,35 @@ pub(crate) fn audit_dependency_graph(
         .iter()
         .any(|package| package.name == "smallvec");
     if smallvec_present {
-        audit_smallvec_exception(&lock, &workspace, violations, &lock_path);
+        match profile {
+            WorkspaceProfile::Kpui => {
+                audit_smallvec_exception(&lock, &workspace, violations, &lock_path);
+            }
+            WorkspaceProfile::Kode => {
+                audit_kode_smallvec_exception(&lock, violations, &lock_path);
+            }
+        };
+    }
+}
+
+/// Allows the inherited kpui portable-text exception in kode's lockfile with a constrained parent chain.
+fn audit_kode_smallvec_exception(lock: &LockGraph, violations: &mut Vec<String>, lock_path: &Path) {
+    let portable_uses_harfrust = lock
+        .dependencies
+        .get("kpui_text_portable")
+        .is_some_and(|dependencies| dependencies.contains("harfrust"));
+    let harfrust_uses_smallvec = lock
+        .dependencies
+        .get("harfrust")
+        .is_some_and(|dependencies| dependencies.contains("smallvec"));
+    if !portable_uses_harfrust
+        || !harfrust_uses_smallvec
+        || !smallvec_has_only_harfrust_parent(lock)
+    {
+        violations.push(format!(
+            "forbidden transitive package 'smallvec' resolved outside the inherited kpui_text_portable -> harfrust path in {}",
+            lock_path.display()
+        ));
     }
 }
 
