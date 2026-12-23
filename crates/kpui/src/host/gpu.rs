@@ -39,9 +39,12 @@ impl D3D11Presenter {
             .backend
             .prepare(plan, &mut resources)
             .map_err(HostError::Render)?;
-        self.backend
-            .submit(prepared, self.surface)
-            .map_err(HostError::Render)?;
+        let submit_result = self.backend.submit(prepared, self.surface);
+        if let Err(submit_error) = submit_result {
+            // Poll even after a failed submit so fenced partial-execution leases still retire.
+            let _ = self.backend.poll_completed();
+            return Err(HostError::Render(submit_error));
+        }
         self.backend.poll_completed().map_err(HostError::Render)?;
         Ok(())
     }

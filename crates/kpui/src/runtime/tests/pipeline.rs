@@ -279,3 +279,88 @@ fn cold_and_warm_frame_pipeline_projections_are_identical() {
         Some(fixture.back)
     );
 }
+
+/// Prevents DPI double-scaling across fractional scales and keeps zero-area geometry empty.
+#[test]
+fn non_unit_dpi_scales_logical_constraints_once_and_preserves_empty_bounds() {
+    let mut styles = StyleTable::new();
+    let root_style = styles
+        .intern(
+            StyleEntry::new().with_layout(
+                LayoutStyle::new()
+                    .with_display(DisplayMode::FlexRow)
+                    .with_width(Sizing::Fixed(Px(100.0)))
+                    .with_height(Sizing::Fixed(Px(40.0))),
+            ),
+        )
+        .unwrap();
+    let fill_style = styles
+        .intern(
+            StyleEntry::new().with_layout(
+                LayoutStyle::new()
+                    .with_width(Sizing::Grow {
+                        weight: 1.0,
+                        min: Some(Px(0.0)),
+                        max: None,
+                    })
+                    .with_height(Sizing::Fixed(Px(20.0))),
+            ),
+        )
+        .unwrap();
+    let empty_style = styles
+        .intern(
+            StyleEntry::new().with_layout(
+                LayoutStyle::new()
+                    .with_width(Sizing::Fixed(Px(0.0)))
+                    .with_height(Sizing::Fixed(Px(0.0))),
+            ),
+        )
+        .unwrap();
+    let mut kernel = Kernel::new();
+    let scope = kernel.create_scope_for_registry(None).unwrap();
+    let mut writer = SlotWriter::new();
+    writer.begin_container(NodeKey::from_str("dpi/root"), root_style);
+    writer.begin_container(NodeKey::from_str("dpi/fill"), fill_style);
+    writer.end();
+    writer.begin_container(NodeKey::from_str("dpi/empty"), empty_style);
+    writer.end();
+    writer.end();
+    kernel.reconcile(scope, writer.finish().unwrap()).unwrap();
+    let fill_node = kernel.committed_scope_node_id(scope, 1).unwrap();
+    let empty_node = kernel.committed_scope_node_id(scope, 2).unwrap();
+    let scopes = [scope];
+    let palette = Palette::dark_default();
+
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let scale_factor = ScaleFactor::new(scale).unwrap();
+        let input = CommittedFrameInput::new(
+            &kernel,
+            &scopes,
+            &styles,
+            &palette,
+            Size::new(Px(100.0), Px(40.0)),
+            scale_factor,
+        )
+        .with_tile_columns(1);
+        let mut pipeline = FramePipeline::default();
+        let snapshot = pipeline.project_snapshot(&input).unwrap();
+        let fill_rect = snapshot
+            .snapped_bounds()
+            .iter()
+            .find(|(id, _)| *id == fill_node)
+            .unwrap()
+            .1;
+        let expected_width = scale_factor.snap_edge(100.0).unwrap().0;
+        assert_eq!(fill_rect.size.width.0, expected_width, "scale={scale}");
+        let empty_rect = snapshot
+            .snapped_bounds()
+            .iter()
+            .find(|(id, _)| *id == empty_node)
+            .unwrap()
+            .1;
+        assert_eq!(empty_rect.size.width.0, 0, "scale={scale}");
+        assert_eq!(empty_rect.size.height.0, 0, "scale={scale}");
+        assert_eq!(snapshot.painter_plan().quads()[2].bounds[2], 0.0);
+        assert_eq!(snapshot.painter_plan().quads()[2].bounds[3], 0.0);
+    }
+}

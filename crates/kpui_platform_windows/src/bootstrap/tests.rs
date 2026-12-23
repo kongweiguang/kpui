@@ -103,6 +103,32 @@ fn callback_depth_and_deferred_queue_are_raii_and_bounded() {
     assert!(queue.is_empty());
 }
 
+/// Verifies coalescing only merges adjacent tail snapshots and preserves discrete event order.
+#[test]
+fn deferred_queue_coalescing_preserves_causal_order_around_discrete_events() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ev {
+        Move(i32),
+        Down(i32),
+    }
+    let same_move = |a: &Ev| matches!(a, Ev::Move(_));
+
+    let mut queue = DeferredPlatformQueue::new(4);
+    queue.push_coalesced(Ev::Move(1), same_move).unwrap();
+    queue.push_coalesced(Ev::Move(2), same_move).unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.pop(), Some(Ev::Move(2)));
+
+    queue.push_coalesced(Ev::Move(10), same_move).unwrap();
+    queue.push(Ev::Down(10)).unwrap();
+    queue.push_coalesced(Ev::Move(20), same_move).unwrap();
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.pop(), Some(Ev::Move(10)));
+    assert_eq!(queue.pop(), Some(Ev::Down(10)));
+    assert_eq!(queue.pop(), Some(Ev::Move(20)));
+    assert!(queue.is_empty());
+}
+
 /// Verifies kernel signaling precedes best-effort posting and the drain-tail recheck rearms.
 #[test]
 fn wake_protocol_orders_signaling_and_rearms_nonempty_mailboxes() {

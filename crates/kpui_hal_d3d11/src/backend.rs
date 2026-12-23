@@ -100,6 +100,31 @@ impl D3D11Backend {
         self.recovery.deadline()
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_buffer_bytes(&self) -> u64 {
+        self.buffers.active_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_buffer_count(&self) -> usize {
+        self.buffers.reserved_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_pinned_count(&self) -> u32 {
+        self.buffers.total_pinned_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn next_submission_id(&self) -> u64 {
+        self.next_submission
+    }
+
     /// Creates or replaces a premultiplied-alpha composition swapchain for one physical surface.
     pub fn attach_surface(
         &mut self,

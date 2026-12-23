@@ -220,3 +220,67 @@ fn warp_atlas_generation_refresh_and_cleartype_preserve_opaque_alpha() {
     let clear_pixels = target.render(&opaque_plan).unwrap();
     assert_eq!(pixel(&clear_pixels, 8, 0, 0)[3], 255);
 }
+
+/// Confirms borderless and bordered rounded AA corners match disjoint scalar coverage algebra.
+#[test]
+fn warp_rounded_edge_coverage_matches_scalar_disjoint_formula() {
+    let mut target = D3D11HeadlessTarget::new(16, 16).unwrap();
+    assert!(target.is_warp());
+
+    let mut borderless = QuadInstance::solid_rect(
+        [0.0, 0.0, 16.0, 16.0],
+        Color::from_rgba8_unpremultiplied(200, 100, 50, 128),
+    );
+    borderless.corner_radii_q2 = [16; 4]; // 4.0 px radius
+    borderless.border_widths_q2 = [0; 4];
+    borderless.border_color = Color::TRANSPARENT.0;
+
+    let plan = quad_plan(16, 16, Color::TRANSPARENT, vec![borderless]);
+    let gpu = target.render(&plan).unwrap();
+    let expected_fill = Color::from_rgba8_unpremultiplied(200, 100, 50, 128).to_rgba8_premul();
+    let center = pixel(&gpu, 16, 8, 8);
+    assert_eq!(center, expected_fill);
+
+    // Along the rounded corner diagonal, the old lerp*outer formula squared coverage (0.25x instead of 0.5x).
+    let mut checked_aa = 0_usize;
+    for y in 0..4 {
+        for x in 0..4 {
+            let px = x as f32 + 0.5 - 8.0;
+            let py = y as f32 + 0.5 - 8.0;
+            let qx = px.abs() - 4.0;
+            let qy = py.abs() - 4.0;
+            let dist =
+                qx.max(qy).min(0.0) + (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - 4.0;
+            let outer = (0.5 - dist).clamp(0.0, 1.0);
+            if outer > 0.05 && outer < 0.95 {
+                let actual = pixel(&gpu, 16, x, y);
+                let expected = [
+                    (f32::from(expected_fill[0]) * outer).round() as u8,
+                    (f32::from(expected_fill[1]) * outer).round() as u8,
+                    (f32::from(expected_fill[2]) * outer).round() as u8,
+                    (f32::from(expected_fill[3]) * outer).round() as u8,
+                ];
+                for ch in 0..4 {
+                    assert!(
+                        actual[ch].abs_diff(expected[ch]) <= 2,
+                        "borderless AA mismatch at ({x},{y}) ch={ch}: actual={actual:?} expected={expected:?} outer={outer}"
+                    );
+                }
+                checked_aa += 1;
+            }
+        }
+    }
+    assert!(
+        checked_aa > 0,
+        "expected at least one rounded corner AA pixel"
+    );
+
+    let mut bordered = QuadInstance::solid_rect([0.0, 0.0, 16.0, 16.0], opaque(255, 0, 0));
+    bordered.corner_radii_q2 = [16; 4];
+    bordered.border_widths_q2 = [8; 4]; // 2.0 px border
+    bordered.border_color = opaque(0, 255, 0).0;
+    let bordered_plan = quad_plan(16, 16, Color::TRANSPARENT, vec![bordered]);
+    let bordered_gpu = target.render(&bordered_plan).unwrap();
+    assert_eq!(pixel(&bordered_gpu, 16, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(pixel(&bordered_gpu, 16, 0, 8), [0, 255, 0, 255]);
+}

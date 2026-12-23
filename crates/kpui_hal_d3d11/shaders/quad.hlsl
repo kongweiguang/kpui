@@ -92,6 +92,8 @@ float4 ps_main(QuadVertex input) : SV_Target0 {
     float4 background = lerp(unpack_premul_rgba(input.bg_a),
                              unpack_premul_rgba(input.bg_b),
                              saturate(input.local_px.y / max(input.size_px.y, 1.0)));
-    float4 source = lerp(unpack_premul_rgba(input.border_color), background, inner_coverage);
-    return source * outer_coverage;
+    // Disjoint fill/border coverage keeps rounded corner AA identical to the CPU scalar reference.
+    float fill_coverage = min(inner_coverage, outer_coverage);
+    float border_coverage = max(outer_coverage - fill_coverage, 0.0);
+    return background * fill_coverage + unpack_premul_rgba(input.border_color) * border_coverage;
 }

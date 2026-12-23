@@ -82,3 +82,96 @@ fn unchanged_observed_outputs_stop_parent_measure_propagation() {
         crate::LayoutWork::LOCAL_REFRESH
     );
 }
+
+#[test]
+fn zero_and_nonzero_gap_flex_partitions_preserve_exact_edges_across_scales() {
+    for horizontal in [true, false] {
+        for gap in [0.0_f32, 8.0] {
+            for count in [2_usize, 3, 10, 100] {
+                for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    assert_flex_partition_case(horizontal, gap, count, scale);
+                }
+            }
+        }
+    }
+}
+
+/// Checks every sibling edge and the terminal parent edge for one flex partition fixture.
+fn assert_flex_partition_case(horizontal: bool, gap: f32, count: usize, scale: f64) {
+    let scale_factor = ScaleFactor::new(scale).unwrap();
+    let child_extents: Vec<f32> = (0..count).map(|i| 10.0 + (i % 5) as f32 * 3.0).collect();
+    let total = child_extents.iter().sum::<f32>() + gap * count.saturating_sub(1) as f32;
+    let (root_w, root_h, display) = if horizontal {
+        (total, 24.0, DisplayMode::FlexRow)
+    } else {
+        (24.0, total, DisplayMode::FlexCol)
+    };
+    let mut nodes = vec![
+        LayoutNode::new(Size::new(Px(0.0), Px(0.0)))
+            .with_style(
+                LayoutStyle::new()
+                    .with_display(display)
+                    .with_gap(Px(gap))
+                    .with_width(Sizing::Fixed(Px(root_w)))
+                    .with_height(Sizing::Fixed(Px(root_h))),
+                1,
+            )
+            .with_children((1..=count).collect()),
+    ];
+    for &extent in &child_extents {
+        let (w, h) = if horizontal {
+            (extent, 20.0)
+        } else {
+            (20.0, extent)
+        };
+        nodes.push(
+            LayoutNode::new(Size::new(Px(w), Px(h))).with_style(
+                LayoutStyle::new()
+                    .with_width(Sizing::Fixed(Px(w)))
+                    .with_height(Sizing::Fixed(Px(h))),
+                2,
+            ),
+        );
+    }
+    let tree = LayoutTree::new(nodes, 0).unwrap();
+    let constraints = Constraints::tight(Size::new(Px(root_w), Px(root_h))).unwrap();
+    let result = LayoutEngine::default()
+        .layout(&tree, constraints, scale_factor, None)
+        .unwrap();
+    let mut cursor = 0.0_f64;
+    let mut prev_end = None;
+    for (pos, extent) in child_extents.iter().copied().enumerate() {
+        let r = result.physical_bounds()[pos + 1];
+        let (start, size) = if horizontal {
+            (r.origin.x.0, r.size.width.0)
+        } else {
+            (r.origin.y.0, r.size.height.0)
+        };
+        assert!(
+            size > 0,
+            "axis={horizontal} gap={gap} n={count} scale={scale} i={pos}"
+        );
+        assert_eq!(start, scale_factor.snap_edge(cursor).unwrap().0);
+        assert_eq!(
+            start + size,
+            scale_factor
+                .snap_edge(cursor + f64::from(extent))
+                .unwrap()
+                .0
+        );
+        if gap == 0.0
+            && let Some(prev) = prev_end
+        {
+            assert_eq!(start, prev);
+        }
+        prev_end = Some(start + size);
+        cursor += f64::from(extent) + if pos + 1 < count { f64::from(gap) } else { 0.0 };
+    }
+    let root = result.physical_bounds()[0];
+    let root_end = if horizontal {
+        root.origin.x.0 + root.size.width.0
+    } else {
+        root.origin.y.0 + root.size.height.0
+    };
+    assert_eq!(prev_end, Some(root_end));
+}

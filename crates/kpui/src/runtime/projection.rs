@@ -12,6 +12,8 @@ use super::{InteractionProjection, RuntimeError};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TileGeometry {
+    pub(super) logical_width: Px,
+    pub(super) logical_height: Px,
     pub(super) origin_x: i32,
     pub(super) origin_y: i32,
     pub(super) width: i32,
@@ -84,6 +86,8 @@ pub(super) fn tile_geometry(
     let y0 = snap_edge(scale, top)?;
     let y1 = snap_edge(scale, bottom)?;
     Ok(TileGeometry {
+        logical_width: Px((right - left) as f32),
+        logical_height: Px((bottom - top) as f32),
         origin_x: x0,
         origin_y: y0,
         width: x1.saturating_sub(x0),
@@ -107,7 +111,7 @@ pub(super) fn append_scope_projection(
             kpui_kernel::ReconcileError::StaleScope,
         ))?;
     let tree = build_scope_tree(context, scope, slots)?;
-    let constraints = Constraints::tight(Size::new(Px(tile.width as f32), Px(tile.height as f32)))
+    let constraints = Constraints::tight(Size::new(tile.logical_width, tile.logical_height))
         .map_err(RuntimeError::Layout)?;
     let layout = engine
         .layout(&tree, constraints, context.scale, context.text_backend)
@@ -339,12 +343,12 @@ fn intrinsic_size(
     }
 }
 
-/// Projects one snapped device rectangle to the legacy quad ABI without per-node allocation.
+/// Projects one snapped device rectangle without fabricating area for empty geometry.
 fn project_quad(bounds: Rect<DevicePx>, color: Color) -> kpui_scene::QuadInstance {
     let x = bounds.origin.x.0 as f32;
     let y = bounds.origin.y.0 as f32;
-    let width = (bounds.size.width.0 as f32).max(1.0);
-    let height = (bounds.size.height.0 as f32).max(1.0);
+    let width = bounds.size.width.0.max(0) as f32;
+    let height = bounds.size.height.0.max(0) as f32;
     kpui_scene::QuadInstance::solid_rect([x, y, width, height], color)
 }
 

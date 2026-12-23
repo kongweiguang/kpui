@@ -69,16 +69,16 @@ impl<T> DeferredPlatformQueue<T> {
         Ok(())
     }
 
-    /// Replaces an equivalent queued item, or appends it when capacity allows.
+    /// Replaces only an adjacent equivalent queued item so discrete events never reorder.
     pub(crate) fn push_coalesced(
         &mut self,
         item: T,
-        equivalent: impl FnMut(&T) -> bool,
+        equivalent: impl FnOnce(&T) -> bool,
     ) -> Result<(), T> {
-        if let Some(index) = self.entries.iter().position(equivalent)
-            && let Some(existing) = self.entries.get_mut(index)
+        if let Some(last) = self.entries.back_mut()
+            && equivalent(last)
         {
-            *existing = item;
+            *last = item;
             return Ok(());
         }
         self.push(item)

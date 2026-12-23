@@ -160,14 +160,24 @@ mod com {
         _effect: usize,
         _bitmap_interpolation: usize,
         _border_mode: usize,
-        set_clip_rect: unsafe extern "system" fn(*mut VisualInterface, *const D2dRect) -> HResult,
         _set_clip_object: usize,
+        set_clip_rect: unsafe extern "system" fn(*mut VisualInterface, *const D2dRect) -> HResult,
         _set_content: usize,
         _add_visual: usize,
         _remove_visual: usize,
         _remove_all_visuals: usize,
         _composite_mode: usize,
     }
+
+    // Locks IDCompositionVisual MSVC COM slot indices so rectangle clipping never hits SetClip(IDCompositionClip*).
+    const _: () = {
+        use core::mem::{offset_of, size_of};
+        const PTR: usize = size_of::<*const ()>();
+        assert!(offset_of!(VisualVTable, _border_mode) == 12 * PTR);
+        assert!(offset_of!(VisualVTable, _set_clip_object) == 13 * PTR);
+        assert!(offset_of!(VisualVTable, set_clip_rect) == 14 * PTR);
+        assert!(offset_of!(VisualVTable, _set_content) == 15 * PTR);
+    };
 
     #[repr(C)]
     struct DeviceInterface {

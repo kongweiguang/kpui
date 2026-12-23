@@ -263,32 +263,12 @@ fn snap_row_children(
     physical: &mut [Rect<DevicePx>],
 ) -> Result<(), LayoutError> {
     let children = &tree.nodes[parent].children;
-    if children.is_empty() {
-        return Ok(());
-    }
     let gap = tree.nodes[parent].style.gap().0;
-    let start = Px(states[children[0]].x);
-    let mut spans = Vec::with_capacity(children.len() * 2);
-    for (position, child) in children.iter().enumerate() {
-        spans.push(Px(states[*child].width));
-        if position + 1 < children.len() {
-            spans.push(Px(gap));
-        }
-    }
     let terminal =
         Px(states[parent].x + states[parent].width - tree.nodes[parent].style.padding().right.0);
-    let last = children[children.len() - 1];
-    let fills_parent = (states[last].x + states[last].width - terminal.0).abs() <= 1e-4;
-    let mut edges = Vec::new();
-    if fills_parent {
-        snap_partition_edges_anchored(scale, start, &spans, terminal, &mut edges)?;
-    } else {
-        snap_partition_edges(scale, start, &spans, &mut edges)?;
-    }
+    let edges = snap_axis_partition(children, states, gap, terminal, scale, true)?;
     for (position, child) in children.iter().copied().enumerate() {
-        let edge_index = if gap == 0.0 { position } else { position * 2 };
-        let left = edges[edge_index];
-        let right = edges[edge_index + 1];
+        let (left, right) = edges[position];
         let top = scale
             .snap_edge(f64::from(states[child].y))
             .map_err(|_| LayoutError::ConstraintViolation)?;
@@ -309,32 +289,12 @@ fn snap_column_children(
     physical: &mut [Rect<DevicePx>],
 ) -> Result<(), LayoutError> {
     let children = &tree.nodes[parent].children;
-    if children.is_empty() {
-        return Ok(());
-    }
     let gap = tree.nodes[parent].style.gap().0;
-    let start = Px(states[children[0]].y);
-    let mut spans = Vec::with_capacity(children.len() * 2);
-    for (position, child) in children.iter().enumerate() {
-        spans.push(Px(states[*child].height));
-        if position + 1 < children.len() {
-            spans.push(Px(gap));
-        }
-    }
     let terminal =
         Px(states[parent].y + states[parent].height - tree.nodes[parent].style.padding().bottom.0);
-    let last = children[children.len() - 1];
-    let fills_parent = (states[last].y + states[last].height - terminal.0).abs() <= 1e-4;
-    let mut edges = Vec::new();
-    if fills_parent {
-        snap_partition_edges_anchored(scale, start, &spans, terminal, &mut edges)?;
-    } else {
-        snap_partition_edges(scale, start, &spans, &mut edges)?;
-    }
+    let edges = snap_axis_partition(children, states, gap, terminal, scale, false)?;
     for (position, child) in children.iter().copied().enumerate() {
-        let edge_index = if gap == 0.0 { position } else { position * 2 };
-        let top = edges[edge_index];
-        let bottom = edges[edge_index + 1];
+        let (top, bottom) = edges[position];
         let left = scale
             .snap_edge(f64::from(states[child].x))
             .map_err(|_| LayoutError::ConstraintViolation)?;
@@ -344,6 +304,63 @@ fn snap_column_children(
         physical[child] = device_rect(left, top, right, bottom)?;
     }
     Ok(())
+}
+
+/// Builds a single gap-consistent main-axis partition so zero gaps never shift sibling edge indices.
+fn snap_axis_partition(
+    children: &[usize],
+    states: &[NodeState],
+    gap: f32,
+    terminal: Px,
+    scale: ScaleFactor,
+    horizontal: bool,
+) -> Result<Vec<(DevicePx, DevicePx)>, LayoutError> {
+    if children.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_gap = gap > 0.0;
+    let start_coord = |index: usize| {
+        if horizontal {
+            states[index].x
+        } else {
+            states[index].y
+        }
+    };
+    let extent = |index: usize| {
+        if horizontal {
+            states[index].width
+        } else {
+            states[index].height
+        }
+    };
+    let start = Px(start_coord(children[0]));
+    let span_cap = if has_gap {
+        children.len() * 2
+    } else {
+        children.len()
+    };
+    let mut spans = Vec::with_capacity(span_cap);
+    for (position, child) in children.iter().enumerate() {
+        spans.push(Px(extent(*child)));
+        if has_gap && position + 1 < children.len() {
+            spans.push(Px(gap));
+        }
+    }
+    let last = children[children.len() - 1];
+    let fills_parent = (start_coord(last) + extent(last) - terminal.0).abs() <= 1e-4;
+    let mut edges = Vec::new();
+    if fills_parent {
+        snap_partition_edges_anchored(scale, start, &spans, terminal, &mut edges)?;
+    } else {
+        snap_partition_edges(scale, start, &spans, &mut edges)?;
+    }
+    let stride = if has_gap { 2 } else { 1 };
+    let mut pairs = Vec::with_capacity(children.len());
+    for position in 0..children.len() {
+        let edge_index = position * stride;
+        pairs.push((edges[edge_index], edges[edge_index + 1]));
+    }
+    Ok(pairs)
 }
 
 /// Snaps overlapping and absolute child rectangles independently at their shared logical edges.

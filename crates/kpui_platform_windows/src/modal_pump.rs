@@ -23,26 +23,32 @@ pub(crate) struct ModalTick {
 }
 
 /// State for the nested `WM_ENTERSIZEMOVE` through `WM_EXITSIZEMOVE` interval.
+///
+/// Tracks intermediate reflow consumption separately from the final outer-loop extent so a timer
+/// tick firing right before `WM_EXITSIZEMOVE` never drops the final resize notification.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModalPump {
     in_interactive_resize: bool,
     outer_phase: OuterPhase,
-    coalesced_extent: Option<(u32, u32)>,
+    pending_reflow_extent: Option<(u32, u32)>,
+    latest_extent: Option<(u32, u32)>,
     wake_armed: bool,
     presentation_reflows: u64,
 }
 
 impl ModalPump {
-    /// Enters resize mode and resets only the per-drag coalesced extent.
+    /// Enters resize mode and resets both per-drag extent slots.
     pub(crate) fn enter_size_move(&mut self) {
         self.in_interactive_resize = true;
-        self.coalesced_extent = None;
+        self.pending_reflow_extent = None;
+        self.latest_extent = None;
     }
 
     /// Stores a target extent without running layout, paint, or application callbacks.
     pub(crate) fn observe_size(&mut self, width: u32, height: u32) {
         if self.in_interactive_resize {
-            self.coalesced_extent = Some((width, height));
+            self.pending_reflow_extent = Some((width, height));
+            self.latest_extent = Some((width, height));
         }
     }
 
@@ -63,7 +69,7 @@ impl ModalPump {
         }
         let wake_pending = self.wake_armed;
         let extent = if self.outer_phase == OuterPhase::Idle {
-            self.coalesced_extent.take()
+            self.pending_reflow_extent.take()
         } else {
             None
         };
@@ -76,10 +82,11 @@ impl ModalPump {
         })
     }
 
-    /// Leaves resize mode and returns the final coalesced extent for outer-loop delivery.
+    /// Leaves resize mode and returns the final observed extent for outer-loop delivery.
     pub(crate) fn exit_size_move(&mut self) -> Option<(u32, u32)> {
         self.in_interactive_resize = false;
-        self.coalesced_extent.take()
+        self.pending_reflow_extent = None;
+        self.latest_extent.take()
     }
 
     /// Returns whether an interactive resize timer is still active.
@@ -119,9 +126,13 @@ mod tests {
         let wake_tick = pump.timer_tick().unwrap();
         assert!(wake_tick.wake_pending);
         assert_eq!(wake_tick.extent, Some((1_280, 768)));
+        // Final extent must survive intermediate reflow ticks so the outer runtime still resizes.
+        assert_eq!(pump.exit_size_move(), Some((1_280, 768)));
         assert_eq!(pump.exit_size_move(), None);
         assert!(!pump.is_active());
         assert_eq!(pump.timer_tick(), None);
+        pump.enter_size_move();
+        assert_eq!(pump.exit_size_move(), None);
     }
 
     /// Confirms the timer remains repeating across modal ticks until the exit transition.

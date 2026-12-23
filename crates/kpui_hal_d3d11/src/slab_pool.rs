@@ -167,6 +167,19 @@ impl StructuredBufferPool {
         self.ledger.active_unretired_bytes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn reserved_count(&self) -> usize {
+        self.buffers.iter().filter(|buffer| buffer.reserved).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_pinned_count(&self) -> u32 {
+        self.buffers
+            .iter()
+            .map(|buffer| self.ledger.pin_count(buffer.lease.id()))
+            .sum()
+    }
+
     /// Moves all resident allocations into the device-lost orphan bucket and reclaims unpinned buffers.
     pub fn on_device_lost(&mut self) -> Result<(), RenderError> {
         let generation = self.ledger.device_generation();
