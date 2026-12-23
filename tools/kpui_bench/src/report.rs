@@ -138,10 +138,18 @@ fn push_scenario(out: &mut String, value: &ScenarioReport) {
     } else {
         out.push_str("null");
     }
+    out.push_str(",\"structural_bytes\":");
+    let _ = write!(out, "{}", value.committed_heap_bytes);
+    out.push_str(",\"total_heap_bytes\":");
+    let _ = write!(
+        out,
+        "{}",
+        value
+            .committed_heap_bytes
+            .saturating_add(value.peak_staging_bytes)
+    );
     out.push('}');
 }
-
-/// Appends machine-readable failures with escaped stable codes and details.
 fn push_errors(out: &mut String, errors: &[GateError]) {
     out.push_str(",\"errors\":[");
     for (index, error) in errors.iter().enumerate() {
@@ -268,7 +276,11 @@ impl Metadata {
             cpu_and_gpu_adapter: format!("CPU={cpu}; GPU=not queried (headless); WARP=not queried"),
             power_profile: "not queried".to_owned(),
             viewport_px_and_scale: "1440x900 px @ 1.25x".to_owned(),
-            dataset_id_and_seed: "kpui-bench-wp02-baseline; seed=0".to_owned(),
+            dataset_id_and_seed: if scenario.is_some_and(|value| value.name == "stress_10k_240hz") {
+                "kpui-stress-10k-250x40; seed=0".to_owned()
+            } else {
+                "kpui-bench-wp02-baseline; seed=0".to_owned()
+            },
             warmup_frames,
             sample_count,
             percentile_method: "nearest-rank: ceil(p*N)-1".to_owned(),

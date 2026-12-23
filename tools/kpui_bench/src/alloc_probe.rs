@@ -22,6 +22,9 @@ pub(crate) struct CountingAlloc {
     peak_live_bytes: AtomicU64,
     committed_heap_bytes: AtomicU64,
     peak_staging_bytes: AtomicU64,
+    window_baseline_bytes: AtomicU64,
+    window_live_peak_bytes: AtomicU64,
+    window_tracking: AtomicBool,
     window_active: AtomicBool,
 }
 
@@ -38,6 +41,9 @@ impl CountingAlloc {
             peak_live_bytes: AtomicU64::new(0),
             committed_heap_bytes: AtomicU64::new(0),
             peak_staging_bytes: AtomicU64::new(0),
+            window_baseline_bytes: AtomicU64::new(0),
+            window_live_peak_bytes: AtomicU64::new(0),
+            window_tracking: AtomicBool::new(false),
             window_active: AtomicBool::new(false),
         }
     }
@@ -54,10 +60,21 @@ impl CountingAlloc {
             peak_live_bytes: self.peak_live_bytes.load(Ordering::Acquire),
             committed_heap_bytes: self.committed_heap_bytes.load(Ordering::Acquire),
             peak_staging_bytes: self.peak_staging_bytes.load(Ordering::Acquire),
+            window_live_peak_bytes: self.window_live_peak_bytes.load(Ordering::Acquire),
         }
     }
 
-    /// Starts an isolated warm window after fixture setup and uses current live bytes as its committed baseline.
+    /// Resets fixture-local live-heap high-water tracking around an external baseline.
+    pub(crate) fn reset_window_peak(&self, baseline_bytes: u64) {
+        let current = self.live_bytes.load(Ordering::Acquire);
+        self.window_baseline_bytes
+            .store(baseline_bytes, Ordering::Release);
+        self.window_live_peak_bytes
+            .store(current.saturating_sub(baseline_bytes), Ordering::Release);
+        self.window_tracking.store(true, Ordering::Release);
+    }
+
+    /// Starts an isolated warm allocation window using current live bytes as its committed baseline.
     pub(crate) fn begin_window(&self) -> Result<(), String> {
         self.window_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -80,11 +97,17 @@ impl CountingAlloc {
     /// Ends the measured window after all samples and allocator deltas have been captured.
     pub(crate) fn end_window(&self) {
         self.window_active.store(false, Ordering::Release);
+        self.window_tracking.store(false, Ordering::Release);
     }
 
     /// Updates absolute and staging high-water marks after a successful allocation-side mutation.
     fn observe_live_bytes(&self, live: u64) {
         self.peak_live_bytes.fetch_max(live, Ordering::Relaxed);
+        if self.window_tracking.load(Ordering::Acquire) {
+            let baseline = self.window_baseline_bytes.load(Ordering::Acquire);
+            self.window_live_peak_bytes
+                .fetch_max(live.saturating_sub(baseline), Ordering::Relaxed);
+        }
         if self.window_active.load(Ordering::Acquire) {
             let committed = self.committed_heap_bytes.load(Ordering::Acquire);
             self.peak_staging_bytes
@@ -182,6 +205,7 @@ pub(crate) struct AllocSnapshot {
     pub(crate) peak_live_bytes: u64,
     pub(crate) committed_heap_bytes: u64,
     pub(crate) peak_staging_bytes: u64,
+    pub(crate) window_live_peak_bytes: u64,
 }
 
 impl AllocSnapshot {

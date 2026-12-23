@@ -4,6 +4,7 @@
 //! Scenario dispatch, active WP-02 workload declarations, and shared benchmark reports.
 
 mod contract_baseline;
+mod stress_10k;
 mod virtual_1m_init;
 mod warm_emit_commit;
 
@@ -57,11 +58,12 @@ pub(crate) fn run_named_scenario(
     match name {
         "contract_baseline" => contract_baseline::run(allocator),
         "warm_emit_commit" => warm_emit_commit::run(allocator),
+        "stress_10k_240hz" => stress_10k::run(allocator),
         "virtual_1m_init" => virtual_1m_init::run(),
         other => Err(ScenarioError {
             code: "scenario_not_active",
             message: format!(
-                "scenario '{other}' is not active in this work package (active: contract_baseline, warm_emit_commit, virtual_1m_init)"
+                "scenario '{other}' is not active in this work package (active: contract_baseline, warm_emit_commit, virtual_1m_init, stress_10k_240hz)"
             ),
         }),
     }
@@ -174,7 +176,7 @@ mod tests {
     #[test]
     fn inactive_scenario_returns_stable_error_code() {
         let allocator = CountingAlloc::new();
-        let error = run_named_scenario("stress_10k_240hz", &allocator).unwrap_err();
+        let error = run_named_scenario("virtual_1m_splice", &allocator).unwrap_err();
         assert_eq!(error.code, "scenario_not_active");
     }
 }
