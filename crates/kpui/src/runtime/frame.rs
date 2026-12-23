@@ -57,9 +57,10 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
             interaction: &interaction,
         };
         let mut quads = Vec::with_capacity(self.kernel.live_slot_count());
+        let columns = if self.scopes.len() <= 1 { 1 } else { 25 };
         for scope_index in 0..self.scopes.len() {
             let scope = self.scopes[scope_index];
-            let tile = super::projection::tile_geometry(viewport, scale, scope_index, 25)?;
+            let tile = super::projection::tile_geometry(viewport, scale, scope_index, columns)?;
             let first_quad = quads.len();
             super::projection::append_scope_projection(
                 &mut self.layout.engine,
