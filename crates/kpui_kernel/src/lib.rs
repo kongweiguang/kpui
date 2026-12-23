@@ -37,7 +37,7 @@ pub use phase::{
     select_post_commit_phase,
 };
 pub use reconcile::{Kernel, ReconcileError, ReconcileHooks, SlotWriter, StagedChunk};
-pub use registry::{ComponentCommit, Registry, TransactionOutcome, TxBatch};
+pub use registry::{ActionDispatchError, ComponentCommit, Registry, TransactionOutcome, TxBatch};
 pub use route::{RouteArena, SignalArena};
 pub use slot::{
     ACTION_BINDING_BYTES, BoundAction, MAX_SLOTS_PER_SCOPE, PropBinding, REGULAR_PAGE_SLOTS,

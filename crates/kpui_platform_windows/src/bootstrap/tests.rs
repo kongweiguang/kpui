@@ -10,6 +10,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+/// Rejects a stale raw-window handle request through the host's generation-checked lookup.
+#[cfg(windows)]
+#[test]
+fn raw_window_handle_bridge_rejects_an_undefined_generation() {
+    let host = super::Win32PlatformHost::new();
+    let stale = kpui_types::WindowId::INVALID;
+    assert_eq!(
+        host.window_raw_handle(stale),
+        Err(PlatformError::UnknownWindow(stale))
+    );
+}
+
 /// Validates the full ordered lifecycle, rejects skipped states, and reuses a new generation.
 #[test]
 fn window_arena_enforces_eight_states_and_generation_reuse() {

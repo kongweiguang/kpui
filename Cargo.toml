@@ -29,6 +29,7 @@ members = [
     "tools/kpui_bench",
     "tools/kpui_mcp",
     "examples/hello_counter",
+    "examples/stress_10k_240hz",
 ]
 default-members = ["crates/kpui", "examples/hello_counter"]
 

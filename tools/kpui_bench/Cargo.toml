@@ -10,6 +10,7 @@ publish.workspace = true
 description = "Standalone binary-size, steady-state allocation, workspace policy, and docs verification gate"
 
 [dependencies]
+kpui = { workspace = true, default-features = false }
 kpui_types.workspace = true
 kpui_style.workspace = true
 kpui_kernel.workspace = true

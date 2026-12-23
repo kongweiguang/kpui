@@ -2,22 +2,23 @@
 
 //! Atomic multi-domain reducer batches and reverse-order checkpoint rollback.
 
-use super::Registry;
+use super::{ActionDispatchError, Registry};
 use crate::context::{Effect, ReduceError};
 use crate::driver::DomainHandle;
+use crate::reconcile::Kernel;
 use crate::store::StoreState;
 use crate::subscription::DomainId;
 use crate::tx::{CommittedDomainSnapshot, Tx};
 use core::any::Any;
-use core::num::NonZeroU64;
-use kpui_types::TopicId;
+use core::num::{NonZeroU32, NonZeroU64};
+use kpui_types::{ScopeId, TopicId};
 use std::sync::Arc;
 
 #[derive(Debug)]
 struct StagedCommand {
     registry_id: NonZeroU64,
     domain_index: u32,
-    domain_generation: core::num::NonZeroU32,
+    domain_generation: NonZeroU32,
     msg: Box<dyn Any>,
 }
 
@@ -43,6 +44,22 @@ impl TxBatch {
             domain_index: domain.index,
             domain_generation: domain.generation,
             msg: Box::new(msg),
+        });
+    }
+
+    /// Appends an already decoded message after its route and domain generations were checked.
+    fn push_erased(
+        &mut self,
+        registry_id: NonZeroU64,
+        domain_index: u32,
+        domain_generation: NonZeroU32,
+        msg: Box<dyn Any>,
+    ) {
+        self.commands.push(StagedCommand {
+            registry_id,
+            domain_index,
+            domain_generation,
+            msg,
         });
     }
 
@@ -102,6 +119,56 @@ impl Registry {
         let mut batch = TxBatch::new();
         batch.push(domain, msg);
         self.execute_transaction(batch)
+    }
+
+    /// Dispatches one binding from a slot in the committed scope and runs its typed reducer transactionally.
+    ///
+    /// `binding_index` is zero based within the selected slot's committed action range. The bridge
+    /// checks scope ownership, route generation, domain generation, and typed payload validity before
+    /// handing the decoded message to the same rollback-safe transaction path as `dispatch`.
+    pub fn dispatch_committed_slot(
+        &mut self,
+        kernel: &Kernel,
+        scope: ScopeId,
+        slot_index: usize,
+        binding_index: usize,
+    ) -> Result<TransactionOutcome, ActionDispatchError> {
+        let slots = kernel
+            .committed_scope_slots(scope)
+            .ok_or(ActionDispatchError::StaleScope)?;
+        if slots.get(slot_index).is_none() {
+            return Err(ActionDispatchError::InvalidSlot);
+        }
+        let (scope_registry, route_id, raw_payload) = kernel
+            .committed_action_binding(scope, slot_index, binding_index)
+            .ok_or(ActionDispatchError::MissingBinding)?;
+        if scope_registry != Some(self.registry_id) {
+            return Err(ActionDispatchError::ForeignRegistry);
+        }
+
+        let (domain_index, domain_generation, message) = {
+            let route = self
+                .routes
+                .get(route_id)
+                .ok_or(ActionDispatchError::StaleRoute)?;
+            let domain = self
+                .domains
+                .get(route.target_domain as usize)
+                .ok_or(ActionDispatchError::StaleRoute)?;
+            if domain.generation != route.target_generation
+                || domain.msg_type != route.target_message_type
+            {
+                return Err(ActionDispatchError::StaleRoute);
+            }
+            let message = (route.decode)(route.decoder.as_ref(), raw_payload)
+                .ok_or(ActionDispatchError::InvalidPayload)?;
+            (route.target_domain, route.target_generation, message)
+        };
+
+        let mut batch = TxBatch::new();
+        batch.push_erased(self.registry_id, domain_index, domain_generation, message);
+        self.execute_transaction(batch)
+            .map_err(ActionDispatchError::Reduce)
     }
 
     /// Runs ordered reducers and restores each touched domain once on any failure.

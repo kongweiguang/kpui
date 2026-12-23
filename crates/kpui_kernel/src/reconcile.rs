@@ -325,6 +325,29 @@ impl Kernel {
         )
     }
 
+    /// Returns one committed action descriptor without exposing its private ABI record.
+    pub(crate) fn committed_action_binding(
+        &self,
+        scope: ScopeId,
+        slot_index: usize,
+        binding_index: usize,
+    ) -> Option<(Option<RegistryId>, kpui_types::RouteId, u64)> {
+        let record = self.scopes.get(scope)?;
+        let slot = self.committed_scope_slots(scope)?.get(slot_index)?;
+        if slot.binding == Slot::NONE_INDEX {
+            return None;
+        }
+        let start = (slot.binding & 0xffff) as usize;
+        let count = (slot.binding >> 16) as usize;
+        if binding_index >= count {
+            return None;
+        }
+        let end = start.checked_add(count)?;
+        let bindings = record.committed.payloads.actions().get(start..end)?;
+        let action = bindings.get(binding_index)?;
+        Some((record.registry_id, action.route, action.payload))
+    }
+
     /// Iterates every live scope handle without allocating.
     pub fn committed_scopes(&self) -> impl Iterator<Item = ScopeId> + '_ {
         self.scopes.iter()

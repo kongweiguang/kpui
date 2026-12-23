@@ -256,7 +256,7 @@ impl PhaseGuard {
     }
 
     /// Advances the checked graph, rejecting reentry while callback depth is nonzero.
-    pub(crate) fn advance_to(&mut self, requested: Phase) -> Result<(), PhaseError> {
+    pub fn advance_to(&mut self, requested: Phase) -> Result<(), PhaseError> {
         if self.callback_depth > 0 {
             return Err(PhaseError::ProhibitedReentry {
                 current: self.current,
@@ -439,6 +439,29 @@ mod tests {
             select_post_commit_phase(PostCommitInput::new()),
             Phase::Idle
         );
+    }
+
+    /// Checks that public advancement rejects illegal edges without changing the current phase.
+    #[test]
+    fn public_advance_to_enforces_the_legal_transition_table() {
+        let mut guard = PhaseGuard::new();
+        assert_eq!(
+            guard.advance_to(Phase::Reduce),
+            Err(PhaseError::IllegalTransition {
+                from: Phase::Idle,
+                to: Phase::Reduce,
+            })
+        );
+        assert_eq!(guard.current(), Phase::Idle);
+        assert_eq!(guard.advance_to(Phase::Dispatch), Ok(()));
+        assert_eq!(
+            guard.advance_to(Phase::Commit),
+            Err(PhaseError::IllegalTransition {
+                from: Phase::Dispatch,
+                to: Phase::Commit,
+            })
+        );
+        assert_eq!(guard.current(), Phase::Dispatch);
     }
 
     #[test]

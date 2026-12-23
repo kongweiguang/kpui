@@ -13,6 +13,20 @@ fn warp_adapter_detection_covers_pci_and_software_flag() {
     assert!(!is_warp_adapter(0x10de, 0x2684, false));
 }
 
+/// Checks a shared ledger clone permits preparing while the backend remains mutably borrowed.
+#[test]
+fn shared_ledger_separates_frame_resource_and_backend_borrows() {
+    let mut backend = D3D11Backend::new();
+    let ledger = backend.shared_ledger();
+    assert_eq!(ledger.id(), backend.ledger().id());
+
+    let mut resources = kpui_render::FrameResources::new(&ledger);
+    let plan = kpui_scene::FramePlan::default();
+    let frame = kpui_render::RenderBackend::prepare(&mut backend, &plan, &mut resources)
+        .expect("empty plan should prepare against the shared ledger");
+    assert_eq!(frame.revision(), plan.revision());
+}
+
 /// Non-Windows builds retain deterministic metadata without a D3D compiler DLL dependency.
 #[cfg(not(windows))]
 #[test]

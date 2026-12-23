@@ -224,6 +224,12 @@ impl Win32PlatformHost {
             .and_then(|arena| arena.native_handle(window).ok().flatten())
             .ok_or(PlatformError::UnknownWindow(window))
     }
+
+    /// Returns the native handle only when the supplied window generation is still live.
+    #[cfg(windows)]
+    pub fn window_raw_handle(&self, window: WindowId) -> Result<isize, PlatformError> {
+        self.native_handle(window)
+    }
 }
 
 impl Default for Win32PlatformHost {

@@ -133,6 +133,33 @@ impl FramePlan {
         self
     }
 
+    /// Replaces one quad without reallocating or changing the stable table layout.
+    pub fn update_quad_in_place(&mut self, index: usize, quad: QuadInstance) -> bool {
+        let Some(current) = self.quads.get_mut(index) else {
+            return false;
+        };
+        *current = quad;
+        true
+    }
+
+    /// Returns mutable access to the existing quad table for warmed frame updates.
+    pub fn quads_mut(&mut self) -> &mut [QuadInstance] {
+        &mut self.quads
+    }
+
+    /// Replaces damage with one valid rectangle while reusing the warmed vector capacity.
+    pub fn set_damage_in_place(&mut self, rect: DamageRect) {
+        self.damage.clear();
+        if !rect.is_empty() {
+            self.damage.push(rect);
+        }
+    }
+
+    /// Advances the scene revision without replacing the frame plan or its backing buffers.
+    pub fn advance_revision_in_place(&mut self) {
+        self.revision = self.revision.next();
+    }
+
     /// Returns the target physical viewport size.
     #[must_use]
     pub const fn viewport(&self) -> Size<DevicePx> {

@@ -104,10 +104,61 @@ struct DomainEntry {
     model: Option<Box<dyn ErasedDomain>>,
 }
 
+/// Error returned when a committed action cannot pass ownership, generation, or payload checks.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionDispatchError {
+    /// The supplied scope is no longer committed in the kernel.
+    StaleScope,
+    /// The committed scope or action belongs to another registry.
+    ForeignRegistry,
+    /// The requested slot is outside the committed scope.
+    InvalidSlot,
+    /// The slot does not contain the requested action binding.
+    MissingBinding,
+    /// The committed route generation is no longer registered.
+    StaleRoute,
+    /// The registered typed payload decoder rejected the stored payload.
+    InvalidPayload,
+    /// The target reducer rejected the decoded message or transaction.
+    Reduce(ReduceError),
+}
+
+impl fmt::Display for ActionDispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleScope => f.write_str("committed action scope is stale"),
+            Self::ForeignRegistry => f.write_str("committed action belongs to another registry"),
+            Self::InvalidSlot => f.write_str("committed action slot is out of bounds"),
+            Self::MissingBinding => f.write_str("committed action binding is out of bounds"),
+            Self::StaleRoute => f.write_str("committed action route is stale"),
+            Self::InvalidPayload => f.write_str("committed action payload is invalid"),
+            Self::Reduce(error) => write!(f, "committed action reducer failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ActionDispatchError {}
+
+type RoutePayloadDecoder = fn(&dyn Any, u64) -> Option<Box<dyn Any>>;
+
+/// Decodes an erased route payload through the concrete decoder registered for its payload type.
+fn decode_route_payload<P: crate::context::ActionPayload, M: 'static>(
+    decoder: &dyn Any,
+    raw: u64,
+) -> Option<Box<dyn Any>> {
+    let payload = P::decode_u64(raw)?;
+    let decode = decoder.downcast_ref::<fn(P) -> M>()?;
+    Some(Box::new(decode(payload)))
+}
+
 #[derive(Debug)]
 struct ActiveRoute {
-    _target_domain: u32,
-    _decode_fn: Box<dyn Any>,
+    target_domain: u32,
+    target_generation: NonZeroU32,
+    target_message_type: TypeId,
+    decoder: Box<dyn Any>,
+    decode: RoutePayloadDecoder,
 }
 
 /// Unified owner for domain state, independent routes, component drivers, and subscriptions.
@@ -225,8 +276,11 @@ impl Registry {
             return Err(crate::context::RegisterError::StaleTarget);
         }
         let active = ActiveRoute {
-            _target_domain: target.domain_index,
-            _decode_fn: Box::new(decode),
+            target_domain: target.domain_index,
+            target_generation: target.generation,
+            target_message_type: TypeId::of::<M>(),
+            decoder: Box::new(decode),
+            decode: decode_route_payload::<P, M>,
         };
         let id = self
             .routes

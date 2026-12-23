@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "stress_10k_240hz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kpui = { workspace = true, features = ["desktop", "gpu", "text-native", "kit"] }
+
+[lints]
+workspace = true

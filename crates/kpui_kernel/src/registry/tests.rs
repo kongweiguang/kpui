@@ -2,6 +2,7 @@
 
 //! Unit tests for multi-domain rollback, pre-tx snapshot reads, foreign `Registry` isolation, and independent route generation recycling.
 
+mod committed_dispatch;
 mod committed_state;
 
 use super::*;

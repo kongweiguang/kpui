@@ -4,9 +4,41 @@
 
 use crate::*;
 use kpui_types::{
-    Affine2D, ClipId, Color, DevicePx, GlyphCacheId, Point, Rect, Size, SurfaceId, TransformId,
+    Affine2D, ClipId, Color, DevicePx, GlyphCacheId, Point, Rect, Revision, Size, SurfaceId,
+    TransformId,
 };
 use std::num::NonZeroU64;
+
+/// Checks in-place quad, damage, and revision updates preserve warmed frame storage.
+#[test]
+fn frame_plan_in_place_updates_reuse_warmed_buffers() {
+    let initial = QuadInstance::solid_rect([0.0, 0.0, 4.0, 4.0], Color::WHITE);
+    let updated = QuadInstance::solid_rect([1.0, 2.0, 5.0, 6.0], Color::WHITE);
+    let mut plan = FramePlan::new(
+        Size::new(DevicePx(100), DevicePx(80)),
+        Color::TRANSPARENT,
+        Revision(10),
+    )
+    .with_quads(vec![initial]);
+
+    assert!(plan.update_quad_in_place(0, updated));
+    assert!(!plan.update_quad_in_place(1, initial));
+    assert_eq!(plan.quads()[0], updated);
+    plan.quads_mut()[0] = initial;
+    assert_eq!(plan.quads()[0], initial);
+
+    plan.set_damage_in_place(DamageRect::new(1, 2, 9, 10));
+    let damage_ptr = plan.damage().as_ptr();
+    for offset in 0..100 {
+        plan.set_damage_in_place(DamageRect::new(offset, 2, offset + 8, 10));
+        assert_eq!(plan.damage().as_ptr(), damage_ptr);
+        assert_eq!(plan.damage().len(), 1);
+    }
+    plan.set_damage_in_place(DamageRect::default());
+    assert!(plan.damage().is_empty());
+    plan.advance_revision_in_place();
+    assert_eq!(plan.revision(), Revision(11));
+}
 
 #[test]
 fn damage_area_empty_rectangles_and_coverage_are_exact() {

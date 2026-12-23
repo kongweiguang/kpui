@@ -88,6 +88,12 @@ impl D3D11Backend {
         &self.ledger
     }
 
+    /// Clones the shared ledger owner so frame resources can outlive this borrow.
+    #[must_use]
+    pub fn shared_ledger(&self) -> Arc<GpuResourceLedger> {
+        Arc::clone(&self.ledger)
+    }
+
     /// Returns the next recovery timer deadline without waiting for it.
     #[must_use]
     pub const fn recovery_deadline(&self) -> Option<Deadline> {
