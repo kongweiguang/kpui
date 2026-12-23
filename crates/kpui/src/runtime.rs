@@ -4,9 +4,14 @@
 
 mod dispatch;
 mod frame;
+mod pipeline;
 mod presentation;
+mod projection;
 mod snapshot;
 
+pub use pipeline::{
+    CommittedFrameInput, DerivedFrameSnapshot, FramePipeline, InteractionProjection,
+};
 pub(crate) use presentation::SignalValues;
 pub use presentation::{PROP_COLOR, PROP_OFFSET_X, PresentationUpdate};
 
@@ -206,6 +211,8 @@ pub enum RuntimeError {
     Reconcile(kpui_kernel::ReconcileError),
     /// A layout tree, style, or scene input was rejected.
     Layout(kpui_layout::LayoutError),
+    /// A retained scene operation or frame plan could not be assembled.
+    Scene(kpui_scene::SceneError),
     /// A style identifier or semantic token could not be resolved.
     Style(kpui_style::StyleError),
     /// The host rejected platform or renderer work.
@@ -235,3 +242,6 @@ impl core::fmt::Display for RuntimeError {
 }
 
 impl core::error::Error for RuntimeError {}
+
+#[cfg(test)]
+mod tests;

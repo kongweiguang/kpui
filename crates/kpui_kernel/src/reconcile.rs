@@ -10,7 +10,7 @@ use crate::driver::ComponentProps;
 use crate::node_arena::{ArenaExhausted, NodeArena, NodeMeta, ScopeArena, ScopeRecord};
 use crate::page_pool::SlotPagePool;
 use crate::payload::{EmitError, MountDescriptor};
-use crate::slot::{RegistryId, Slot};
+use crate::slot::{PropBinding, RegistryId, Slot};
 pub use crate::writer::{SlotWriter, StagedChunk};
 use kpui_types::{LocalNodeKey, NodeId, ScopeId};
 
@@ -261,6 +261,22 @@ impl Kernel {
         self.slot_pool.get(record.committed.handle)
     }
 
+    /// Returns the live node identity for one committed slot in declaration order.
+    #[must_use]
+    pub fn committed_scope_node_id(&self, scope: ScopeId, slot_index: usize) -> Option<NodeId> {
+        let record = self.scopes.get(scope)?;
+        let node = *record.node_map.as_slice().get(slot_index)?;
+        self.nodes.get(node).map(|_| node)
+    }
+
+    /// Returns property bindings committed with one scope's slot chunk.
+    #[must_use]
+    pub fn committed_scope_prop_bindings(&self, scope: ScopeId) -> Option<&[PropBinding]> {
+        self.scopes
+            .get(scope)
+            .map(|record| record.committed.payloads.props())
+    }
+
     /// Returns dynamic payload bytes addressed by a committed text slot.
     #[must_use]
     pub fn committed_payload_slice(&self, scope: ScopeId, slot: &Slot) -> Option<&[u8]> {
@@ -326,7 +342,7 @@ impl Kernel {
     }
 
     /// Returns one committed action descriptor without exposing its private ABI record.
-    pub(crate) fn committed_action_binding(
+    pub fn committed_action_binding(
         &self,
         scope: ScopeId,
         slot_index: usize,

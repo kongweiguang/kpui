@@ -29,15 +29,15 @@ impl<A: Application, H: RuntimeHost> AppRuntime<A, H> {
         self.bindings.set_derived_valid(false);
     }
 
-    /// Rebuilds layout and scene data from committed slots without rerunning reducers or emitters.
+    /// Drops cached layout data and rebuilds derived frame state without presenting it.
     pub fn recompute_derived_state(&mut self) -> Result<(), RuntimeError> {
         let result = (|| {
             self.phases.begin_dispatch()?;
             self.phases.advance_to(kpui_kernel::Phase::Layout)?;
+            self.layout = super::frame::LayoutEngineState::default();
             self.recompute_frame_plan()?;
             self.phases
                 .advance_to(kpui_kernel::Phase::PaintAndSemantics)?;
-            self.host.present(&self.frame_plan)?;
             self.phases.advance_to(kpui_kernel::Phase::Effects)?;
             self.phases.advance_to(kpui_kernel::Phase::Idle)?;
             Ok(())
