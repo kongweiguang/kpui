@@ -5,6 +5,21 @@
 use super::controller::{PayloadReservationToken, TextMemoryController};
 use crate::TextError;
 
+/// RAII reservation for one or more external shaping buffers.
+#[derive(Debug)]
+pub struct AllocationReservation {
+    bytes: usize,
+    _token: PayloadReservationToken,
+}
+
+impl AllocationReservation {
+    /// Returns the payload capacity reserved before allocation.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// Byte buffer whose accounting is acquired before every allocation boundary.
 #[derive(Debug)]
 pub struct ReservationBackedBuilder {
@@ -61,6 +76,19 @@ impl ReservationBackedBuilder {
             buffer,
             controller,
             reservation,
+        })
+    }
+
+    /// Reserves external shaping-buffer capacity before its allocation begins.
+    pub fn reserve_allocation(&self, bytes: usize) -> Result<AllocationReservation, TextError> {
+        let token = if bytes == 0 {
+            PayloadReservationToken::untracked()
+        } else {
+            self.controller.try_reserve(bytes)?
+        };
+        Ok(AllocationReservation {
+            bytes,
+            _token: token,
         })
     }
 

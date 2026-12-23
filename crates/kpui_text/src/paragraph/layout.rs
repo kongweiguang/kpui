@@ -367,6 +367,28 @@ fn validate_run(run: &PositionedGlyphRun, line_count: usize, text: &str) -> Resu
     {
         return Err(TextError::InvalidFontSize);
     }
+    if run.font_binding().is_some() != run.font_resource_lease().is_some() {
+        return Err(TextError::InvalidLayoutMetrics);
+    }
+    if let Some(binding) = run.font_binding() {
+        let resource = run
+            .font_resource_lease()
+            .ok_or(TextError::InvalidLayoutMetrics)?;
+        if !binding.matches(resource) || binding.raster_size_q6() == 0 {
+            return Err(TextError::InvalidLayoutMetrics);
+        }
+        if run.glyph_key_leases_len() != run.glyphs().len() {
+            return Err(TextError::InvalidLayoutMetrics);
+        }
+        for (index, glyph) in run.glyphs().iter().enumerate() {
+            let key_lease = run
+                .glyph_key_lease(index)
+                .ok_or(TextError::InvalidLayoutMetrics)?;
+            if key_lease.glyph_id() != glyph.cache_id {
+                return Err(TextError::InvalidLayoutMetrics);
+            }
+        }
+    }
     for glyph in run.glyphs() {
         let end = glyph
             .byte_offset

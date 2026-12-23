@@ -23,6 +23,16 @@ fn glyph_registry_distinguishes_all_raster_dimensions() {
     );
 }
 
+/// Confirms high resource generations remain distinct above the former 32-bit range.
+#[test]
+fn raster_key_keeps_full_u64_font_resource_generation() {
+    let first = GlyphRasterKey::new(7, 65, 896).with_font_resource_revision(0x1_0000_0001);
+    let second = GlyphRasterKey::new(7, 65, 896).with_font_resource_revision(0x2_0000_0001);
+    let registry = GlyphKeyRegistry::default();
+    assert_ne!(registry.intern(&first), registry.intern(&second));
+    assert_eq!(first.font_resource_revision(), 0x1_0000_0001);
+}
+
 /// Confirms colors and source revision do not split geometry keys.
 #[test]
 fn paragraph_shape_key_omits_color_and_source_revision() {

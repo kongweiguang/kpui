@@ -2,14 +2,20 @@
 
 //! Shared deterministic line breaking (supporting `\n` hard breaks without `max_width`), glyph ink overhang calculation, and bitmap rasterization kernel.
 
+mod wrapping;
+
 use crate::keys::{GlyphRasterKey, global_glyph_key_registry, hash_text_context, quantize_px_q6};
 use crate::paragraph::{
     LineMetrics, ParagraphLayout, ParagraphLayoutParts, ParagraphRequest, PositionedGlyph,
     PositionedGlyphRun, TextRange, TextSpanStyle, WrapMode,
 };
-use crate::{GlyphBitmap, GlyphRasterRequest, ParagraphMetrics, TextError};
+use crate::{
+    FontResourceLease, GlyphBitmap, GlyphKeyLease, GlyphRasterRequest, ParagraphMetrics,
+    ReservationBackedBuilder, RunFontBinding, TextError, TextMemoryController,
+};
 use kpui_types::{Px, Rect, Size};
 use std::sync::Arc;
+use wrapping::{char_advance, split_hard_lines, wrap_segment};
 
 /// Geometric coefficient config for backends, keeping hard line breaks and ink overhang invariants consistent between `PinnedPortable` and `DirectWrite` before native shaping is wired in.
 #[derive(Clone, Copy, Debug)]
@@ -94,153 +100,143 @@ pub fn layout_with_metrics_model(
     request: &ParagraphRequest,
     model: DeterministicMetricsModel,
 ) -> Result<Arc<ParagraphLayout>, TextError> {
+    let reservation_capacity = request
+        .text()
+        .len()
+        .checked_mul(96)
+        .and_then(|bytes| bytes.checked_add(2048))
+        .ok_or(TextError::BudgetExhausted)?;
+    let _intermediate_reservation =
+        ReservationBackedBuilder::new_transient(TextMemoryController::new(), reservation_capacity)?;
     let params = validate_and_resolve_params(request, model)?;
-    let text = request.text();
-    let logical_segments = split_hard_lines(text);
-    let mut lines = Vec::with_capacity(logical_segments.len());
-    let mut runs = Vec::with_capacity(logical_segments.len());
-    let mut max_advance_w = 0.0f32;
-    let mut ink_x_span: Option<(f32, f32)> = None;
-
-    for (seg_start, seg_end) in logical_segments {
-        let visual_slices = wrap_segment(
-            &text[seg_start..seg_end],
-            seg_start,
-            params.font_px,
-            params.wrap_limit,
-            model,
-        );
-        for (v_start, v_end) in visual_slices {
-            let line_index = lines.len() as u32;
-            let top_y = (line_index as f32) * params.line_h;
-            let baseline_y = top_y + params.baseline_offset;
-            let (glyphs, adv_w, line_ink) = build_line_glyphs(
-                &text[v_start..v_end],
-                v_start,
-                top_y,
-                baseline_y,
-                params,
-                model,
-            );
-            max_advance_w = max_advance_w.max(adv_w);
-            if !glyphs.is_empty() {
-                ink_x_span = Some(match ink_x_span {
-                    None => (line_ink.origin.x.0, line_ink.max_x()),
-                    Some((lo, hi)) => (lo.min(line_ink.origin.x.0), hi.max(line_ink.max_x())),
-                });
-            }
-            lines.push(LineMetrics {
-                line_index,
-                range: TextRange::new(v_start, v_end),
-                top_y: Px(top_y),
-                height: Px(params.line_h),
-                baseline_y: Px(baseline_y),
-                advance_width: Px(adv_w),
-                ink_bounds: line_ink,
-            });
-            runs.push(PositionedGlyphRun::new(line_index, params.style, glyphs));
-        }
-    }
-
-    let line_count = (lines.len() as u32).max(1);
-    let total_h = params.line_h * (line_count as f32);
-    let ink_bounds = match ink_x_span {
-        Some((min_x, max_x)) => Rect::from_xywh(
-            min_x,
-            -model.aa_fringe_px,
-            (max_x - min_x).max(0.0),
-            total_h + model.aa_fringe_px * 2.0,
-        ),
-        None => Rect::from_xywh(0.0, 0.0, 0.0, total_h),
-    };
-    let first_base = lines
+    let geometry = build_synthetic_geometry(request.text(), params, model)?;
+    let line_count = (geometry.lines.len() as u32).max(1);
+    let total_h = params.line_h * line_count as f32;
+    let ink_bounds = geometry.ink_x_span.map_or_else(
+        || Rect::from_xywh(0.0, 0.0, 0.0, total_h),
+        |(min_x, max_x)| {
+            Rect::from_xywh(
+                min_x,
+                -model.aa_fringe_px,
+                (max_x - min_x).max(0.0),
+                total_h + model.aa_fringe_px * 2.0,
+            )
+        },
+    );
+    let first_base = geometry
+        .lines
         .first()
-        .map_or(Px(params.baseline_offset), |l| l.baseline_y);
-    let last_base = lines.last().map_or(first_base, |l| l.baseline_y);
-
+        .map_or(Px(params.baseline_offset), |line| line.baseline_y);
+    let last_base = geometry
+        .lines
+        .last()
+        .map_or(first_base, |line| line.baseline_y);
     let parts = ParagraphLayoutParts::new(
         Arc::clone(request.shared_text()),
         ParagraphMetrics::new(
-            Size::new(Px(max_advance_w), Px(total_h)),
+            Size::new(Px(geometry.max_advance), Px(total_h)),
             ink_bounds,
             first_base,
             last_base,
             line_count,
         ),
-        lines,
-        runs,
+        geometry.lines,
+        geometry.runs,
     )
     .with_source_revision(request.revision())
     .with_scale_factor(request.scale_factor());
-    let checked = ParagraphLayout::build_checked(parts)?;
-    Ok(Arc::new(checked))
+    Ok(Arc::new(ParagraphLayout::build_checked(parts)?))
 }
 
-fn split_hard_lines(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut line_start = 0usize;
-    let mut cursor = 0usize;
-    while cursor < text.len() {
-        let ch = text[cursor..].chars().next().unwrap_or('\0');
-        let width = ch.len_utf8();
-        let break_width = if ch == '\r' && text[cursor..].starts_with("\r\n") {
-            2
-        } else if matches!(ch, '\n' | '\u{2028}' | '\u{2029}') {
-            width
-        } else {
-            0
-        };
-        if break_width != 0 {
-            out.push((line_start, cursor));
-            cursor += break_width;
-            line_start = cursor;
-        } else {
-            cursor += width;
-        }
-    }
-    out.push((line_start, text.len()));
-    out
+struct SyntheticLayoutGeometry {
+    lines: Vec<LineMetrics>,
+    runs: Vec<PositionedGlyphRun>,
+    max_advance: f32,
+    ink_x_span: Option<(f32, f32)>,
 }
 
-fn char_advance(ch: char, font_px: f32, model: DeterministicMetricsModel) -> f32 {
-    let factor = if ch.is_ascii() {
-        model.ascii_width_factor
-    } else {
-        model.wide_width_factor
-    };
-    (font_px * factor).max(1.0)
-}
-
-fn wrap_segment(
-    seg: &str,
-    base_offset: usize,
-    font_px: f32,
-    wrap_limit: Option<f32>,
+/// Builds visual lines and their stable synthetic font and glyph leases.
+fn build_synthetic_geometry(
+    text: &str,
+    params: ResolvedLineParams,
     model: DeterministicMetricsModel,
-) -> Vec<(usize, usize)> {
-    let Some(limit) = wrap_limit else {
-        return vec![(base_offset, base_offset + seg.len())];
-    };
-    if seg.is_empty() {
-        return vec![(base_offset, base_offset)];
-    }
-    let mut slices = Vec::new();
-    let mut cur_start = 0usize;
-    let mut cur_w = 0.0f32;
-    for (rel_idx, ch) in seg.char_indices() {
-        let adv = char_advance(ch, font_px, model);
-        if rel_idx > cur_start && cur_w + adv > limit {
-            slices.push((base_offset + cur_start, base_offset + rel_idx));
-            cur_start = rel_idx;
-            cur_w = adv;
-        } else {
-            cur_w += adv;
+) -> Result<SyntheticLayoutGeometry, TextError> {
+    let logical_segments = split_hard_lines(text);
+    let mut lines = Vec::with_capacity(logical_segments.len());
+    let mut runs = Vec::with_capacity(text.chars().count().saturating_add(1));
+    let mut max_advance = 0.0f32;
+    let mut ink_x_span: Option<(f32, f32)> = None;
+    for (seg_start, seg_end) in logical_segments {
+        for (line_start, line_end) in wrap_segment(
+            &text[seg_start..seg_end],
+            seg_start,
+            params.font_px,
+            params.wrap_limit,
+            model,
+        ) {
+            let line_index = lines.len() as u32;
+            let top_y = line_index as f32 * params.line_h;
+            let baseline_y = top_y + params.baseline_offset;
+            let resource = FontResourceLease::new(params.font_context_hash ^ model.backend_salt);
+            let shaped = build_line_glyphs(
+                &text[line_start..line_end],
+                line_start,
+                top_y,
+                baseline_y,
+                params,
+                model,
+                &resource,
+            )?;
+            max_advance = max_advance.max(shaped.advance);
+            if !shaped.glyphs.is_empty() {
+                ink_x_span = Some(match ink_x_span {
+                    None => (shaped.ink_bounds.origin.x.0, shaped.ink_bounds.max_x()),
+                    Some((left, right)) => (
+                        left.min(shaped.ink_bounds.origin.x.0),
+                        right.max(shaped.ink_bounds.max_x()),
+                    ),
+                });
+            }
+            lines.push(LineMetrics {
+                line_index,
+                range: TextRange::new(line_start, line_end),
+                top_y: Px(top_y),
+                height: Px(params.line_h),
+                baseline_y: Px(baseline_y),
+                advance_width: Px(shaped.advance),
+                ink_bounds: shaped.ink_bounds,
+            });
+            let binding = RunFontBinding::new(
+                resource.resource_id(),
+                0,
+                0,
+                params.style.variation_instance(),
+                params.size_q6,
+                u16::from(params.style.is_italic()),
+            );
+            runs.push(
+                PositionedGlyphRun::new(line_index, params.style, shaped.glyphs)
+                    .with_font_binding(binding, resource)
+                    .with_glyph_key_leases(shaped.key_leases),
+            );
         }
     }
-    slices.push((base_offset + cur_start, base_offset + seg.len()));
-    slices
+    Ok(SyntheticLayoutGeometry {
+        lines,
+        runs,
+        max_advance,
+        ink_x_span,
+    })
 }
 
+struct SyntheticLineGlyphs {
+    glyphs: Vec<PositionedGlyph>,
+    key_leases: Vec<GlyphKeyLease>,
+    advance: f32,
+    ink_bounds: Rect<Px>,
+}
+
+/// Builds glyph records and exact key leases for one synthetic visual line.
 fn build_line_glyphs(
     line_str: &str,
     base_offset: usize,
@@ -248,22 +244,27 @@ fn build_line_glyphs(
     baseline_y: f32,
     params: ResolvedLineParams,
     model: DeterministicMetricsModel,
-) -> (Vec<PositionedGlyph>, f32, Rect<Px>) {
+    resource: &FontResourceLease,
+) -> Result<SyntheticLineGlyphs, TextError> {
     let mut glyphs = Vec::with_capacity(line_str.len());
+    let mut key_leases = Vec::with_capacity(line_str.len());
     let mut cursor_x = 0.0f32;
     for (rel_idx, ch) in line_str.char_indices() {
         let adv = char_advance(ch, params.font_px, model);
         let glyph_id = u32::from(ch);
         let raster_key = GlyphRasterKey::new(
-            params.font_context_hash ^ model.backend_salt,
+            resource.resource_id().get(),
             u16::try_from(glyph_id).unwrap_or(u16::MAX),
             params.size_q6,
         )
         .with_weight(params.style.weight())
         .with_italic(params.style.is_italic())
         .with_variation_hash(params.style.variation_hash())
+        .with_variation_instance(params.style.variation_instance())
         .with_font_resource_revision(0);
-        let cache_id = global_glyph_key_registry().intern(&raster_key);
+        let key_lease = global_glyph_key_registry().intern_lease(&raster_key)?;
+        let cache_id = key_lease.glyph_id();
+        key_leases.push(key_lease);
         let ink_rect = Rect::from_xywh(
             cursor_x - params.left_overhang,
             top_y - model.aa_fringe_px,
@@ -292,7 +293,12 @@ fn build_line_glyphs(
             params.line_h + model.aa_fringe_px * 2.0,
         )
     };
-    (glyphs, cursor_x, line_ink)
+    Ok(SyntheticLineGlyphs {
+        glyphs,
+        key_leases,
+        advance: cursor_x,
+        ink_bounds: line_ink,
+    })
 }
 
 /// Generates a cross-machine deterministic nonzero-coverage synthetic glyph bitmap (shared by headless rendering and atlas eviction regression tests).

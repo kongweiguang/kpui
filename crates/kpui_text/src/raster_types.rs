@@ -2,7 +2,7 @@
 
 //! Glyph raster request and bitmap contracts shared by native and portable backends.
 
-use crate::TextError;
+use crate::{FontResourceLease, GlyphKeyLease, RunFontBinding, TextError};
 use kpui_types::{GlyphCacheId, Px, ScaleFactor};
 
 /// Physical channel layout used by a glyph raster request and its bitmap.
@@ -17,7 +17,7 @@ pub enum GlyphPixelFormat {
 }
 
 /// On-demand single-glyph rasterization request descriptor.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GlyphRasterRequest {
     cache_id: GlyphCacheId,
     glyph_id: u32,
@@ -26,6 +26,9 @@ pub struct GlyphRasterRequest {
     subpixel_phase_q2: u8,
     italic: bool,
     pixel_format: GlyphPixelFormat,
+    font_binding: Option<RunFontBinding>,
+    font_resource: Option<FontResourceLease>,
+    key_lease: Option<GlyphKeyLease>,
 }
 
 impl GlyphRasterRequest {
@@ -40,6 +43,9 @@ impl GlyphRasterRequest {
             subpixel_phase_q2: 0,
             italic: false,
             pixel_format: GlyphPixelFormat::Grayscale8,
+            font_binding: None,
+            font_resource: None,
+            key_lease: None,
         }
     }
 
@@ -69,6 +75,53 @@ impl GlyphRasterRequest {
     pub const fn with_pixel_format(mut self, format: GlyphPixelFormat) -> Self {
         self.pixel_format = format;
         self
+    }
+
+    /// Attaches the exact run font binding and owning leases for detached rasterization.
+    #[must_use]
+    pub fn with_font_binding(
+        mut self,
+        binding: RunFontBinding,
+        resource: FontResourceLease,
+        key_lease: GlyphKeyLease,
+    ) -> Self {
+        self.cache_id = key_lease.glyph_id();
+        self.font_binding = Some(binding);
+        self.font_resource = Some(resource);
+        self.key_lease = Some(key_lease);
+        self
+    }
+
+    /// Returns the exact font binding, when this request owns one.
+    #[must_use]
+    pub const fn font_binding(&self) -> Option<RunFontBinding> {
+        self.font_binding
+    }
+
+    /// Returns the live immutable font resource lease, when supplied by a retained run.
+    #[must_use]
+    pub const fn font_resource_lease(&self) -> Option<&FontResourceLease> {
+        self.font_resource.as_ref()
+    }
+
+    /// Returns the key lease and its registry namespace, when supplied by a retained run.
+    #[must_use]
+    pub const fn glyph_key_lease(&self) -> Option<&GlyphKeyLease> {
+        self.key_lease.as_ref()
+    }
+
+    /// Resolves a subpixel key to a separate grayscale identity for mono-shader fallback.
+    pub fn resolve_grayscale_fallback(
+        &self,
+        registry: &crate::GlyphKeyRegistry,
+        source_key: &crate::GlyphRasterKey,
+    ) -> Result<Self, TextError> {
+        let key_lease = registry.resolve_grayscale(source_key)?;
+        let mut resolved = self.clone();
+        resolved.cache_id = key_lease.glyph_id();
+        resolved.pixel_format = GlyphPixelFormat::Grayscale8;
+        resolved.key_lease = Some(key_lease);
+        Ok(resolved)
     }
 
     /// Returns the logical glyph cache key.

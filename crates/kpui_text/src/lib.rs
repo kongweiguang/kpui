@@ -6,11 +6,13 @@
 
 pub mod cache;
 mod conformance;
+mod font;
 pub mod keys;
 pub mod paragraph;
 mod raster_types;
 pub mod session;
 pub mod shaper;
+mod variation;
 
 pub use raster_types::{GlyphBitmap, GlyphPixelFormat, GlyphRasterRequest};
 
@@ -19,15 +21,17 @@ use kpui_types::{Px, Rect, Size};
 use std::sync::Arc;
 
 pub use cache::{
-    FontLookupResult, IntoFontRevision, MAX_LIVE_TEXT_ENTRIES, MAX_NEGATIVE_FONT_ENTRIES,
-    MAX_SINGLE_PARAGRAPH_BYTES, MissingFontGuard, ReservationBackedBuilder,
-    TEXT_CACHE_BUDGET_BYTES, TRANSIENT_TEXT_BUDGET_BYTES, TextLayoutCache, TextMemoryController,
-    TextMemorySnapshot,
+    AllocationReservation, FontLookupResult, IntoFontRevision, MAX_LIVE_TEXT_ENTRIES,
+    MAX_NEGATIVE_FONT_ENTRIES, MAX_SINGLE_PARAGRAPH_BYTES, MissingFontGuard,
+    ReservationBackedBuilder, TEXT_CACHE_BUDGET_BYTES, TRANSIENT_TEXT_BUDGET_BYTES,
+    TextLayoutCache, TextMemoryController, TextMemorySnapshot,
 };
 pub use conformance::run_text_backend_conformance;
+pub use font::{FontResourceId, FontResourceLease, RunFontBinding};
 pub use keys::{
-    GlyphKeyRegistry, GlyphRasterKey, ParagraphKey, ParagraphShapeKey, RasterMode,
-    RasterTransformClass, ShapeKey, quantize_px_q6,
+    GlyphKeyLease, GlyphKeyRegistry, GlyphRasterKey, NamespacedGlyphId, ParagraphKey,
+    ParagraphShapeKey, RasterMode, RasterTransformClass, RegistryId, ShapeKey, quantize_px_q6,
+    resolve_grayscale_fallback,
 };
 pub use paragraph::{
     CaretAffinity, CaretPosition, LineMetrics, ParagraphLayout, ParagraphLayoutParts,
@@ -35,6 +39,10 @@ pub use paragraph::{
     TextSpan, TextSpanStyle, VisualCaret, WrapMode,
 };
 pub use shaper::{DeterministicMetricsModel, layout_with_metrics_model, rasterize_synthetic_glyph};
+pub use variation::{
+    VariationAxisCoordinate, VariationInstanceId, VariationInstanceRegistry,
+    global_variation_registry,
+};
 
 /// Explicit dual-track text profile: production desktop uses zero-dictionary native OS shaping, while headless CI uses a pinned portable backend.
 #[non_exhaustive]
@@ -82,6 +90,8 @@ pub enum TextError {
     BackendUnavailable,
     /// A bounded text allocation would exceed its cache or transient ledger.
     BudgetExhausted,
+    /// A variable-font axis coordinate was non-finite, out of normalized range, or duplicated.
+    InvalidVariation,
     /// Embedded font bytes do not match their pinned manifest digest.
     FontManifestHashMismatch,
     /// A delayed composition message belongs to a previous input method session.
@@ -135,6 +145,7 @@ impl fmt::Display for TextError {
             ),
             Self::BackendUnavailable => write!(f, "text backend is unavailable"),
             Self::BudgetExhausted => write!(f, "text payload memory budget is exhausted"),
+            Self::InvalidVariation => write!(f, "variable-font axis coordinates are invalid"),
             Self::FontManifestHashMismatch => {
                 write!(f, "embedded font bytes do not match the pinned manifest")
             }

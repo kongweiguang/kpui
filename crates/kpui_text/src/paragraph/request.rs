@@ -3,6 +3,7 @@
 //! Shared text request, span style, line, and positioned glyph value contracts.
 
 use super::WrapMode;
+use crate::{FontResourceLease, GlyphKeyLease, RunFontBinding, VariationInstanceId};
 use core::mem::size_of;
 use kpui_types::{Color, GlyphCacheId, Px, Rect, Revision, ScaleFactor};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ pub struct TextSpanStyle {
     weight: u16,
     italic: bool,
     variation_hash: u64,
+    variation_instance: VariationInstanceId,
 }
 
 impl Default for TextSpanStyle {
@@ -36,6 +38,7 @@ impl TextSpanStyle {
             weight: 400,
             italic: false,
             variation_hash: 0,
+            variation_instance: VariationInstanceId::NONE,
         }
     }
 
@@ -69,6 +72,12 @@ impl TextSpanStyle {
         self.variation_hash = variation_hash;
         self
     }
+    /// Sets the exact interned variable-font axis instance.
+    #[must_use]
+    pub const fn with_variation_instance(mut self, variation: VariationInstanceId) -> Self {
+        self.variation_instance = variation;
+        self
+    }
     /// Returns the logical font size.
     #[must_use]
     pub const fn font_size(&self) -> Px {
@@ -94,10 +103,15 @@ impl TextSpanStyle {
     pub const fn is_italic(&self) -> bool {
         self.italic
     }
-    /// Returns the variable-font instance identity.
+    /// Returns the variable-font instance digest used by older callers.
     #[must_use]
     pub const fn variation_hash(&self) -> u64 {
         self.variation_hash
+    }
+    /// Returns the exact interned variable-font axis instance.
+    #[must_use]
+    pub const fn variation_instance(&self) -> VariationInstanceId {
+        self.variation_instance
     }
 }
 
@@ -313,6 +327,9 @@ pub struct PositionedGlyphRun {
     line_index: u32,
     style: TextSpanStyle,
     glyphs: Vec<PositionedGlyph>,
+    font_binding: Option<RunFontBinding>,
+    font_resource: Option<FontResourceLease>,
+    glyph_key_leases: Vec<GlyphKeyLease>,
 }
 
 impl PositionedGlyphRun {
@@ -323,13 +340,76 @@ impl PositionedGlyphRun {
             line_index,
             style,
             glyphs,
+            font_binding: None,
+            font_resource: None,
+            glyph_key_leases: Vec::new(),
         }
     }
+
+    /// Attaches the exact immutable resource lease and raster binding for this run.
+    #[must_use]
+    pub fn with_font_binding(
+        mut self,
+        binding: RunFontBinding,
+        resource: FontResourceLease,
+    ) -> Self {
+        self.font_binding = Some(binding);
+        self.font_resource = Some(resource);
+        self
+    }
+
+    /// Attaches one key lease for every glyph in this run.
+    #[must_use]
+    pub fn with_glyph_key_leases(mut self, leases: Vec<GlyphKeyLease>) -> Self {
+        self.glyph_key_leases = leases;
+        self
+    }
+
+    /// Returns the binding that reconstructs this run's exact raster resource.
+    #[must_use]
+    pub const fn font_binding(&self) -> Option<RunFontBinding> {
+        self.font_binding
+    }
+
+    /// Returns the immutable font resource lease retained by this run.
+    #[must_use]
+    pub const fn font_resource_lease(&self) -> Option<&FontResourceLease> {
+        self.font_resource.as_ref()
+    }
+
+    /// Returns the registry lease for one positioned glyph.
+    #[must_use]
+    pub fn glyph_key_lease(&self, index: usize) -> Option<&GlyphKeyLease> {
+        self.glyph_key_leases.get(index)
+    }
+
+    /// Returns the number of retained glyph key leases.
+    #[must_use]
+    pub fn glyph_key_leases_len(&self) -> usize {
+        self.glyph_key_leases.len()
+    }
+
+    /// Detaches a glyph together with the owners required for later rasterization.
+    #[must_use]
+    pub fn detach_glyph(&self, index: usize) -> Option<DetachedGlyphBinding> {
+        Some(DetachedGlyphBinding {
+            glyph: *self.glyphs.get(index)?,
+            binding: self.font_binding?,
+            resource: self.font_resource.as_ref()?.clone(),
+            key_lease: self.glyph_key_leases.get(index)?.clone(),
+        })
+    }
+
     /// Returns the allocation capacity of this run's positioned glyph storage.
     pub(super) fn glyph_capacity_bytes(&self) -> usize {
         self.glyphs
             .capacity()
             .saturating_mul(size_of::<PositionedGlyph>())
+            .saturating_add(
+                self.glyph_key_leases
+                    .capacity()
+                    .saturating_mul(size_of::<GlyphKeyLease>()),
+            )
     }
 
     /// Returns the owning visual line.
@@ -346,5 +426,56 @@ impl PositionedGlyphRun {
     #[must_use]
     pub fn glyphs(&self) -> &[PositionedGlyph] {
         &self.glyphs
+    }
+}
+
+/// Detached glyph identity with independent font and registry ownership.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetachedGlyphBinding {
+    glyph: PositionedGlyph,
+    binding: RunFontBinding,
+    resource: FontResourceLease,
+    key_lease: GlyphKeyLease,
+}
+
+impl DetachedGlyphBinding {
+    /// Returns the copied positioned glyph record.
+    #[must_use]
+    pub const fn glyph(&self) -> PositionedGlyph {
+        self.glyph
+    }
+
+    /// Returns the exact font binding.
+    #[must_use]
+    pub const fn font_binding(&self) -> RunFontBinding {
+        self.binding
+    }
+
+    /// Returns the font resource owner.
+    #[must_use]
+    pub const fn font_resource_lease(&self) -> &FontResourceLease {
+        &self.resource
+    }
+
+    /// Returns the namespaced registry identity retained by this glyph.
+    #[must_use]
+    pub fn namespaced_glyph_id(&self) -> crate::NamespacedGlyphId {
+        self.key_lease.namespaced_id()
+    }
+
+    /// Builds a raster request using the captured physical Q6 size and retained owners.
+    #[must_use]
+    pub fn raster_request(
+        &self,
+        scale_factor: ScaleFactor,
+        phase_q2: u8,
+    ) -> crate::GlyphRasterRequest {
+        let divisor = scale_factor.get() as f32;
+        let logical_size = (f32::from(self.binding.raster_size_q6()) / 64.0) / divisor;
+        crate::GlyphRasterRequest::new(self.glyph.cache_id, self.glyph.glyph_id, Px(logical_size))
+            .with_scale_factor(scale_factor)
+            .with_subpixel_phase_q2(phase_q2)
+            .with_italic(self.binding.raster_flags() & 1 != 0)
+            .with_font_binding(self.binding, self.resource.clone(), self.key_lease.clone())
     }
 }

@@ -3,9 +3,10 @@
 //! Headless Windows DirectWrite conformance and concurrency checks.
 
 use super::*;
+use crate::cache_bridge::GlyphRunDescriptor;
 use kpui_text::{
-    LineMetrics, ParagraphLayoutParts, ParagraphMetrics, TextLayoutCache, TextMemoryController,
-    TextRange, TextSpan, TextSpanStyle,
+    GlyphRasterKey, LineMetrics, ParagraphLayoutParts, ParagraphMetrics, RasterMode,
+    TextLayoutCache, TextMemoryController, TextRange, TextSpan, TextSpanStyle, WrapMode,
 };
 use kpui_types::{Px, Rect, Revision, Size};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -122,40 +123,50 @@ fn native_glyph_signature(
         .collect()
 }
 
-/// Confirms all four phases and both DirectWrite output formats preserve coverage lengths.
+/// Confirms four phases and distinct canonical grayscale/ClearType identities rasterize safely.
 #[test]
-fn directwrite_rasterizes_four_phases_in_grayscale_and_cleartype() {
+fn directwrite_rasterizes_four_phases_and_re_resolves_grayscale_fallback() {
     let _guard = native_test_guard();
     let backend = DirectWriteBackend::try_new().unwrap();
     let request =
         ParagraphRequest::new("M", TextSpanStyle::new(Px(28.0))).with_font_family("Segoe UI");
     let layout = backend.layout_paragraph(&request).unwrap();
-    let glyph = layout
-        .runs()
-        .iter()
-        .flat_map(|run| run.glyphs())
-        .next()
-        .unwrap();
+    let run = layout.runs().first().unwrap();
+    let detached = run.detach_glyph(0).unwrap();
+    let binding = detached.font_binding();
+    let resource = detached.font_resource_lease().clone();
+    let inner = backend.inner.as_ref().unwrap();
     for phase in 0..=3 {
-        let raster_request = GlyphRasterRequest::new(glyph.cache_id, glyph.glyph_id, Px(28.0))
-            .with_scale_factor(layout.scale_factor())
-            .with_subpixel_phase_q2(phase);
-        let gray = backend.rasterize(&raster_request).unwrap();
+        let gray_request = detached.raster_request(layout.scale_factor(), phase);
+        let gray = backend.rasterize(&gray_request).unwrap();
         assert_eq!(gray.pixel_format(), GlyphPixelFormat::Grayscale8);
         assert_eq!(
             gray.coverage().len(),
             usize::from(gray.width_px()) * usize::from(gray.height_px())
         );
         assert!(gray.coverage().iter().any(|coverage| *coverage != 0));
-        let cleartype = backend
-            .rasterize(&raster_request.with_pixel_format(GlyphPixelFormat::ClearTypeRgb8))
-            .unwrap();
+
+        let gray_key = run.glyph_key_lease(0).unwrap().key().unwrap();
+        let clear_key = gray_key.with_raster_mode(RasterMode::Subpixel);
+        let clear_lease = inner.registry.intern_lease(&clear_key).unwrap();
+        let clear_request = gray_request
+            .clone()
+            .with_pixel_format(GlyphPixelFormat::ClearTypeRgb8)
+            .with_font_binding(binding, resource.clone(), clear_lease);
+        let cleartype = backend.rasterize(&clear_request).unwrap();
         assert_eq!(cleartype.pixel_format(), GlyphPixelFormat::ClearTypeRgb8);
         assert_eq!(
             cleartype.coverage().len(),
             3 * usize::from(cleartype.width_px()) * usize::from(cleartype.height_px())
         );
         assert!(cleartype.coverage().iter().any(|coverage| *coverage != 0));
+
+        let resolved = clear_request
+            .resolve_grayscale_fallback(&inner.registry, &clear_key)
+            .unwrap();
+        assert_ne!(resolved.cache_id(), clear_request.cache_id());
+        assert_eq!(resolved.pixel_format(), GlyphPixelFormat::Grayscale8);
+        assert_eq!(backend.rasterize(&resolved).unwrap(), gray);
     }
 }
 
@@ -212,6 +223,87 @@ fn eight_threads_shape_one_thousand_paragraphs_each_and_deduplicate_fill() {
         .snapshot()
         .live_entries();
     assert_eq!(entries, 9);
+}
+
+/// Confirms DirectWrite soft wraps follow measured width while `NoWrap` remains one visual line.
+#[test]
+fn directwrite_wraps_by_measured_width_and_honors_no_wrap() {
+    let _guard = native_test_guard();
+    let backend = DirectWriteBackend::try_new().unwrap();
+    let style = TextSpanStyle::new(Px(18.0));
+    let narrow = ParagraphRequest::new("alpha beta gamma delta", style)
+        .with_font_family("Segoe UI")
+        .with_wrap_mode(WrapMode::Word)
+        .with_max_width(Some(Px(58.0)));
+    let narrow_layout = backend.layout_paragraph(&narrow).unwrap();
+    assert!(narrow_layout.lines().len() > 1);
+    assert!(
+        narrow_layout
+            .lines()
+            .iter()
+            .all(|line| line.advance_width.0 <= 62.0)
+    );
+
+    let wide = narrow.clone().with_max_width(Some(Px(1200.0)));
+    assert_eq!(backend.layout_paragraph(&wide).unwrap().lines().len(), 1);
+    let no_wrap = narrow.with_wrap_mode(WrapMode::NoWrap);
+    assert_eq!(backend.layout_paragraph(&no_wrap).unwrap().lines().len(), 1);
+}
+
+/// Proves live paragraph and detached glyph owners survive more than one descriptor-LRU rotation.
+#[test]
+fn old_live_and_detached_glyphs_rasterize_after_16384_descriptor_rotations() {
+    let _guard = native_test_guard();
+    let backend = DirectWriteBackend::try_new().unwrap();
+    let request =
+        ParagraphRequest::new("M", TextSpanStyle::new(Px(28.0))).with_font_family("Segoe UI");
+    let layout = backend.layout_paragraph(&request).unwrap();
+    let run = layout.runs().first().unwrap();
+    let live_binding = run.detach_glyph(0).unwrap();
+    let detached_binding = live_binding.clone();
+    let scale = layout.scale_factor();
+    let original_request = live_binding.raster_request(scale, 2);
+    let expected = backend.rasterize(&original_request).unwrap();
+    let binding = live_binding.font_binding();
+    let resource = live_binding.font_resource_lease().clone();
+    let glyph = live_binding.glyph();
+    let inner = backend.inner.as_ref().unwrap();
+
+    for index in 0..16_385u32 {
+        let glyph_id = (index % (u32::from(u16::MAX) - 1) + 1) as u16;
+        let key = GlyphRasterKey::new(binding.resource().get(), glyph_id, binding.raster_size_q6())
+            .with_font_resource_revision(binding.resource_revision())
+            .with_variation_instance(binding.variation_instance())
+            .with_variation_hash(0x8000_0000_0000_0000 | u64::from(index))
+            .with_weight(run.style().weight())
+            .with_italic(run.style().is_italic());
+        let em_size = f32::from(binding.raster_size_q6()) / 64.0 / scale.get() as f32;
+        let descriptor = GlyphRunDescriptor {
+            resource: resource.clone(),
+            binding,
+            key_lease: None,
+            glyph_id,
+            font_em_size: em_size,
+            scale: scale.get() as f32,
+            ink_bounds: glyph.ink_rect,
+        };
+        drop(inner.intern_descriptor(key, descriptor).unwrap());
+    }
+
+    assert!(inner.descriptor(original_request.cache_id()).is_none());
+    let live_result = backend
+        .rasterize(
+            &layout.runs()[0]
+                .detach_glyph(0)
+                .unwrap()
+                .raster_request(scale, 2),
+        )
+        .unwrap();
+    let detached_result = backend
+        .rasterize(&detached_binding.raster_request(scale, 2))
+        .unwrap();
+    assert_eq!(live_result, expected);
+    assert_eq!(detached_result, expected);
 }
 
 /// Forces eight distinct paragraph fills through the same missing Unicode scalar and checks coalescing.

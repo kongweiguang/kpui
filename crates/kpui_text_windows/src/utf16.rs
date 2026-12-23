@@ -2,21 +2,53 @@
 
 //! Exact UTF-8 byte and UTF-16 code-unit boundary maps.
 
+use core::mem::size_of;
+use kpui_text::{AllocationReservation, ReservationBackedBuilder};
+
 /// UTF-16 storage plus lossless maps for scalar boundaries in the source string.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Utf16Text {
     units: Vec<u16>,
     byte_to_unit: Vec<Option<u32>>,
     unit_to_byte: Vec<Option<usize>>,
+    _reservation: Option<AllocationReservation>,
 }
 
 impl Utf16Text {
     /// Builds maps that leave the interior of every surrogate pair unresolved.
+    #[cfg(test)]
     pub(crate) fn new(text: &str) -> Option<Self> {
+        Self::build(text, None)
+    }
+
+    /// Reserves all UTF-16 and boundary-map capacity before allocating conversion buffers.
+    pub(crate) fn new_reserved(text: &str, builder: &ReservationBackedBuilder) -> Option<Self> {
+        Self::build(text, Some(builder))
+    }
+
+    /// Builds all three maps while the optional pre-allocation reservation remains owned.
+    fn build(text: &str, builder: Option<&ReservationBackedBuilder>) -> Option<Self> {
         if text.len() > u32::MAX as usize {
             return None;
         }
-        let mut units = Vec::with_capacity(text.encode_utf16().count());
+        let unit_count = text.encode_utf16().count();
+        let bytes = unit_count
+            .checked_mul(size_of::<u16>())?
+            .checked_add(
+                text.len()
+                    .saturating_add(1)
+                    .checked_mul(size_of::<Option<u32>>())?,
+            )?
+            .checked_add(
+                unit_count
+                    .saturating_add(1)
+                    .checked_mul(size_of::<Option<usize>>())?,
+            )?;
+        let reservation = match builder {
+            Some(builder) => Some(builder.reserve_allocation(bytes).ok()?),
+            None => None,
+        };
+        let mut units = Vec::with_capacity(unit_count);
         let mut byte_to_unit = vec![None; text.len().saturating_add(1)];
         for (byte, ch) in text.char_indices() {
             byte_to_unit[byte] = Some(u32::try_from(units.len()).ok()?);
@@ -35,6 +67,7 @@ impl Utf16Text {
             units,
             byte_to_unit,
             unit_to_byte,
+            _reservation: reservation,
         })
     }
 

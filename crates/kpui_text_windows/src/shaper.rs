@@ -10,16 +10,16 @@
 pub(crate) mod analysis;
 pub(crate) mod fallback;
 pub(crate) mod grapheme;
+mod layout;
 pub(crate) mod runs;
+pub(crate) mod wrapping;
+pub(crate) use layout::shape_paragraph;
 
 use crate::TextError;
-use crate::cache_bridge::{BackendInner, FontSnapshot};
-use crate::com::{ComPtr, vtables::*};
-use crate::utf16::Utf16Text;
-use grapheme::{grapheme_bidi_levels, grapheme_boundaries};
-use kpui_text::{ParagraphLayoutParts, ParagraphMetrics, ParagraphRequest, TextRange};
-use kpui_types::{Px, Rect, Revision, Size};
-use std::sync::Arc;
+use crate::com::ComPtr;
+use crate::com::vtables::*;
+use core::mem::size_of;
+use kpui_text::{AllocationReservation, ReservationBackedBuilder};
 
 #[derive(Debug)]
 pub(crate) struct NativeGlyphs {
@@ -30,6 +30,7 @@ pub(crate) struct NativeGlyphs {
     pub(crate) advances: Vec<f32>,
     pub(crate) offsets: Vec<DWriteGlyphOffset>,
     pub(crate) count: usize,
+    _reservation: AllocationReservation,
 }
 
 /// DirectWrite shaping inputs for one homogeneous run.
@@ -41,6 +42,7 @@ pub(crate) struct GlyphShapeInput<'a> {
     pub(crate) rtl: bool,
     pub(crate) locale: &'a [u16],
     pub(crate) em_size: f32,
+    pub(crate) reservation: &'a ReservationBackedBuilder,
 }
 
 /// Calls DirectWrite's two analyzer methods with checked, growable output buffers.
@@ -90,7 +92,20 @@ fn shape_at_capacity(
     };
     let feature_sets = [&feature_set as *const DWriteTypographicFeatures];
     let feature_lengths = [text_len];
-    let mut output = empty_native_glyphs(input.text.len(), capacity);
+    let text_bytes = input
+        .text
+        .len()
+        .saturating_mul(size_of::<u16>() + size_of::<DWriteShapingTextProperties>());
+    let glyph_bytes = capacity.saturating_mul(
+        size_of::<u16>()
+            + size_of::<DWriteShapingGlyphProperties>()
+            + size_of::<f32>()
+            + size_of::<DWriteGlyphOffset>(),
+    );
+    let reservation = input
+        .reservation
+        .reserve_allocation(text_bytes.saturating_add(glyph_bytes))?;
+    let mut output = empty_native_glyphs(input.text.len(), capacity, reservation);
     let mut count = 0u32;
     let base = input.analyzer.as_ptr().cast::<IDWriteTextAnalyzer>();
     // SAFETY: Text and output slices cover the declared ranges for this synchronous call.
@@ -185,7 +200,11 @@ fn place_glyphs(
 }
 
 /// Allocates zeroed DirectWrite output buffers for one shaping attempt.
-fn empty_native_glyphs(text_len: usize, glyph_capacity: usize) -> NativeGlyphs {
+fn empty_native_glyphs(
+    text_len: usize,
+    glyph_capacity: usize,
+    reservation: AllocationReservation,
+) -> NativeGlyphs {
     NativeGlyphs {
         clusters: vec![0; text_len],
         text_properties: vec![DWriteShapingTextProperties::default(); text_len],
@@ -194,6 +213,7 @@ fn empty_native_glyphs(text_len: usize, glyph_capacity: usize) -> NativeGlyphs {
         advances: vec![0.0; glyph_capacity],
         offsets: vec![DWriteGlyphOffset::default(); glyph_capacity],
         count: 0,
+        _reservation: reservation,
     }
 }
 
@@ -298,149 +318,4 @@ pub(crate) fn font_supports_text(
         position += width;
     }
     Ok(true)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HardLine {
-    start_byte: usize,
-    end_byte: usize,
-    start_unit: usize,
-    end_unit: usize,
-}
-
-/// Shapes text with DirectWrite and publishes only checked, fully owned paragraph geometry.
-pub(crate) fn shape_paragraph(
-    inner: &BackendInner,
-    snapshot: &FontSnapshot,
-    request: &ParagraphRequest,
-    font_revision: Revision,
-) -> Result<ParagraphLayoutParts, TextError> {
-    if request.text().len() > u32::MAX as usize {
-        return Err(TextError::BudgetExhausted);
-    }
-    let mapped = Utf16Text::new(request.text()).ok_or(TextError::BudgetExhausted)?;
-    let (source, analysis) = analysis::analyze(inner, request, &mapped)?;
-    let hard_lines = split_hard_lines(request.text(), &mapped)?;
-    let mut lines = Vec::with_capacity(hard_lines.len());
-    let mut runs = Vec::new();
-    let mut line_top = 0.0f32;
-    let mut paragraph_ink = None;
-    let mut max_advance = 0.0f32;
-    for (index, hard_line) in hard_lines.iter().enumerate() {
-        let segments = fallback::map_line(fallback::FallbackLine {
-            inner,
-            snapshot,
-            request,
-            source: &source,
-            analysis: &analysis,
-            mapped: &mapped,
-            start_unit: hard_line.start_unit,
-            end_unit: hard_line.end_unit,
-            font_revision,
-        })?;
-        let shaped = runs::shape_line(
-            inner,
-            runs::LineShapeInput {
-                request,
-                analysis: &analysis,
-                mapped: &mapped,
-                segments: &segments,
-                line_index: index as u32,
-                range: TextRange::new(hard_line.start_byte, hard_line.end_byte),
-                top: line_top,
-                font_revision,
-            },
-        )?;
-        line_top += shaped.metrics.height.0;
-        max_advance = max_advance.max(shaped.metrics.advance_width.0);
-        paragraph_ink = union_optional(paragraph_ink, shaped.metrics.ink_bounds);
-        lines.push(shaped.metrics);
-        runs.extend(shaped.runs);
-    }
-    let line_count = u32::try_from(lines.len()).map_err(|_| TextError::BudgetExhausted)?;
-    let first_baseline = lines.first().map_or(0.0, |line| line.baseline_y.0);
-    let last_baseline = lines
-        .last()
-        .map_or(first_baseline, |line| line.baseline_y.0);
-    let ink_bounds = paragraph_ink.unwrap_or_else(|| Rect::from_xywh(0.0, 0.0, 0.0, 0.0));
-    let metrics = ParagraphMetrics::new_checked(
-        Size::new(Px(max_advance), Px(line_top)),
-        ink_bounds,
-        Px(first_baseline),
-        Px(last_baseline),
-        line_count,
-        false,
-    )?;
-    let boundaries = grapheme_boundaries(request.text());
-    let levels = grapheme_bidi_levels(&boundaries, &analysis, &mapped);
-    Ok(
-        ParagraphLayoutParts::new(Arc::clone(request.shared_text()), metrics, lines, runs)
-            .with_source_revision(request.revision())
-            .with_shape_revision(font_revision)
-            .with_scale_factor(request.scale_factor())
-            .with_grapheme_boundaries(boundaries)
-            .with_bidi_levels(levels),
-    )
-}
-
-/// Splits only the hard separators accepted by checked paragraph geometry and preserves a final empty line.
-fn split_hard_lines(text: &str, mapped: &Utf16Text) -> Result<Vec<HardLine>, TextError> {
-    let mut result = Vec::new();
-    let mut line_start = 0usize;
-    let mut chars = text.char_indices().peekable();
-    while let Some((byte, scalar)) = chars.next() {
-        let separator_end = if scalar == '\n' || scalar == '\u{2028}' || scalar == '\u{2029}' {
-            Some(byte + scalar.len_utf8())
-        } else if scalar == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
-            let (next_byte, next) = chars.next().ok_or(TextError::InvalidLayoutMetrics)?;
-            Some(next_byte + next.len_utf8())
-        } else {
-            None
-        };
-        if let Some(after) = separator_end {
-            let start_unit = mapped
-                .byte_to_unit(line_start)
-                .ok_or(TextError::InvalidLayoutMetrics)? as usize;
-            let end_unit = mapped
-                .byte_to_unit(byte)
-                .ok_or(TextError::InvalidLayoutMetrics)? as usize;
-            result.push(HardLine {
-                start_byte: line_start,
-                end_byte: byte,
-                start_unit,
-                end_unit,
-            });
-            line_start = after;
-        }
-    }
-    let start_unit = mapped
-        .byte_to_unit(line_start)
-        .ok_or(TextError::InvalidLayoutMetrics)? as usize;
-    let end_unit = mapped
-        .byte_to_unit(text.len())
-        .ok_or(TextError::InvalidLayoutMetrics)? as usize;
-    result.push(HardLine {
-        start_byte: line_start,
-        end_byte: text.len(),
-        start_unit,
-        end_unit,
-    });
-    Ok(result)
-}
-
-/// Expands a rectangle union without changing the original allocation or coordinate space.
-fn union_optional(current: Option<Rect<Px>>, next: Rect<Px>) -> Option<Rect<Px>> {
-    if next.size.width.0 <= 0.0 || next.size.height.0 <= 0.0 {
-        return current;
-    }
-    Some(match current {
-        None => next,
-        Some(old) => {
-            let left = old.origin.x.0.min(next.origin.x.0);
-            let top = old.origin.y.0.min(next.origin.y.0);
-            let right = old.max_x().max(next.max_x());
-            let bottom = old.max_y().max(next.max_y());
-            Rect::from_xywh(left, top, right - left, bottom - top)
-        }
-    })
 }

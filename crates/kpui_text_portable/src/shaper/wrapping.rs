@@ -76,7 +76,9 @@ pub(crate) fn wrap_segment(
             }
             width += cluster_width;
             end_index += 1;
-            if mode == WrapMode::WordWrap && line_breaks.binary_search(&cluster_end).is_ok() {
+            if matches!(mode, WrapMode::Word | WrapMode::WordWrap)
+                && line_breaks.binary_search(&cluster_end).is_ok()
+            {
                 last_word_break = Some(end_index);
             }
             if width > width_limit {
@@ -85,7 +87,7 @@ pub(crate) fn wrap_segment(
             let _ = cluster_start;
         }
         if end_index < graphemes.len()
-            && mode == WrapMode::WordWrap
+            && matches!(mode, WrapMode::Word | WrapMode::WordWrap)
             && let Some(word_end) = last_word_break.filter(|word_end| *word_end > first)
         {
             end_index = word_end;

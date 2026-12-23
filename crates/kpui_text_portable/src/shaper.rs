@@ -8,8 +8,8 @@ mod wrapping;
 use crate::fonts::FONTS;
 use font::{FontChoice, GlyphRasterDescriptor, RunShapeContext, choose_font, shape_run};
 use kpui_text::{
-    LineMetrics, ParagraphLayoutParts, ParagraphMetrics, ParagraphRequest, PositionedGlyphRun,
-    TextError, TextRange, TextSpanStyle,
+    AllocationReservation, LineMetrics, ParagraphLayoutParts, ParagraphMetrics, ParagraphRequest,
+    PositionedGlyphRun, ReservationBackedBuilder, TextError, TextRange, TextSpanStyle,
 };
 use kpui_types::{Px, Rect, Revision, Size};
 use std::collections::HashMap;
@@ -32,6 +32,7 @@ struct ParagraphShapeContext<'a> {
     request: &'a ParagraphRequest,
     family_hash: u64,
     controller: &'a kpui_text::TextMemoryController,
+    reservation: &'a ReservationBackedBuilder,
     registry: &'a kpui_text::GlyphKeyRegistry,
     descriptors: &'a Mutex<HashMap<kpui_types::GlyphCacheId, GlyphRasterDescriptor>>,
 }
@@ -42,7 +43,16 @@ pub(crate) fn shape_paragraph(
     registry: &kpui_text::GlyphKeyRegistry,
     descriptors: &Mutex<HashMap<kpui_types::GlyphCacheId, GlyphRasterDescriptor>>,
     controller: &kpui_text::TextMemoryController,
+    reservation: &ReservationBackedBuilder,
 ) -> Result<ParagraphLayoutParts, TextError> {
+    let estimate = request
+        .text()
+        .len()
+        .checked_mul(96)
+        .and_then(|bytes| bytes.checked_add(2048))
+        .ok_or(TextError::BudgetExhausted)?;
+    let _intermediate_reservation: AllocationReservation =
+        reservation.reserve_allocation(estimate)?;
     validate_request(request)?;
     let text = request.text();
     let visual_ranges = make_visual_ranges(request)?;
@@ -52,6 +62,7 @@ pub(crate) fn shape_paragraph(
         request,
         family_hash: hash_family(request),
         controller,
+        reservation,
         registry,
         descriptors,
     };
@@ -192,17 +203,18 @@ fn shape_visual_groups(
                 locale: context.request.locale(),
                 scale_factor: context.request.scale_factor(),
                 style: group.style,
+                reservation: context.reservation,
             },
             context.registry,
             context.descriptors,
         )?;
         merge_bounds(&mut line_ink, shaped.ink_bounds);
         cursor_x += shaped.advance;
-        runs.push(PositionedGlyphRun::new(
-            line_index,
-            group.style,
-            shaped.glyphs,
-        ));
+        runs.push(
+            PositionedGlyphRun::new(line_index, group.style, shaped.glyphs)
+                .with_font_binding(shaped.binding, shaped.resource)
+                .with_glyph_key_leases(shaped.key_leases),
+        );
     }
     Ok(LineShape {
         runs,

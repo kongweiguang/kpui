@@ -100,12 +100,12 @@ pub(crate) fn rasterize(
     if let Some(bitmap) = rasterize_bitmap(&font, glyph_id, size)? {
         return Ok(bitmap);
     }
-    let location = if asset.kind == crate::fonts::FontKind::Variable {
-        font.axes()
-            .location([("wght", f32::from(descriptor.weight))])
-    } else {
-        skrifa::instance::Location::default()
-    };
+    let location = crate::shaper::font::variation_location(
+        &font,
+        asset.kind,
+        descriptor.weight,
+        descriptor.variation_instance,
+    );
     let Some(outline) = font.outline_glyphs().get(glyph_id) else {
         return fallback_box(size, descriptor.italic);
     };

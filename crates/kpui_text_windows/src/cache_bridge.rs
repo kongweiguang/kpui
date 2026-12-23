@@ -8,7 +8,10 @@ use crate::shaper;
 use crate::{
     GlyphRasterRequest, ParagraphLayout, ParagraphRequest, TextBackend, TextError, TextProfile,
 };
-use kpui_text::{GlyphKeyRegistry, GlyphRasterKey, TextLayoutCache, TextMemoryController};
+use kpui_text::{
+    FontResourceLease, GlyphKeyLease, GlyphRasterKey, RunFontBinding, TextLayoutCache,
+    TextMemoryController,
+};
 use kpui_types::{GlyphCacheId, Revision};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -70,16 +73,17 @@ impl TextBackend for DirectWriteBackend {
         let inner = self.inner.as_ref().ok_or(TextError::BackendUnavailable)?;
         for _ in 0..=1 {
             let revision = inner.controller.font_revision();
-            let shaped =
-                inner
-                    .cache
-                    .get_or_shape_with_font_rev(request, revision, |font_revision| {
-                        let snapshot = inner.font_snapshot();
-                        if snapshot.revision != font_revision {
-                            return Err(TextError::StaleFontRevision);
-                        }
-                        shaper::shape_paragraph(inner, &snapshot, request, font_revision)
-                    });
+            let shaped = inner.cache.get_or_shape_with_reservation(
+                request,
+                revision,
+                |font_revision, builder| {
+                    let snapshot = inner.font_snapshot();
+                    if snapshot.revision != font_revision {
+                        return Err(TextError::StaleFontRevision);
+                    }
+                    shaper::shape_paragraph(inner, &snapshot, request, font_revision, builder)
+                },
+            );
             match shaped {
                 Err(TextError::StaleFontRevision) => continue,
                 result => return result,
@@ -105,11 +109,11 @@ pub(crate) struct FontSnapshot {
 /// Cached glyph descriptor owns the exact face and placement data needed by rasterization.
 #[derive(Debug)]
 pub(crate) struct GlyphRunDescriptor {
-    pub(crate) face: Arc<ComPtr<IDWriteFontFace>>,
+    pub(crate) resource: FontResourceLease,
+    pub(crate) binding: RunFontBinding,
+    pub(crate) key_lease: Option<GlyphKeyLease>,
     pub(crate) glyph_id: u16,
     pub(crate) font_em_size: f32,
-    pub(crate) advance: f32,
-    pub(crate) offset: DWriteGlyphOffset,
     pub(crate) scale: f32,
     pub(crate) ink_bounds: kpui_types::Rect<kpui_types::Px>,
 }
@@ -127,7 +131,7 @@ pub(crate) struct BackendInner {
     pub(crate) analyzer: ComPtr<IDWriteTextAnalyzer1>,
     pub(crate) controller: TextMemoryController,
     pub(crate) cache: TextLayoutCache,
-    pub(crate) registry: GlyphKeyRegistry,
+    pub(crate) registry: kpui_text::GlyphKeyRegistry,
     fonts: RwLock<Arc<FontSnapshot>>,
     font_factory: ComPtr<IDWriteFactory2>,
     descriptors: Mutex<DescriptorCache>,
@@ -154,7 +158,7 @@ impl BackendInner {
             analyzer,
             cache: TextLayoutCache::new(controller.clone()),
             controller,
-            registry: GlyphKeyRegistry::default(),
+            registry: kpui_text::GlyphKeyRegistry::default(),
             fonts: RwLock::new(fonts),
             font_factory: factory2,
             descriptors: Mutex::new(DescriptorCache::default()),
@@ -195,12 +199,14 @@ impl BackendInner {
     pub(crate) fn intern_descriptor(
         &self,
         key: GlyphRasterKey,
-        descriptor: GlyphRunDescriptor,
-    ) -> Result<GlyphCacheId, TextError> {
-        let id = self.registry.intern(&key);
+        mut descriptor: GlyphRunDescriptor,
+    ) -> Result<GlyphKeyLease, TextError> {
+        let key_lease = self.registry.intern_lease(&key)?;
+        let id = key_lease.glyph_id();
         if !id.is_defined() {
             return Err(TextError::BudgetExhausted);
         }
+        descriptor.key_lease = Some(key_lease.clone());
         let mut cache = self
             .descriptors
             .lock()
@@ -215,7 +221,7 @@ impl BackendInner {
                 cache.entries.remove(&oldest);
             }
         }
-        Ok(id)
+        Ok(key_lease)
     }
 
     /// Clones the descriptor owner while releasing the map lock before native raster calls.

@@ -11,7 +11,8 @@ pub use layout::ParagraphLayout;
 
 pub use parts::ParagraphLayoutParts;
 pub use request::{
-    LineMetrics, ParagraphRequest, PositionedGlyph, PositionedGlyphRun, TextSpan, TextSpanStyle,
+    DetachedGlyphBinding, LineMetrics, ParagraphRequest, PositionedGlyph, PositionedGlyphRun,
+    TextSpan, TextSpanStyle,
 };
 
 use crate::ParagraphMetrics;
@@ -27,7 +28,9 @@ pub enum WrapMode {
     /// Breaks only at explicit hard line separators.
     #[default]
     NoWrap,
-    /// Prefers UAX #14 word opportunities and falls back to grapheme boundaries.
+    /// Prefers word opportunities and falls back to grapheme boundaries.
+    Word,
+    /// Compatibility spelling for the word-wrapping policy.
     WordWrap,
     /// Wraps at grapheme boundaries.
     CharacterWrap,

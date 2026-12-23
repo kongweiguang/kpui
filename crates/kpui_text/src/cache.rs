@@ -5,7 +5,7 @@
 mod builder;
 mod controller;
 
-pub use builder::ReservationBackedBuilder;
+pub use builder::{AllocationReservation, ReservationBackedBuilder};
 pub use controller::{
     FontLookupResult, IntoFontRevision, MAX_LIVE_TEXT_ENTRIES, MAX_NEGATIVE_FONT_ENTRIES,
     MAX_SINGLE_PARAGRAPH_BYTES, MissingFontGuard, TEXT_CACHE_BUDGET_BYTES,
@@ -100,6 +100,21 @@ impl TextLayoutCache {
         font_revision: Revision,
         mut shape: impl FnMut(Revision) -> Result<ParagraphLayoutParts, TextError>,
     ) -> Result<Arc<ParagraphLayout>, TextError> {
+        self.get_or_shape_with_reservation(request, font_revision, |revision, _builder| {
+            shape(revision)
+        })
+    }
+
+    /// Shapes with a shared reservation scope for output and all intermediate buffers.
+    pub fn get_or_shape_with_reservation(
+        &self,
+        request: &ParagraphRequest,
+        font_revision: Revision,
+        mut shape: impl FnMut(
+            Revision,
+            &ReservationBackedBuilder,
+        ) -> Result<ParagraphLayoutParts, TextError>,
+    ) -> Result<Arc<ParagraphLayout>, TextError> {
         let key = ParagraphShapeKey::from_request(request)?;
         self.controller.observe_font_revision(font_revision);
         for _ in 0..=1 {
@@ -192,11 +207,14 @@ impl TextLayoutCache {
         request: &ParagraphRequest,
         key: ParagraphShapeKey,
         font_revision: Revision,
-        shape: &mut impl FnMut(Revision) -> Result<ParagraphLayoutParts, TextError>,
+        shape: &mut impl FnMut(
+            Revision,
+            &ReservationBackedBuilder,
+        ) -> Result<ParagraphLayoutParts, TextError>,
     ) -> Result<ShapeAttempt, TextError> {
         let capacity = ParagraphLayout::estimated_payload_capacity(request.text());
         let builder = self.prepare_builder(capacity)?;
-        let parts = shape(font_revision)?;
+        let parts = shape(font_revision, &builder)?;
         let reservation = builder.into_reservation();
         let layout = Arc::new(ParagraphLayout::build_checked_with_token(
             parts,

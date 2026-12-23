@@ -69,27 +69,63 @@ impl TextBackend for PinnedPortableTextBackend {
             .controller()
             .set_font_collection_revision(request.font_collection_revision());
         let controller = self.cache.controller().clone();
-        self.cache.get_or_shape(request, || {
-            shaper::shape_paragraph(
-                request,
-                &self.glyph_registry,
-                &self.descriptors,
-                &controller,
-            )
-        })
+        self.cache.get_or_shape_with_reservation(
+            request,
+            self.cache.controller().font_revision(),
+            |font_revision, builder| {
+                let _ = font_revision;
+                shaper::shape_paragraph(
+                    request,
+                    &self.glyph_registry,
+                    &self.descriptors,
+                    &controller,
+                    builder,
+                )
+            },
+        )
     }
 
     /// Rasterizes Skrifa outlines or embedded masks into deterministic grayscale coverage.
     fn rasterize(&self, request: &GlyphRasterRequest) -> Result<GlyphBitmap, TextError> {
-        let descriptor = lock_descriptors(&self.descriptors)
-            .get(&request.cache_id())
-            .copied()
-            .unwrap_or(GlyphRasterDescriptor {
-                font_id: 1,
-                weight: 400,
-                italic: request.is_italic(),
-                missing: false,
-            });
+        let descriptors = lock_descriptors(&self.descriptors);
+        let descriptor = match (
+            request.font_binding(),
+            request.font_resource_lease(),
+            request.glyph_key_lease(),
+        ) {
+            (Some(binding), Some(resource), Some(key_lease)) => {
+                let key = key_lease.key().ok_or(TextError::InvalidRasterRequest)?;
+                let asset_id = resource
+                    .resource::<u64>()
+                    .copied()
+                    .ok_or(TextError::InvalidRasterRequest)?;
+                if !binding.matches(resource)
+                    || key_lease.glyph_id() != request.cache_id()
+                    || key.font_resource_revision() != binding.resource_revision()
+                    || key.variation_instance() != binding.variation_instance()
+                {
+                    return Err(TextError::InvalidRasterRequest);
+                }
+                GlyphRasterDescriptor {
+                    font_id: asset_id,
+                    weight: key.weight(),
+                    italic: key.is_italic(),
+                    missing: binding.raster_flags() & 4 != 0,
+                    variation_instance: binding.variation_instance(),
+                }
+            }
+            _ => descriptors
+                .get(&request.cache_id())
+                .copied()
+                .unwrap_or(GlyphRasterDescriptor {
+                    font_id: 1,
+                    weight: 400,
+                    italic: request.is_italic(),
+                    missing: false,
+                    variation_instance: kpui_text::VariationInstanceId::NONE,
+                }),
+        };
+        drop(descriptors);
         raster::rasterize(request, descriptor)
     }
 }

@@ -7,29 +7,29 @@ use crate::cache_bridge::BackendInner;
 use crate::com;
 use crate::com::analysis_sink::{AnalysisData, AnalysisSink, AnalysisSource};
 use crate::utf16::Utf16Text;
-use kpui_text::ParagraphRequest;
+use kpui_text::{ParagraphRequest, ReservationBackedBuilder};
 
 /// Creates callback objects, runs all three analysis passes, and returns owned results.
 pub(crate) fn analyze(
     inner: &BackendInner,
     request: &ParagraphRequest,
     mapped: &Utf16Text,
+    builder: &ReservationBackedBuilder,
 ) -> Result<(AnalysisSource, AnalysisData), TextError> {
-    let mut locale: Vec<u16> = request.locale().encode_utf16().collect();
-    locale.push(0);
     let source = AnalysisSource::new(
-        mapped.units().to_vec(),
-        locale,
+        mapped.units(),
+        request.locale(),
         paragraph_is_rtl(request.text()),
-    );
-    let sink = AnalysisSink::new(mapped.units().len());
+        builder,
+    )?;
+    let sink = AnalysisSink::new(mapped.units().len(), builder)?;
     com::analyze_text(
         &inner.analyzer,
         source.as_raw(),
         sink.as_raw(),
         mapped.units().len() as u32,
     )?;
-    Ok((source, sink.snapshot()))
+    Ok((source, sink.snapshot(builder)?))
 }
 
 /// Chooses the paragraph base direction from the first strong directional scalar.

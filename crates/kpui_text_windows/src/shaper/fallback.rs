@@ -11,7 +11,7 @@ use crate::com::{
     vtables::{DWriteScriptAnalysis, IDWriteFont, IDWriteFontFace},
 };
 use crate::utf16::Utf16Text;
-use kpui_text::{FontLookupResult, ParagraphRequest, TextSpanStyle};
+use kpui_text::{FontLookupResult, FontResourceLease, ParagraphRequest, TextSpanStyle};
 use kpui_types::Revision;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub(crate) struct FontSegment {
     pub(crate) start_byte: usize,
     pub(crate) style: TextSpanStyle,
     pub(crate) face: Arc<ComPtr<IDWriteFontFace>>,
+    pub(crate) resource: FontResourceLease,
     pub(crate) font_scale: f32,
     pub(crate) script: DWriteScriptAnalysis,
     pub(crate) bidi_level: u8,
@@ -115,6 +116,7 @@ fn map_one_range(
         return Ok(skip_missing_range(input, position, count, family_hash));
     }
     let (face, font_scale) = select_font_face(base_font, font, base_supported, scale)?;
+    let resource = FontResourceLease::from_arc(Arc::clone(&face));
     let next_unit = if base_supported {
         range_end
     } else {
@@ -130,6 +132,7 @@ fn map_one_range(
         start_byte,
         style,
         face,
+        resource,
         font_scale,
         script: resolved_script(
             input.request,

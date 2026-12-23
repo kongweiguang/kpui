@@ -330,6 +330,39 @@ pub(crate) fn face_metrics(face: &ComPtr<IDWriteFontFace>) -> DWriteFontMetrics 
     metrics
 }
 
+/// Returns a glyph's canonical design advance scaled to the requested em size.
+pub(crate) fn canonical_glyph_advance(
+    face: &ComPtr<IDWriteFontFace>,
+    glyph: u16,
+    em_size: f32,
+) -> Result<f32, TextError> {
+    if !em_size.is_finite() || em_size <= 0.0 {
+        return Err(TextError::InvalidRasterRequest);
+    }
+    let mut metrics = DWriteGlyphMetrics {
+        left_side_bearing: 0,
+        advance_width: 0,
+        right_side_bearing: 0,
+        top_side_bearing: 0,
+        advance_height: 0,
+        bottom_side_bearing: 0,
+        vertical_origin_y: 0,
+    };
+    // SAFETY: The face is live, the single glyph index is valid storage, and the metrics output is writable.
+    let result = unsafe {
+        ((*(*face.as_ptr()).vtable).get_design_glyph_metrics)(
+            face.as_ptr(),
+            &glyph,
+            1,
+            &mut metrics,
+            0,
+        )
+    };
+    check_hresult(result)?;
+    let design_units = f32::from(face_metrics(face).design_units_per_em.max(1));
+    Ok(metrics.advance_width as f32 * em_size / design_units)
+}
+
 /// Inputs for one one-glyph DirectWrite analysis request.
 pub(crate) struct GlyphAnalysisInput<'a> {
     pub(crate) face: &'a ComPtr<IDWriteFontFace>,

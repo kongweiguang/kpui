@@ -7,7 +7,10 @@ use harfrust::{
     BufferClusterLevel, Direction, GlyphInfo, GlyphPosition, ShaperData, ShaperInstance,
     UnicodeBuffer,
 };
-use kpui_text::{GlyphKeyRegistry, GlyphRasterKey, PositionedGlyph, TextError, TextSpanStyle};
+use kpui_text::{
+    FontResourceLease, GlyphKeyLease, GlyphKeyRegistry, GlyphRasterKey, PositionedGlyph,
+    RunFontBinding, TextError, TextSpanStyle, VariationAxisCoordinate, VariationInstanceId,
+};
 use kpui_types::{GlyphCacheId, Px, Rect, ScaleFactor};
 use skrifa::{FontRef, GlyphId, MetadataProvider, instance::Size};
 use std::collections::HashMap;
@@ -19,6 +22,7 @@ pub(crate) struct GlyphRasterDescriptor {
     pub weight: u16,
     pub italic: bool,
     pub missing: bool,
+    pub variation_instance: VariationInstanceId,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +30,9 @@ pub(crate) struct ShapedRun {
     pub glyphs: Vec<PositionedGlyph>,
     pub advance: f32,
     pub ink_bounds: Rect<Px>,
+    pub resource: FontResourceLease,
+    pub binding: RunFontBinding,
+    pub key_leases: Vec<GlyphKeyLease>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +76,7 @@ pub(crate) struct RunShapeContext<'a> {
     pub locale: &'a str,
     pub scale_factor: ScaleFactor,
     pub style: TextSpanStyle,
+    pub reservation: &'a kpui_text::ReservationBackedBuilder,
 }
 
 #[derive(Clone, Copy)]
@@ -90,12 +98,22 @@ pub(crate) fn shape_run(
     registry: &GlyphKeyRegistry,
     descriptors: &Mutex<HashMap<GlyphCacheId, GlyphRasterDescriptor>>,
 ) -> Result<ShapedRun, TextError> {
+    let estimated = text
+        .len()
+        .checked_mul(96)
+        .and_then(|bytes| bytes.checked_add(1024))
+        .ok_or(TextError::BudgetExhausted)?;
+    let _run_reservation = context.reservation.reserve_allocation(estimated)?;
     let font =
         FontRef::new(context.choice.asset.bytes).map_err(|_| TextError::BackendUnavailable)?;
     let shaper_data = ShaperData::new(&font);
     let instance = (context.choice.asset.kind == FontKind::Variable).then(|| {
         ShaperInstance::from_variations(&font, [("wght", f32::from(context.style.weight()))])
     });
+    let variation = variation_instance(context.choice.asset.kind, context.style)?;
+    let resource = portable_resource(context.choice.asset.id);
+    let raster_size_q6 =
+        kpui_text::quantize_px_q6(context.style.font_size(), context.scale_factor)?;
     let shaper = shaper_data
         .shaper(&font)
         .instance(instance.as_ref())
@@ -107,6 +125,7 @@ pub(crate) fn shape_run(
         &skrifa_font,
         context.choice.asset.kind,
         context.style.weight(),
+        variation,
     );
     let metrics = skrifa_font.glyph_metrics(Size::new(context.style.font_size().0), &location);
     let positions = shaped.glyph_positions();
@@ -118,6 +137,7 @@ pub(crate) fn shape_run(
         .sum();
     let mut pen_x = 0.0f32;
     let mut glyphs = Vec::with_capacity(infos.len());
+    let mut key_leases = Vec::with_capacity(infos.len());
     let mut ink = None;
     for (info, position) in infos.iter().zip(positions) {
         let input = GlyphPositionContext {
@@ -130,16 +150,32 @@ pub(crate) fn shape_run(
             upem,
             pen_x,
         };
-        let (glyph, glyph_ink) = position_glyph(input, registry, descriptors)?;
+        let (glyph, glyph_ink, key_lease) =
+            position_glyph(input, registry, descriptors, &resource, variation)?;
         merge_ink(&mut ink, glyph_ink);
         pen_x += glyph.advance.0;
         glyphs.push(glyph);
+        key_leases.push(key_lease);
     }
-    glyphs.sort_by(|left, right| left.x.0.total_cmp(&right.x.0));
+    let mut paired: Vec<_> = glyphs.into_iter().zip(key_leases).collect();
+    paired.sort_by(|left, right| left.0.x.0.total_cmp(&right.0.x.0));
+    let (glyphs, key_leases): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
     Ok(ShapedRun {
         glyphs,
         advance: total_advance,
         ink_bounds: ink_rect(ink, context.x_origin, context.baseline),
+        resource: resource.clone(),
+        binding: RunFontBinding::new(
+            resource.resource_id(),
+            1,
+            0,
+            variation,
+            raster_size_q6,
+            u16::from(context.style.is_italic())
+                | (u16::from(context.choice.asset.kind == FontKind::Emoji) << 1)
+                | (u16::from(context.choice.missing) << 2),
+        ),
+        key_leases,
     })
 }
 
@@ -167,7 +203,9 @@ fn position_glyph(
     input: GlyphPositionContext<'_, '_>,
     registry: &GlyphKeyRegistry,
     descriptors: &Mutex<HashMap<GlyphCacheId, GlyphRasterDescriptor>>,
-) -> Result<(PositionedGlyph, Rect<Px>), TextError> {
+    resource: &FontResourceLease,
+    variation: VariationInstanceId,
+) -> Result<(PositionedGlyph, Rect<Px>, GlyphKeyLease), TextError> {
     let context = input.run;
     let glyph_id = input.info.glyph_id;
     let advance =
@@ -185,8 +223,16 @@ fn position_glyph(
         baseline,
         context.style,
     );
+    let key_lease = intern_glyph(
+        context,
+        glyph_id,
+        registry,
+        descriptors,
+        resource,
+        variation,
+    )?;
     let glyph = PositionedGlyph {
-        cache_id: intern_glyph(context, glyph_id, registry, descriptors)?,
+        cache_id: key_lease.glyph_id(),
         glyph_id,
         byte_offset: context.global_start + input.info.cluster as usize,
         char_byte_len: cluster_length(input.text, input.infos, input.info.cluster as usize),
@@ -195,7 +241,7 @@ fn position_glyph(
         advance: Px(advance),
         ink_rect: ink,
     };
-    Ok((glyph, ink))
+    Ok((glyph, ink, key_lease))
 }
 
 /// Interns the full raster key and records the font data needed to rasterize it.
@@ -204,15 +250,18 @@ fn intern_glyph(
     glyph_id: u32,
     registry: &GlyphKeyRegistry,
     descriptors: &Mutex<HashMap<GlyphCacheId, GlyphRasterDescriptor>>,
-) -> Result<GlyphCacheId, TextError> {
+    resource: &FontResourceLease,
+    variation: VariationInstanceId,
+) -> Result<GlyphKeyLease, TextError> {
     let gid = u16::try_from(glyph_id).map_err(|_| TextError::InvalidRasterRequest)?;
     let key = GlyphRasterKey::new(
-        context.choice.asset.id,
+        resource.resource_id().get(),
         gid,
         kpui_text::quantize_px_q6(context.style.font_size(), context.scale_factor)?,
     )
     .with_font_resource_revision(1)
     .with_variation_hash(context.style.variation_hash())
+    .with_variation_instance(variation)
     .with_weight(context.style.weight())
     .with_italic(context.style.is_italic())
     .with_raster_mode(if context.choice.asset.kind == FontKind::Emoji {
@@ -220,17 +269,48 @@ fn intern_glyph(
     } else {
         kpui_text::RasterMode::Grayscale
     });
-    let cache_id = registry.intern(&key);
+    let key_lease = registry.intern_lease(&key)?;
     lock_descriptors(descriptors).insert(
-        cache_id,
+        key_lease.glyph_id(),
         GlyphRasterDescriptor {
             font_id: context.choice.asset.id,
             weight: context.style.weight(),
             italic: context.style.is_italic(),
             missing: context.choice.missing,
+            variation_instance: variation,
         },
     );
-    Ok(cache_id)
+    Ok(key_lease)
+}
+
+/// Resolves the exact font lease retained for one pinned embedded asset.
+fn portable_resource(asset_id: u64) -> FontResourceLease {
+    static RESOURCES: std::sync::OnceLock<[FontResourceLease; 7]> = std::sync::OnceLock::new();
+    let resources = RESOURCES
+        .get_or_init(|| std::array::from_fn(|index| FontResourceLease::new(index as u64 + 1)));
+    usize::try_from(asset_id.saturating_sub(1))
+        .ok()
+        .and_then(|index| resources.get(index))
+        .cloned()
+        .unwrap_or_else(|| FontResourceLease::new(asset_id))
+}
+
+/// Interns the resolved normalized weight coordinate for variable font instances.
+fn variation_instance(
+    kind: FontKind,
+    style: TextSpanStyle,
+) -> Result<VariationInstanceId, TextError> {
+    if !style.variation_instance().is_empty() {
+        return Ok(style.variation_instance());
+    }
+    if kind != FontKind::Variable {
+        return Ok(VariationInstanceId::NONE);
+    }
+    let normalized_weight = ((f32::from(style.weight()) - 500.0) / 400.0).clamp(-1.0, 1.0);
+    kpui_text::global_variation_registry().intern(&[VariationAxisCoordinate::new(
+        u32::from_be_bytes(*b"wght"),
+        normalized_weight,
+    )])
 }
 
 /// Converts accumulated outline bounds into a paragraph-local rectangle.
@@ -274,13 +354,24 @@ fn is_ignorable(ch: char) -> bool {
 }
 
 /// Resolves Skrifa normalized coordinates for variable-font metrics.
-fn variation_location(
+pub(crate) fn variation_location(
     font: &FontRef<'_>,
     kind: FontKind,
     weight: u16,
+    variation: VariationInstanceId,
 ) -> skrifa::instance::Location {
     if kind == FontKind::Variable {
-        font.axes().location([("wght", f32::from(weight))])
+        let normalized_weight = kpui_text::global_variation_registry()
+            .coordinates(variation)
+            .and_then(|axes| {
+                axes.into_iter()
+                    .find(|axis| axis.tag() == u32::from_be_bytes(*b"wght"))
+            })
+            .map(|axis| axis.value());
+        let design_weight = normalized_weight.map_or(f32::from(weight), |value| {
+            (500.0 + value * 400.0).clamp(100.0, 900.0)
+        });
+        font.axes().location([("wght", design_weight)])
     } else {
         skrifa::instance::Location::default()
     }

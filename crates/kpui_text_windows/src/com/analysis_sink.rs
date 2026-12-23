@@ -9,8 +9,13 @@
 
 use super::vtables::*;
 use super::{register_callback_object, unregister_callback_object};
+mod data;
+mod reserve;
 use core::ffi::c_void;
 use core::ptr;
+pub(crate) use data::AnalysisData;
+use kpui_text::{AllocationReservation, ReservationBackedBuilder};
+use reserve::copy_reserved;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const S_OK: HResult = 0;
@@ -24,6 +29,8 @@ struct SourceObject {
     text: Box<[u16]>,
     locale: Box<[u16]>,
     reading_direction: i32,
+    _text_reservation: AllocationReservation,
+    _locale_reservation: AllocationReservation,
 }
 
 #[repr(C)]
@@ -33,6 +40,9 @@ struct SinkObject {
     scripts: Vec<DWriteScriptAnalysis>,
     bidi_levels: Vec<u8>,
     breaks: Vec<DWriteLineBreakpoint>,
+    _script_reservation: AllocationReservation,
+    _bidi_reservation: AllocationReservation,
+    _break_reservation: AllocationReservation,
 }
 
 static SOURCE_VTABLE: IDWriteTextAnalysisSourceVTable = IDWriteTextAnalysisSourceVTable {
@@ -66,19 +76,38 @@ pub(crate) struct AnalysisSource {
 }
 
 impl AnalysisSource {
-    /// Creates a contiguous source whose callback pointers remain stable until drop.
-    pub(crate) fn new(text: Vec<u16>, locale: Vec<u16>, right_to_left: bool) -> Self {
+    /// Creates a contiguous source after reserving both encoded text and locale buffers.
+    pub(crate) fn new(
+        text: &[u16],
+        locale: &str,
+        right_to_left: bool,
+        builder: &ReservationBackedBuilder,
+    ) -> Result<Self, crate::TextError> {
+        let locale_len = locale.encode_utf16().count().saturating_add(1);
+        let text_reservation =
+            builder.reserve_allocation(text.len().saturating_mul(size_of::<u16>()))?;
+        let locale_reservation =
+            builder.reserve_allocation(locale_len.saturating_mul(size_of::<u16>()))?;
+        let text = copy_reserved(text)?;
+        let mut locale_units = Vec::new();
+        locale_units
+            .try_reserve_exact(locale_len)
+            .map_err(|_| crate::TextError::BudgetExhausted)?;
+        locale_units.extend(locale.encode_utf16());
+        locale_units.push(0);
         let object = Box::new(SourceObject {
             vtable: &SOURCE_VTABLE,
             references: AtomicU32::new(1),
             text: text.into_boxed_slice(),
-            locale: locale.into_boxed_slice(),
+            locale: locale_units.into_boxed_slice(),
             reading_direction: i32::from(right_to_left),
+            _text_reservation: text_reservation,
+            _locale_reservation: locale_reservation,
         });
         register_callback_object();
-        Self {
+        Ok(Self {
             pointer: Box::into_raw(object).cast(),
-        }
+        })
     }
 
     /// Returns the borrowed ABI pointer for a synchronous analyzer call.
@@ -100,25 +129,36 @@ pub(crate) struct AnalysisSink {
 }
 
 impl AnalysisSink {
-    /// Allocates per-UTF-16-unit output arrays before analysis begins.
-    pub(crate) fn new(text_units: usize) -> Self {
+    /// Allocates per-unit output arrays only after their capacities are reserved.
+    pub(crate) fn new(
+        text_units: usize,
+        builder: &ReservationBackedBuilder,
+    ) -> Result<Self, crate::TextError> {
+        let script_reservation = builder
+            .reserve_allocation(text_units.saturating_mul(size_of::<DWriteScriptAnalysis>()))?;
+        let bidi_reservation = builder.reserve_allocation(text_units)?;
+        let break_reservation = builder
+            .reserve_allocation(text_units.saturating_mul(size_of::<DWriteLineBreakpoint>()))?;
         let object = Box::new(SinkObject {
             vtable: &SINK_VTABLE,
             references: AtomicU32::new(1),
             scripts: vec![
                 DWriteScriptAnalysis {
                     script: 0,
-                    shapes: 0
+                    shapes: 0,
                 };
                 text_units
             ],
             bidi_levels: vec![0; text_units],
             breaks: vec![DWriteLineBreakpoint::default(); text_units],
+            _script_reservation: script_reservation,
+            _bidi_reservation: bidi_reservation,
+            _break_reservation: break_reservation,
         });
         register_callback_object();
-        Self {
+        Ok(Self {
             pointer: Box::into_raw(object).cast(),
-        }
+        })
     }
 
     /// Returns the borrowed ABI pointer for a synchronous analyzer call.
@@ -126,14 +166,31 @@ impl AnalysisSink {
         self.pointer
     }
 
-    /// Copies the analysis arrays after DirectWrite has finished its callbacks.
-    pub(crate) fn snapshot(&self) -> AnalysisData {
+    /// Copies analysis output after reserving its three result arrays.
+    pub(crate) fn snapshot(
+        &self,
+        builder: &ReservationBackedBuilder,
+    ) -> Result<AnalysisData, crate::TextError> {
         // SAFETY: The owning handle keeps the callback object alive and no callbacks are active here.
         let object = unsafe { &*self.pointer.cast::<SinkObject>() };
-        AnalysisData {
+        let bytes = object
+            .scripts
+            .len()
+            .saturating_mul(size_of::<DWriteScriptAnalysis>())
+            .saturating_add(object.bidi_levels.len())
+            .saturating_add(
+                object
+                    .breaks
+                    .len()
+                    .saturating_mul(size_of::<DWriteLineBreakpoint>()),
+            );
+        let reservation = builder.reserve_allocation(bytes)?;
+        Ok(AnalysisData {
             scripts: object.scripts.clone(),
             bidi_levels: object.bidi_levels.clone(),
-        }
+            breaks: object.breaks.clone(),
+            _reservation: reservation,
+        })
     }
 }
 
@@ -142,12 +199,6 @@ impl Drop for AnalysisSink {
         // SAFETY: This owner retains the initial COM reference until its drop.
         unsafe { sink_release(self.pointer.cast()) };
     }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct AnalysisData {
-    pub(crate) scripts: Vec<DWriteScriptAnalysis>,
-    pub(crate) bidi_levels: Vec<u8>,
 }
 
 unsafe extern "system" fn source_query_interface(

@@ -96,6 +96,16 @@ fn two_builder_growth_contention_reserves_replacement_before_releasing_old_stora
     assert_eq!(controller.snapshot(), TextMemorySnapshot::default());
 }
 
+/// Confirms an over-budget external allocation is rejected before any ledger reservation.
+#[test]
+fn builder_rejects_excess_capacity_before_reserving_or_allocating() {
+    let controller = TextMemoryController::new();
+    let result =
+        ReservationBackedBuilder::new_transient(controller.clone(), MAX_SINGLE_PARAGRAPH_BYTES + 1);
+    assert_eq!(result.err(), Some(TextError::BudgetExhausted));
+    assert_eq!(controller.snapshot(), TextMemorySnapshot::default());
+}
+
 /// Confirms duplicate concurrent builders converge on one cached geometry allocation.
 #[test]
 fn duplicate_same_key_completions_return_the_winning_geometry() {
