@@ -6,7 +6,9 @@
 
 pub mod command;
 pub mod config;
+pub mod desktop;
 pub mod event;
+pub mod frame;
 pub mod idle;
 pub mod mock;
 pub mod popup;
@@ -16,7 +18,9 @@ use core::fmt;
 
 pub use command::{CursorIcon, PlatformCommand};
 pub use config::{SurfaceExtent, WindowConfig};
+pub use desktop::{DesktopClient, DesktopCommands, HostSession, LoopControl, WakeHandle};
 pub use event::{PlatformEvent, PointerButton, SurfaceLossReason};
+pub use frame::{FramePermit, FramePermitBook, FramePermitError};
 pub use idle::{CoalescedWaker, Deadline, IdleContract};
 pub use kpui_types::{ImeTargetSnapshot, PopupId, SurfaceId, WindowId};
 pub use mock::{MockPlatformHost, PostMessageError};

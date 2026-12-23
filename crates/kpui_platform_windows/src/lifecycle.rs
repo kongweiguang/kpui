@@ -1,9 +1,12 @@
 // @author kongweiguang
 
+#![deny(unsafe_code)]
+
 //! Generational window lifecycle transitions, independent of native window APIs.
 
 #[cfg(windows)]
-use kpui_platform::{PlatformError, PlatformHost, WindowConfig};
+use kpui_platform::{PlatformError, WindowConfig};
+use kpui_platform::{PlatformHost, PlatformPopupHost};
 use kpui_types::{SurfaceId, WindowId};
 use std::num::NonZeroU32;
 
@@ -322,6 +325,26 @@ fn id_for(index: u32, generation: u32) -> Result<WindowId, ArenaError> {
     NonZeroU32::new(generation)
         .map(|generation| WindowId::new(index, generation))
         .ok_or(ArenaError::UnknownWindow)
+}
+
+/// Exposes one mutable platform owner and its optional popup command capability.
+impl kpui_platform::DesktopCommands for crate::Win32PlatformHost {
+    /// Returns the native host without creating an overlapping mutable alias.
+    fn platform(&mut self) -> &mut dyn PlatformHost {
+        self
+    }
+
+    /// Reuses the same Win32 owner or its deterministic headless popup adapter.
+    fn popup(&mut self) -> Option<&mut dyn PlatformPopupHost> {
+        #[cfg(windows)]
+        {
+            Some(self)
+        }
+        #[cfg(not(windows))]
+        {
+            Some(&mut self.popup_host)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,11 +1,20 @@
 // @author kongweiguang
 
+#![deny(unsafe_code)]
+
 //! Three-tier open render extension contracts (`CanvasPainter`, `RenderPass`, `ExternalSurface`), dedicated error enums, and private-field capability contexts.
 
 use crate::ledger::{DeviceGeneration, RenderError};
 use core::fmt;
 use kpui_scene::SurfaceId;
 use kpui_types::{Color, DevicePx, Px, Rect, Revision, Size};
+
+mod external_surface;
+pub use external_surface::{
+    AcquireSync, AcquiredSurfaceGuard, ChromaSiting, ExternalAlphaMode, ExternalColorSpace,
+    ExternalSurfaceCapabilities, ExternalSurfaceDesc, ExternalSurfaceFormat, Nv12Matrix,
+    Nv12Params, Nv12Range, ReleaseReason, ReleaseTicket, SurfaceFenceTicket,
+};
 
 /// Errors from `CanvasPainter::paint` 2D vector canvas recording and geometry validation (doc `03` §5.4).
 #[non_exhaustive]
@@ -297,13 +306,43 @@ pub trait RenderPass: fmt::Debug + Send + Sync + 'static {
 #[derive(Debug)]
 pub struct ImportCtx {
     device_generation: DeviceGeneration,
+    registered_desc: Option<ExternalSurfaceDesc>,
 }
 
 impl ImportCtx {
     /// Constructs an external surface import context bound to the current device generation.
     #[must_use]
     pub const fn new(device_generation: DeviceGeneration) -> Self {
-        Self { device_generation }
+        Self {
+            device_generation,
+            registered_desc: None,
+        }
+    }
+
+    /// Clears a prior descriptor binding before the next import attempt.
+    pub fn begin_import(&mut self) {
+        self.registered_desc = None;
+    }
+
+    /// Registers checked producer metadata before acquiring the legacy import lease.
+    pub fn register_desc(&mut self, desc: ExternalSurfaceDesc) -> Result<(), SurfaceError> {
+        desc.validate()?;
+        if let Some(registered) = self.registered_desc {
+            if registered != desc {
+                return Err(SurfaceError::ImportFailed(
+                    "conflicting external surface descriptors",
+                ));
+            }
+            return Ok(());
+        }
+        self.registered_desc = Some(desc);
+        Ok(())
+    }
+
+    /// Returns producer metadata registered for the current import operation.
+    #[must_use]
+    pub const fn registered_desc(&self) -> Option<ExternalSurfaceDesc> {
+        self.registered_desc
     }
 
     /// Active device generation.
@@ -354,7 +393,42 @@ impl SurfaceLease {
 /// One of the eight open extension points (Level-3): external native shared texture, hardware-decoded video frame, or `WebView` sub-layer composition contract.
 pub trait ExternalSurface: fmt::Debug + Send + Sync + 'static {
     /// Acquires and pins the latest available external surface lease for the current frame's composition.
+    ///
+    /// Implementations should return `Unavailable` when no frame is ready and must not wait without a bound.
     fn acquire(&mut self, cx: &mut ImportCtx) -> Result<SurfaceLease, SurfaceError>;
+
+    /// Returns checked metadata before acquisition when the producer can describe its surface.
+    fn descriptor(&self) -> Option<ExternalSurfaceDesc> {
+        None
+    }
+
+    /// Acquires a ready frame under a drop-safe release ticket without blocking on pending sync.
+    fn acquire_guard(
+        &mut self,
+        cx: &mut ImportCtx,
+        producer_frame: u64,
+        acquire_sync: AcquireSync,
+        release: ReleaseTicket,
+    ) -> Result<Option<AcquiredSurfaceGuard>, SurfaceError> {
+        if !acquire_sync.is_ready() {
+            release.cancel();
+            return Ok(None);
+        }
+        cx.begin_import();
+        if let Some(desc) = self.descriptor() {
+            cx.register_desc(desc)?;
+        }
+        let import = self.acquire(cx)?;
+        if let Some(desc) = cx.registered_desc() {
+            desc.validate_lease(&import)?;
+        }
+        Ok(Some(AcquiredSurfaceGuard::new(
+            import,
+            producer_frame,
+            acquire_sync,
+            release,
+        )))
+    }
 
     /// Returns the monotonically increasing content revision (unchanged revisions need not trigger host redraws).
     fn content_version(&self) -> Revision;

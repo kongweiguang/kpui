@@ -7,12 +7,17 @@
 //! Public facade for KPUI: an ultra-high-performance native Rust UI framework with one shared desktop and headless runtime.
 
 pub mod application;
+pub mod desktop;
 pub mod host;
 pub mod inspect_bridge;
 pub mod realize;
 pub mod runtime;
 
 pub use application::{AppSetup, Application};
+pub use desktop::{
+    DesktopRuntime, DesktopRuntimeError, EngineCore, ExitPolicy, WindowCloseState, WindowRole,
+    WindowState,
+};
 pub use realize::{
     MAX_VIRTUAL_NESTING, MIN_ROW_HEIGHT_PX, RealizationResult, RealizationStats, RealizeError,
     RealizeRequest, RealizedRow, RowMeasurer, realize_viewport,
@@ -68,6 +73,10 @@ pub use kpui_inspect as inspect;
 /// Public entry-point imports for application, runtime, host, and extension composition.
 pub mod prelude {
     pub use crate::application::{AppSetup, Application};
+    pub use crate::desktop::{
+        DesktopRuntime, DesktopRuntimeError, EngineCore, ExitPolicy, WindowCloseState, WindowRole,
+        WindowState,
+    };
     pub use crate::host::{HeadlessHost, HostCapabilities, HostError, RuntimeHost};
     pub use crate::runtime::{
         AppRuntime, FrameMetrics, PROP_COLOR, PROP_OFFSET_X, PresentationUpdate, RuntimeError,
@@ -84,7 +93,8 @@ pub mod prelude {
         ScrollStrategy,
     };
     pub use kpui_platform::{
-        PlatformCommand, PlatformEvent, PlatformHost, PlatformPopupHost, WindowConfig,
+        DesktopClient, DesktopCommands, FramePermit, FramePermitBook, LoopControl, PlatformCommand,
+        PlatformEvent, PlatformHost, PlatformPopupHost, WakeHandle, WindowConfig,
     };
     pub use kpui_scene::{FramePlan, RenderOp};
     pub use kpui_style::{
