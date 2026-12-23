@@ -1,12 +1,31 @@
 // @author kongweiguang
 
-//! Flat-projected million-node `VirtualTree` and high-performance fixed-column data table family (zero internal Cargo features).
+//! In-memory virtual trees, data tables, and persistent selection primitives.
+
+#![deny(unsafe_code)]
 
 use kpui_types::{AssetId, RowKey};
 
-/// Flat visible row projection snapshot for a tree node (Seam Builder pattern: private fields, single-bool `with_*` builders, `is_*`/`has_*` getters).
+mod selection;
+mod table;
+mod tree;
+
+#[cfg(test)]
+mod tests;
+
+pub use selection::{CellCoordinate, TableSelection, TableSelectionState, TreeSelection};
+pub use table::{
+    ColumnSpec, DataTableModel, DataTableRow, SortDirection, SortKey, SortSpec, VisibleTableRow,
+    VisibleTableSlice,
+};
+pub use tree::{
+    DataError, InlineRenameSlot, TreeEditBatch, TreeNavKey, TreeNodeData, TreeProjection,
+    VirtualTree,
+};
+
+/// Flat visible row projection snapshot for a tree node.
 ///
-/// Rationale: only expanded visible nodes are projected into the virtual list sequence, avoiding unmounted UI nodes for hundreds of thousands of collapsed entries.
+/// Fields remain private so projection state can only be assembled through validated builders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlatTreeEntry {
     key: RowKey,
@@ -17,7 +36,7 @@ pub struct FlatTreeEntry {
 }
 
 impl FlatTreeEntry {
-    /// Constructs a depth-`0` leaf projection entry keyed by a non-zero persistent business `RowKey`.
+    /// Constructs a depth-zero leaf projection entry for a persistent business row key.
     #[inline]
     #[must_use]
     pub const fn new(key: RowKey) -> Self {
@@ -54,7 +73,7 @@ impl FlatTreeEntry {
         self
     }
 
-    /// Sets whether this node has expandable children (controls disclosure chevron rendering).
+    /// Sets whether this node has expandable children.
     #[inline]
     #[must_use]
     pub const fn with_has_children(mut self, has_children: bool) -> Self {
@@ -95,25 +114,5 @@ impl FlatTreeEntry {
     #[must_use]
     pub const fn has_children(&self) -> bool {
         self.has_children
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flat_tree_entry_builders_preserve_row_key_and_flags() {
-        let key = RowKey::new(77).unwrap();
-        let entry = FlatTreeEntry::new(key)
-            .with_icon(AssetId(3))
-            .with_depth(2)
-            .with_has_children(true)
-            .with_expanded(true);
-        assert_eq!(entry.key(), key);
-        assert_eq!(entry.icon(), AssetId(3));
-        assert_eq!(entry.depth(), 2);
-        assert!(entry.has_children());
-        assert!(entry.is_expanded());
     }
 }
