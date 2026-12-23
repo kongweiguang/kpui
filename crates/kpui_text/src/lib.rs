@@ -9,6 +9,7 @@ mod conformance;
 pub mod keys;
 pub mod paragraph;
 mod raster_types;
+pub mod session;
 pub mod shaper;
 
 pub use raster_types::{GlyphBitmap, GlyphPixelFormat, GlyphRasterRequest};
@@ -83,6 +84,14 @@ pub enum TextError {
     BudgetExhausted,
     /// Embedded font bytes do not match their pinned manifest digest.
     FontManifestHashMismatch,
+    /// A delayed composition message belongs to a previous input method session.
+    StaleImeSession { current: u64, received: u64 },
+    /// A composition update was based on a document revision that is no longer current.
+    StaleDocumentRevision { current: u64, received: u64 },
+    /// A new composition was requested while another composition is still active.
+    CompositionAlreadyActive,
+    /// A composition-only operation was requested when no composition is active.
+    CompositionNotActive,
 }
 
 impl fmt::Display for TextError {
@@ -129,6 +138,16 @@ impl fmt::Display for TextError {
             Self::FontManifestHashMismatch => {
                 write!(f, "embedded font bytes do not match the pinned manifest")
             }
+            Self::StaleImeSession { current, received } => write!(
+                f,
+                "stale IME session {received}; current session is {current}"
+            ),
+            Self::StaleDocumentRevision { current, received } => write!(
+                f,
+                "stale document revision {received}; current revision is {current}"
+            ),
+            Self::CompositionAlreadyActive => write!(f, "an IME composition is already active"),
+            Self::CompositionNotActive => write!(f, "no IME composition is active"),
         }
     }
 }
