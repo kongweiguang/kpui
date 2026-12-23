@@ -103,3 +103,28 @@ mod native {
 
 #[cfg(windows)]
 pub(crate) use native::PipelineSet;
+
+#[cfg(test)]
+mod tests {
+    use super::{AOT_DXBC_VALIDATED, AOT_SHADER_BYTES, AOT_SHADER_COUNT};
+
+    /// Keeps the build-time sum of stripped shader objects inside the exact 60 KiB contract.
+    #[test]
+    fn stripped_shader_byte_sum_stays_within_61_440_bytes() {
+        assert!(
+            std::hint::black_box(AOT_SHADER_BYTES) <= 61_440,
+            "AOT_SHADER_BYTES={AOT_SHADER_BYTES}"
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(AOT_SHADER_COUNT, 9);
+            assert!(std::hint::black_box(AOT_DXBC_VALIDATED));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(AOT_SHADER_BYTES, 0);
+            assert_eq!(AOT_SHADER_COUNT, 0);
+            assert!(!AOT_DXBC_VALIDATED);
+        }
+    }
+}
